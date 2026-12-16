@@ -1,0 +1,195 @@
+//! Pluggable agent backend trait, normalized event types, and ACP wire primitives.
+
+pub mod acp;
+pub mod headless;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use anyhow::Result;
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, watch};
+
+/// Preserves exact JSON-RPC 2.0 request ID type (`Num` vs `Str`).
+/// Phase 0 empirically verified `Antigravity ACP Server v1.5.32` sends `"id": "1"`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RequestId {
+    Num(i64),
+    Str(String),
+}
+
+impl RequestId {
+    pub fn to_canonical_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| "null".to_string())
+    }
+
+    pub fn from_canonical_json(raw: &str) -> Result<Self> {
+        Ok(serde_json::from_str(raw)?)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionHandle {
+    pub profile_name: String,
+    pub backend_id: String,
+    pub process_epoch: u64,
+    pub vendor_session_id: String,
+    pub workspace: PathBuf,
+    pub resumed: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionOverrides {
+    pub model: Option<String>,
+    pub thought_level: Option<String>,
+    pub mode: Option<String>,
+    pub run_as_user: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PromptInput {
+    pub text: String,
+    pub attachments: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TurnView {
+    pub text: String,
+    pub active_tool: Option<String>,
+    pub updated_at: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PermissionOption {
+    #[serde(rename = "optionId")]
+    pub option_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub kind: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum PermissionDecision {
+    Selected { option_id: String },
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsageStats {
+    #[serde(rename = "inputTokens", default)]
+    pub input_tokens: u64,
+    #[serde(rename = "outputTokens", default)]
+    pub output_tokens: u64,
+    #[serde(rename = "cachedReadTokens", default)]
+    pub cached_read_tokens: u64,
+    #[serde(rename = "thoughtTokens", default)]
+    pub thought_tokens: u64,
+    #[serde(rename = "totalTokens", default)]
+    pub total_tokens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopReason {
+    EndTurn,
+    Cancelled,
+    MaxTokens,
+    Other(String),
+}
+
+impl From<&str> for StopReason {
+    fn from(s: &str) -> Self {
+        match s {
+            "end_turn" => Self::EndTurn,
+            "cancelled" => Self::Cancelled,
+            "max_tokens" => Self::MaxTokens,
+            other => Self::Other(other.to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ControlEvent {
+    PermissionRequest {
+        process_epoch: u64,
+        request_id: RequestId,
+        tool_name: String,
+        tool_kind: String,
+        title: String,
+        raw_input: serde_json::Value,
+        locations: Vec<PathBuf>,
+        options: Vec<PermissionOption>,
+    },
+    /// Latched on first tool activity: once seen, automatic cross-backend failover is forbidden.
+    ToolActivitySeen,
+    TurnComplete {
+        final_text: String,
+        stop_reason: StopReason,
+        usage: Option<UsageStats>,
+    },
+    RateLimited {
+        retry_after_secs: Option<u64>,
+        message: String,
+    },
+    FatalError {
+        message: String,
+    },
+}
+
+/// Non-blocking per-turn output sink: streaming text goes into a `watch` state cell
+/// (never backpressures the ACP reader), while rare control events go over an unbounded channel.
+pub struct TurnSink {
+    pub view_tx: watch::Sender<TurnView>,
+    pub control_tx: mpsc::UnboundedSender<ControlEvent>,
+}
+
+#[async_trait]
+pub trait AgentBackend: Send + Sync {
+    fn id(&self) -> &str;
+
+    /// Open a new session or resume an existing `vendor_session_id`.
+    async fn open_session(
+        &self,
+        profile_name: &str,
+        workspace: &Path,
+        resume_id: Option<&str>,
+        overrides: &SessionOverrides,
+        env: &BTreeMap<String, String>,
+    ) -> Result<SessionHandle>;
+
+    /// Submit one prompt turn and drive `sink` until completion, cancellation, or error.
+    async fn prompt(
+        &self,
+        session: &SessionHandle,
+        input: PromptInput,
+        sink: TurnSink,
+    ) -> Result<()>;
+
+    /// Answer an active `session/request_permission` callback bound to `process_epoch`.
+    async fn respond_permission(
+        &self,
+        session: &SessionHandle,
+        process_epoch: u64,
+        request_id: &RequestId,
+        decision: PermissionDecision,
+    ) -> Result<()>;
+
+    /// Cancel an in-flight turn (resolves pending permissions as `cancelled`, sends `session/cancel`, escalates to `killpg`).
+    async fn cancel(&self, session: &SessionHandle) -> Result<bool>;
+
+    /// Apply model / thought_level / mode config options on a live session.
+    async fn set_config_option(
+        &self,
+        session: &SessionHandle,
+        config_id: &str,
+        value: &str,
+    ) -> Result<()>;
+
+    /// Reap warm idle subprocesses exceeding `idle_ttl_secs` or `max_warm_processes`.
+    async fn reap_idle(&self, idle_ttl_secs: u64) -> usize;
+
+    /// Shut down all warm child processes cleanly.
+    async fn shutdown(&self);
+}

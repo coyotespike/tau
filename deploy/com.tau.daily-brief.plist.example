@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Example daily advisor briefing timer (launchd StartCalendarInterval -> tau trigger).
+
+  Install:
+    sed "s|/Users/alice|$HOME|g" deploy/com.tau.daily-brief.plist.example \
+      > ~/Library/LaunchAgents/com.tau.daily-brief.plist
+    launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.tau.daily-brief.plist
+
+  Customization tips:
+    - Schedule: adjust StartCalendarInterval Hour/Minute below (currently 07:30 local time).
+    - Deterministic gate (skip LLM turn if nothing changed): add
+        --gate "/usr/bin/test -f /Users/alice/tau-workspaces/advisor/STATE.md"
+      to the `tau trigger` command below (any shell command returning 0 to run, non-zero to skip).
+    - Idempotency key: scoped per calendar day via `daily-brief-$(date +%F)` so Day 2+
+      never deduplicates against Day 1 while same-day retries remain idempotent.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.tau.daily-brief</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>exec /Users/alice/.local/bin/tau --config /Users/alice/.config/tau/config.toml trigger --profile advisor --target active_chat --source timer --idempotency-key "daily-brief-$(date +%F)" --prompt "Prepare today's concise morning brief from STATE.md, project notes, and any scheduled check-ins. Highlight only actionable changes, risks, or decisions; reply NO_REPLY if nothing actionable changed."</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/Users/alice/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>LANG</key>
+    <string>en_US.UTF-8</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>7</integer>
+    <key>Minute</key>
+    <integer>30</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/Users/alice/Library/Logs/tau-daily-brief.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/alice/Library/Logs/tau-daily-brief.log</string>
+</dict>
+</plist>

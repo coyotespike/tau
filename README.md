@@ -1,0 +1,127 @@
+# tau ($\tau = 2\pi$)
+
+A lean, ToS-compliant Rust control plane for running autonomous multi-agent workflows over official vendor CLIs (`agy acp`, `claude -p`, `codex exec`, `pi`, and future ACP harnesses).
+
+---
+
+## 2-Minute Quickstart
+
+**Prerequisites:** Rust (`rustc 1.89+`), at least one official agent CLI (`agy`, `claude`, or `codex`) logged in on your machine, and a Telegram bot token from [@BotFather](https://t.me/BotFather).
+
+```bash
+# 1. Install `tau` (checks cargo/rustc, builds with --locked, verifies `tau --version`)
+./install.sh
+# Or directly via Cargo:
+# cargo install --path . --locked
+
+# 2. Scaffold ~/.config/tau/config.toml, chmod-600 secrets.env, and ~/tau-workspaces/default/
+#    (auto-detects installed `agy`, `claude`, and `codex` binaries!)
+tau init --telegram-user-id <YOUR_TELEGRAM_USER_ID>
+
+# 3. Paste your @BotFather token into ~/.config/tau/secrets.env (`TELEGRAM_BOT_TOKEN=...`), then run:
+tau check-config && tau run
+```
+
+> **Tip:** Not sure what your numeric Telegram user ID is? Message [@userinfobot](https://t.me/userinfobot) on Telegram. `tau` strictly drops all updates that are not from a `private` chat matching your allowlisted user ID.
+
+### Running in the Background
+- **macOS (`launchd`):** `bash deploy/cutover-mac.sh` (installs and starts LaunchAgent `com.$(id -un).tau`; see `deploy/sign-mac.sh` for stable local codesigning and `deploy/com.tau.timer.example.plist` for scheduled triggers).
+- **Linux / Raspberry Pi (`systemd --user`):** `deploy/setup-pi5.sh --dry-run` and `deploy/tau.service.template`.
+
+---
+
+## Why `tau` vs. Hermes, OpenClaw, and Pi / Pi Durable
+
+| Dimension | OpenClaw | Hermes Agent | Pi / Pi Durable | **`tau`** |
+|---|---|---|---|---|
+| **Subscription ToS compliance** | Outer loop (API keys or risky OAuth wrappers) | Outer loop (`directsdk` / `agy` proxy plugins violate §6) | Outer loop (BYOK API keys; ACP requires adapter) | **Compliant by design:** official binaries own the loop, tools, and auth; `tau` is strictly thin UI + approval broker + dispatcher |
+| **Control-plane memory (idle)** | ~2,160 MiB RSS | ~354 MiB RSS | Low core + DO/SQLite state | **~10.5 MiB RSS** (single Rust binary; LRU cap on warm `agy` children) |
+| **Model & vendor swappability** | Provider plugins | Provider plugins | Provider adapters | **Live in-ACP model swap** (Gemini 4 ↔ Claude 5.5 on Ultra) **+ pluggable CLI failover** (`claude -p`, `codex exec`) |
+| **Mobile human-in-the-loop approvals** | None / coarse allowlists | None / coarse allowlists | None built-in | **Native Telegram inline `Allow / Deny` buttons** with verbatim `<pre>` command, hidden `allow_always`, atomic SQLite CAS, and audit log |
+| **Deadlock & orphan immunity** | Single-loop stalls possible | Python gateway coupling | Checkpointed worker recovery | **Non-blocking `watch` demux** (UI 429s never stall ACP permissions), control-plane bypass (`/cancel` never queues), `process_group(0)` + `killpg` |
+| **Side-effect-safe failover** | Manual / retry risk | Basic fallback | Durable step replay | **`ToolActivitySeen` latch** (auto-failover only if 0 tools fired), separate per-backend `vendor_sessions`, `allow_failover = false` on side-effectful triggers |
+| **Untrusted ingress boundary** | Same-UID gateway | Profile toolsets (same UID) | App-defined | **Scoped per-source `/trigger` tokens** + `Host` DNS-rebinding guard + OS-user isolation (`run_as_user = "acp-untrusted"`) + `origin=untrusted:*` Kanban firewall |
+| **Where others still lead today** | Mature legacy plugins | Multi-platform ecosystem | Step-level durable execution checkpoints inside a single long turn | Planned in **Phase X** (shape-shifting GenUI + Skydive-style live multi-device control) |
+
+---
+
+## Falsifiable Tests & Benchmarks (`tau` Verification Matrix)
+
+Every claim above maps to an automated test in [`tests/integration_tests.rs`](./tests/integration_tests.rs) and [`tests/phase4_and_torture_tests.rs`](./tests/phase4_and_torture_tests.rs):
+
+### Implemented & Passing Today (`cargo test` — 44/44 passing, 0 warnings)
+1. **Compliance & Wire-Contract Fixtures (`wire_trace_phase0_deserialization`, `config_rejects_forbidden_workspace_and_relative_command`, `config_mac_example_parses_and_validates`, `config_pi_example_and_phase4_validation`):**
+   - Verifies `initialize` advertises `clientCapabilities: { fs: false, terminal: false }`.
+   - Verifies unknown agent→client tool requests (`fs/read_text_file`) receive JSON-RPC `-32601` without hanging.
+   - Rejects workspaces inside `~/.gemini`, `~/.claude`, `~/.codex`, `~/.config/tau`, or `~/.ssh`, relative binary/board CLI paths, and unsafe `run_as_user` identifiers.
+2. **Protocol & Reload Correctness (`acp_backend_end_to_end_*`, `acp_backend_session_load_suppresses_history_replay`):**
+   - Replays exact `Antigravity ACP Server v1.5.32` wire shapes—including **string permission IDs (`"1"`)** and unknown future `sessionUpdate` variants.
+   - Verifies `session/resume` restores context across process kill + re-applies `session/set_config_option`, and `session/load` suppresses history replay notifications.
+3. **Approval Race & Security Guards (`db_permission_cas_and_startup_void`, `approval_policy_and_allow_always_hiding`, `telegram_security_and_formatting`):**
+   - Atomic SQLite CAS rejects double-taps and expired buttons; startup sweep voids stale buttons.
+   - `allow_always` hidden by default; `auto_sandbox` fails closed outside canonicalized workspace; `<pre>` escapes HTML injection; non-private group chats dropped; `../../` attachment filenames sanitized.
+4. **Localhost Trigger Hardening (`phase2_http_trigger_scoping_host_check_idempotency_and_quiet_hours`):**
+   - Verifies `403` on bad `Host` header (DNS rebinding), `401` on missing Bearer, `403` on cross-profile / cross-target / quiet-hours escalation, `200 duplicate` on replayed `idempotency_key`, quiet hours, and `NO_REPLY` suppression.
+5. **Multi-Vendor CLI Parsing (`codex_jsonl_headless_backend_parses_events`):**
+   - Verifies `codex exec --json` JSONL parsing alongside ACP.
+6. **Backpressure & 128 KiB `stderr` Deadlock Torture Test (`torture_backpressure_slow_consumer_and_128kib_stderr_burst`):**
+   - Stalls `view_rx` completely (simulating a Telegram HTTP 429 freeze) while mock ACP blasts ~135 KiB to `stderr` + 1,000 rapid `agent_message_chunk` updates + `session/request_permission` → verifies permission card delivers with zero head-of-line blocking and zero pipe deadlock.
+7. **Orphan Grandchild `killpg` Reaper Test (`torture_orphan_grandchild_killpg_reaper`):**
+   - Spawns a mock ACP agent that forks a sleeping grandchild and ignores `session/cancel` → verifies `tau`'s 5s escalation calls `killpg` and leaves **0** surviving child/grandchild PIDs (`ESRCH`).
+8. **Zero-Side-Effect Failover Fault Injection (`torture_zero_side_effect_failover_vs_post_tool_hard_stop`):**
+   - Injects `429` before any tool fires → verifies automatic failover to secondary backend + cooldown recorded; injects `429` after `ToolActivitySeen` latches → verifies hard stop with **0** secondary calls.
+9. **Chaos `SIGKILL` Crash-Recovery Suite (`torture_chaos_sigkill_crash_recovery`):**
+   - Sends raw `SIGKILL` to live ACP subprocess mid-session while unresolved permissions exist in `tau.sqlite` → verifies startup void sweep, CAS double-tap rejection, preserved `telegram_offsets`, and clean respawn + `session/resume` on a new process epoch.
+10. **Phase 4 Kanban Contract & Untrusted-Origin Firewall (`phase4_kanban_dry_run_untrusted_firewall_and_live_dispatch`):**
+    - Verifies `kanban.mode = "dry_run"` makes **0** board writes, `paused` kill switch halts dispatch, `origin=untrusted:*` cards are quarantined for owner approval (never auto-claimed) with `<untrusted_input>` fencing, Section 6(b) compliance prompt lint rejects system/tool directives, and `max_concurrent_workers` permit cap is enforced.
+11. **Warm Turn & SQLite Latency Regression Gate (`benchmark_acp_warm_turn_and_db_latency_gate`):**
+    - Verifies warm mock ACP round-trip `< 500 ms` and SQLite CAS + upsert `< 50 ms` (paired with live macOS `tau` idle RSS `~10.5 MiB`).
+12. **First-Time Init Scaffolding (`init_scaffolds_valid_config_secrets_and_workspace`):**
+    - Verifies `tau init` creates a validated `config.toml`, `chmod 600` `secrets.env`, and starter workspace (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`), and respects `--force`.
+13. **Stigmergy Kanban Routing, Priority & Cooldown Circuit Breaker (`kanban_routing_priority_ignore_notify_and_cooldown_circuit_breaker`):**
+    - Verifies priority sorting (`urgent`/`p0`/`outage` > `high` > owner-labeled > normal), `assignee_map` alias routing, `ignore_assignees` / unmapped skipping, backend cooldown circuit-breaking (0 claims while a target backend is in cooldown), and quiet-hours-safe completion notification deferral (`deferred_notifications`).
+14. **Silent Sentinels, Synchronous `wait: true` & `/send-media` Guards (`http_silent_sentinels_sync_wait_trigger_and_send_media_guards`):**
+    - Verifies `NO_REPLY`, `SKIP_NOTIFY`, and `HEARTBEAT_OK` silent suppression, synchronous `POST /trigger` with `wait: true`, RFC-7578 multipart media assembly with filename sanitization, and `/send-media` security guards (`401` bad Bearer, `403` bad `Host` / out-of-workspace path traversal, `400` invalid media kind, `413` files over 20 MiB).
+15. **Live Usage Endpoint & Quota Reporting (`http_usage_endpoint_auth_host_and_schema` + `usage` unit tests):**
+    - Verifies `GET /usage` Bearer auth, `Host` DNS-rebinding guard, active backend cooldown serialization, and vendor quota parser coverage (shared by `tau usage`, Telegram `/usage`, and `GET /usage`).
+16. **Native Embedded SQLite Kanban Board, Log Watcher & Gate Primitives (`native_kanban_dispatcher_dag_deadline_untrusted_and_owner_tree` + `board` / `watch` / `gate` unit tests):**
+    - Verifies native `tau board` DAG parent-child unblocking, scheduled/deadline wakeups, untrusted-origin quarantine, owner tree inheritance, lease expiry reaping, `tau watch` file tailing/rotation and prompt fencing, and deterministic `tau trigger --gate-mode` (`exit-code`, `json-key-change`, `int-gt-zero`) evaluation.
+
+---
+
+## Native CLI Primitives
+
+`tau` ships all core automation primitives inside a single zero-dependency Rust binary (with matching Telegram slash commands and localhost HTTP endpoints):
+
+- **`tau board`** — Native embedded SQLite Stigmergy Kanban board (`create`, `list`, `show`, `claim`, `complete`, `comment`, `label`, `redate`, `unblock`, `answer`, `quarantine`, `release`, `wake-due`, `reap-expired`, `stats`, `import-hermes`) with DAG dependencies, leases, proof-of-completion gates, and untrusted-origin quarantine.
+- **`tau usage` / `/usage` / `GET /usage`** — Live quota usage and active backend cooldown report (`--json` for scripts, `/usage` in Telegram, or authenticated localhost `GET /usage`).
+- **`tau send` & `tau send-media`** — Direct Telegram text (`POST /send-message`) and photo/document (`POST /send-media`) delivery with quiet-hours support, idempotency keys, and workspace path/size guards.
+- **`tau watch`** — Lightweight log-file tailer with regex matching, rotation handling, and fenced prompt dispatch to localhost `POST /trigger`.
+- **`tau trigger`** — OS-timer-friendly trigger client with `--wait`, `--until`, period-scoped `--idempotency-prefix` / `--idempotency-period`, and deterministic pre-dispatch gates via `--gate` + `--gate-mode` (`exit-code`, `json-key-change`, `int-gt-zero`).
+
+---
+
+## Architecture & Documents
+- [SPEC.md](./SPEC.md) — Formal technical specification (v2.0, incorporating adversarial review + live Phase 0 `agy acp` verification + Phase X GenUI seam).
+- [PLAN.md](./PLAN.md) — Phased implementation roadmap.
+- [docs/acp-wire-traces.md](./docs/acp-wire-traces.md) — Verified Phase 0 JSON-RPC wire traces from `Antigravity ACP Server v1.5.32`.
+- [CLAUDE_REVIEW.md](./CLAUDE_REVIEW.md) — Full adversarial principal-engineer review.
+- [config.mac.example.toml](./config.mac.example.toml) & [config.pi.example.toml](./config.pi.example.toml) — Per-host configuration templates.
+- [deploy/](./deploy/) — Parameterized macOS `launchd` templates (`com.tau.agent.plist.template`, `com.tau.timer.example.plist`, `com.tau.daily-brief.plist.example`), `sign-mac.sh`, `cutover-mac.sh` / `rollback-mac.sh`, plus Linux / Pi 5 `tau.service.template`, `setup-pi5.sh`, `cutover-pi.sh`, and `rollback-pi.sh`.
+- [CONTRIBUTING.md](./CONTRIBUTING.md) • [SECURITY.md](./SECURITY.md) • [LICENSE](./LICENSE) (MIT)
+
+## Common Commands
+```bash
+tau init --telegram-user-id 123456789
+tau check-config
+tau run
+tau status
+tau usage --json
+tau board list --status ready
+tau trigger --profile default --prompt "Check status" --gate "test -s queue.txt" --gate-mode exit-code
+tau send --profile default --text "Build succeeded"
+tau send-media --profile default --kind photo --path ./chart.png --caption "Daily chart"
+tau watch --file ./app.log --pattern "ERROR|FATAL" --profile default
+tau pause && tau resume
+cargo test
+```

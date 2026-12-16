@@ -1,0 +1,128 @@
+# tau configuration template for Raspberry Pi 5 / Linux (`systemd --user`, lingering enabled)
+# Runs under your dedicated Linux user (e.g. `tau`)
+# Untrusted ingress (`gmail`/webhooks) runs isolated under separate Unix user `acp-untrusted`!
+
+[hub]
+name = "pi5-hub"
+state_db = "~/.local/state/tau/tau.sqlite"
+log_level = "info"
+timezone = "UTC"
+quiet_hours_start = "23:00"
+quiet_hours_end = "05:00"
+# 8 GiB Pi 5 total budget alongside browser + helper daemons: cap warm agy children (~220 MiB each)
+max_warm_processes = 3
+process_idle_ttl_secs = 1200
+
+[security]
+allowed_telegram_user_ids = [123456789]
+gateway_secrets_file = "~/.config/tau/secrets.env"
+forbidden_workspace_prefixes = [
+  "~/.gemini",
+  "~/.claude",
+  "~/.codex",
+  "~/.config/tau",
+  "~/.ssh",
+]
+
+[http]
+enabled = true
+bind = "127.0.0.1:7780"
+max_body_bytes = 65536
+allowed_hosts = ["127.0.0.1:7780", "localhost:7780"]
+
+[[http.tokens]]
+name = "checkout-watch"
+token_env = "TAU_TRIGGER_TOKEN_CHECKOUT"
+profiles = ["chief", "ops"]
+targets = ["active_chat"]
+allow_quiet_hours_override = true
+side_effectful = true
+
+[[http.tokens]]
+name = "gmail-hook"
+token_env = "TAU_TRIGGER_TOKEN_GMAIL"
+profiles = ["gmail"]
+targets = ["isolated"]
+allow_quiet_hours_override = false
+
+[[http.tokens]]
+name = "voice-reporter"
+token_env = "TAU_TRIGGER_TOKEN_VOICE"
+profiles = ["chief"]
+targets = ["active_chat"]
+allow_quiet_hours_override = true
+
+# --- Backends ---
+
+[backends.agy_neon_high]
+kind = "acp"
+command = "~/.local/bin/agy"
+args = ["acp", "--stdio", "--sandbox"]
+acp_model = "gemini-4-neon"
+acp_thought_level = "high"
+acp_mode = "auto"
+cooldown_secs_on_rate_limit = 1800
+allowed_origins = ["telegram", "trigger", "kanban"]
+[backends.agy_neon_high.env]
+PATH = "/home/tau/.local/bin:/home/tau/.npm-global/bin:/usr/local/bin:/usr/bin:/bin"
+LANG = "en_US.UTF-8"
+
+[backends.agy_hydrogen_low]
+kind = "acp"
+command = "~/.local/bin/agy"
+args = ["acp", "--stdio", "--sandbox"]
+acp_model = "gemini-4-hydrogen"
+acp_thought_level = "low"
+acp_mode = "default"
+cooldown_secs_on_rate_limit = 900
+allowed_origins = ["trigger"]
+[backends.agy_hydrogen_low.env]
+PATH = "/usr/local/bin:/usr/bin:/bin"
+LANG = "en_US.UTF-8"
+
+# --- Profiles ---
+
+[profiles.chief]
+enabled = true
+workspace = "~/tau-workspaces/chief"
+allowed_workspace_roots = ["~/tau-workspaces/chief"]
+primary_backend = "agy_neon_high"
+fallback_backends = []
+idle_reset_minutes = 60
+turn_timeout_secs = 1800
+approval_policy = "telegram_interactive"
+approval_allow_always = "hide"
+approval_timeout_secs = 300
+policy_locked = false
+env_passthrough = ["HOME", "USER", "TMPDIR", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"]
+
+[profiles.chief.telegram]
+token_env = "CHIEF_TELEGRAM_BOT_TOKEN"
+stream_edits = true
+edit_interval_ms = 1800
+default_chat_id = 123456789
+
+[profiles.gmail]
+enabled = true
+# Isolated OS user (`acp-untrusted`) with its own $HOME and zero read access to /home/tau
+run_as_user = "acp-untrusted"
+workspace = "/srv/tau-untrusted/gmail"
+allowed_workspace_roots = ["/srv/tau-untrusted/gmail"]
+primary_backend = "agy_hydrogen_low"
+fallback_backends = []
+idle_reset_minutes = 15
+turn_timeout_secs = 300
+approval_policy = "deny_all"
+approval_allow_always = "hide"
+policy_locked = true
+env_passthrough = ["HOME", "USER", "TMPDIR"]
+
+# --- Phase 4 Kanban Dispatcher (strictly via board.py seam) ---
+
+[kanban]
+mode = "off" # off | dry_run | live  (NEVER "live" while another gateway owns the board!)
+board_cli = "/home/tau/.local/bin/board.py"
+poll_interval_secs = 60
+max_concurrent_workers = 2
+claim_lease_secs = 1800
+owner_label = "from-owner"

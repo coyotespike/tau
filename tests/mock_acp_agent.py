@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Deterministic mock ACP stdio server reproducing Antigravity ACP Server v1.5.32 wire shapes."""
+
+import json
+import os
+import subprocess
+import sys
+import time
+
+MODE = os.environ.get("MOCK_ACP_MODE", "resume")  # "resume" or "load_only"
+SESSIONS = {}
+NEXT_SID = 1
+
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def read_msg():
+    line = sys.stdin.readline()
+    if not line:
+        return None
+    return json.loads(line)
+
+
+def main():
+    global NEXT_SID
+    while True:
+        msg = read_msg()
+        if msg is None:
+            break
+        method = msg.get("method")
+        req_id = msg.get("id")
+        params = msg.get("params") or {}
+
+        if method == "initialize":
+            caps = params.get("clientCapabilities") or {}
+            # Verify tau advertises fs=false, terminal=false
+            assert (caps.get("fs") or {}).get("readTextFile") is False
+            assert (caps.get("fs") or {}).get("writeTextFile") is False
+            assert caps.get("terminal") is False
+            session_caps = {"load": {}} if MODE == "load_only" else {"resume": {}, "load": {}}
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": 1,
+                    "agentInfo": {"name": "Mock ACP Server", "version": "1.0.0"},
+                    "agentCapabilities": {
+                        "loadSession": True,
+                        "sessionCapabilities": session_caps,
+                    },
+                },
+            })
+
+        elif method == "session/new":
+            sid = f"mock-sess-{NEXT_SID}"
+            NEXT_SID += 1
+            SESSIONS[sid] = {"config": {}, "history": []}
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}})
+
+        elif method == "session/resume":
+            sid = params["sessionId"]
+            SESSIONS.setdefault(sid, {"config": {}, "history": []})
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}})
+
+        elif method == "session/load":
+            sid = params["sessionId"]
+            SESSIONS.setdefault(sid, {"config": {}, "history": []})
+            # Emit replay notifications BEFORE returning session/load response (tests P0-8 suppression!)
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "STALE_REPLAY_MUST_BE_SUPPRESSED"},
+                    },
+                },
+            })
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}})
+
+        elif method == "session/set_config_option":
+            sid = params["sessionId"]
+            SESSIONS.setdefault(sid, {"config": {}, "history": []})["config"][params["configId"]] = params["value"]
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": []}})
+
+        elif method == "session/prompt":
+            sid = params["sessionId"]
+            text = (params.get("prompt") or [{}])[0].get("text", "")
+
+            # Emit an unknown future sessionUpdate variant to verify serde tolerance
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": sid, "update": {"sessionUpdate": "future_widget_update", "foo": 123}},
+            })
+
+            if "TRIGGER_BACKPRESSURE_BURST" in text:
+                # Write ~130 KiB to stderr (exceeds 64 KiB OS pipe buffer) to verify continuous stderr drain
+                stderr_line = "STDERR_BURST_" + ("X" * 115) + "\n"
+                for _ in range(1050):
+                    sys.stderr.write(stderr_line)
+                sys.stderr.flush()
+
+                # Send 1,000 rapid session/update (agent_message_chunk) notifications
+                for i in range(1000):
+                    send({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": sid,
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": f"chunk-{i};"},
+                            },
+                        },
+                    })
+
+                # Send session/request_permission with string ID "bp-1"
+                send({
+                    "jsonrpc": "2.0",
+                    "id": "bp-1",
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": sid,
+                        "toolCall": {
+                            "name": "run_command",
+                            "kind": "execute",
+                            "title": "Backpressure permission test",
+                            "rawInput": {"CommandLine": "echo bp-1"},
+                        },
+                        "options": [
+                            {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                            {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+                        ],
+                    },
+                })
+                perm_reply = read_msg()
+                assert perm_reply["id"] == "bp-1"
+                send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+                continue
+
+            if "TRIGGER_ORPHAN_GRANDCHILD:" in text:
+                pidfile = text.split("TRIGGER_ORPHAN_GRANDCHILD:", 1)[1].strip()
+                # Spawn grandchild in the SAME process group (do NOT pass start_new_session=True)
+                gc = subprocess.Popen(["/bin/sleep", "60"])
+                with open(pidfile, "w") as f:
+                    f.write(str(gc.pid))
+                    f.flush()
+                send({
+                    "jsonrpc": "2.0",
+                    "id": "orphan-1",
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": sid,
+                        "toolCall": {
+                            "name": "run_command",
+                            "kind": "execute",
+                            "title": "Orphan grandchild test",
+                            "rawInput": {"CommandLine": "/bin/sleep 60"},
+                        },
+                        "options": [
+                            {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                            {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+                        ],
+                    },
+                })
+                # Intentionally ignore permission reply & session/cancel until killed by tau's killpg escalation
+                while True:
+                    time.sleep(1)
+
+            if "TRIGGER_CHAOS_PID:" in text:
+                pidfile = text.split("TRIGGER_CHAOS_PID:", 1)[1].strip()
+                with open(pidfile, "w") as f:
+                    f.write(str(os.getpid()))
+                    f.flush()
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "ECHO_PID_OK"},
+                        },
+                    },
+                })
+                send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+                continue
+
+            if "TRIGGER_UNKNOWN_INBOUND" in text:
+                # Verify tau answers unknown agent->client requests with -32601 instead of hanging!
+                send({"jsonrpc": "2.0", "id": "fs-req-9", "method": "fs/read_text_file", "params": {"path": "/etc/passwd"}})
+                err_reply = read_msg()
+                assert err_reply["id"] == "fs-req-9"
+                assert err_reply["error"]["code"] == -32601
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "REJECTED_32601_OK"}},
+                    },
+                })
+                send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+                continue
+
+            if "TRIGGER_PERM" in text:
+                # Send STRING id "1" just like Antigravity ACP Server v1.5.32!
+                send({
+                    "jsonrpc": "2.0",
+                    "id": "1",
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": sid,
+                        "toolCall": {
+                            "name": "run_command",
+                            "kind": "execute",
+                            "title": "Run dangerous test command",
+                            "rawInput": {"CommandLine": "ls /Users/alice/.ssh"},
+                        },
+                        "options": [
+                            {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                            {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+                        ],
+                    },
+                })
+                perm_reply = read_msg()
+                assert perm_reply["id"] == "1"
+                outcome = (perm_reply.get("result") or {}).get("outcome") or {}
+                if outcome.get("outcome") == "cancelled":
+                    # Wait for session/cancel notification if coming next
+                    next_msg = read_msg()
+                    assert next_msg and next_msg.get("method") == "session/cancel"
+                    send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled"}})
+                    continue
+                chosen = outcome.get("optionId", "none")
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"PERM_OUTCOME={chosen}"}},
+                    },
+                })
+                send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+                continue
+
+            cfg = SESSIONS.get(sid, {}).get("config", {})
+            reply = f"ECHO:{text}|MODEL={cfg.get('model', 'unset')}"
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}},
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+                },
+            })
+
+
+if __name__ == "__main__":
+    main()

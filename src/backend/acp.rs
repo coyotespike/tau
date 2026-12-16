@@ -1,0 +1,1210 @@
+//! Custom typed JSON-RPC 2.0 ACP client (`agy acp --stdio`, etc.).
+//!
+//! Built directly against the verified Phase 0 wire traces (`docs/acp-wire-traces.md`):
+//! - `clientCapabilities = { fs: { readTextFile: false, writeTextFile: false }, terminal: false }`
+//! - Opaque `RequestId` (`Num | Str`) echoed verbatim (`agy acp` sends string `"1"`)
+//! - `session/resume` preferred (0 replay notifications), `session/load` fallback suppresses replay
+//! - Re-applies `session/set_config_option` (`model`, `thought_level`, `mode`) after new/resume/load
+//! - Non-blocking demux reader (16 MiB line cap) + continuous 64 KiB stderr ring buffer
+//! - `process_group(0)` + `kill_on_drop(true)` + `killpg` (`SIGTERM` -> 2s -> `SIGKILL`)
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use async_trait::async_trait;
+use nix::sys::signal::{killpg, Signal};
+use nix::unistd::Pid;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{mpsc, oneshot, Mutex};
+use tracing::{debug, info, warn};
+
+use crate::backend::{
+    AgentBackend, ControlEvent, PermissionDecision, PermissionOption, PromptInput, RequestId,
+    SessionHandle, SessionOverrides, StopReason, TurnSink, TurnView, UsageStats,
+};
+use crate::config::{expand_tilde_str, BackendConfig};
+
+const MAX_NDJSON_LINE_BYTES: usize = 16 * 1024 * 1024;
+const STDERR_RING_CAPACITY_BYTES: usize = 64 * 1024;
+const RPC_TIMEOUT_SECS: u64 = 45;
+const CANCEL_WAIT_SECS: u64 = 5;
+
+/// Wire deserialization types (exported for Phase 0 fixture CI tests).
+pub mod wire {
+    use super::*;
+
+    #[derive(Debug, Clone, Deserialize)]
+    pub struct InitializeResult {
+        #[serde(rename = "protocolVersion")]
+        pub protocol_version: u32,
+        #[serde(rename = "agentCapabilities", default)]
+        pub agent_capabilities: AgentCapabilities,
+        #[serde(rename = "agentInfo", default)]
+        pub agent_info: Option<AgentInfo>,
+    }
+
+    #[derive(Debug, Clone, Default, Deserialize)]
+    pub struct AgentInfo {
+        pub name: Option<String>,
+        pub version: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Default, Deserialize)]
+    pub struct AgentCapabilities {
+        #[serde(rename = "loadSession", default)]
+        pub load_session: bool,
+        #[serde(rename = "sessionCapabilities", default)]
+        pub session_capabilities: SessionCapabilities,
+    }
+
+    #[derive(Debug, Clone, Default, Deserialize)]
+    pub struct SessionCapabilities {
+        #[serde(default)]
+        pub resume: Option<Value>,
+        #[serde(default)]
+        pub load: Option<Value>,
+    }
+
+    #[derive(Debug, Clone, Deserialize)]
+    pub struct SessionOpenResult {
+        #[serde(rename = "sessionId")]
+        pub session_id: String,
+    }
+
+    #[derive(Debug, Clone, Deserialize)]
+    pub struct SessionPromptResult {
+        #[serde(rename = "stopReason", default)]
+        pub stop_reason: String,
+        #[serde(default)]
+        pub usage: Option<UsageStats>,
+    }
+
+    #[derive(Debug, Clone, Deserialize)]
+    pub struct SessionUpdateParams {
+        #[serde(rename = "sessionId")]
+        pub session_id: String,
+        pub update: SessionUpdateKind,
+    }
+
+    #[derive(Debug, Clone, Deserialize)]
+    #[serde(tag = "sessionUpdate")]
+    pub enum SessionUpdateKind {
+        #[serde(rename = "agent_message_chunk")]
+        AgentMessageChunk {
+            #[serde(default)]
+            content: Option<ContentChunk>,
+        },
+        #[serde(rename = "tool_call")]
+        ToolCall {
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default)]
+            title: Option<String>,
+            #[serde(default)]
+            status: Option<String>,
+        },
+        #[serde(rename = "tool_call_update")]
+        ToolCallUpdate {
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default)]
+            title: Option<String>,
+            #[serde(default)]
+            status: Option<String>,
+        },
+        #[serde(other)]
+        Unknown,
+    }
+
+    #[derive(Debug, Clone, Deserialize)]
+    pub struct ContentChunk {
+        #[serde(rename = "type", default)]
+        pub kind: String,
+        #[serde(default)]
+        pub text: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Deserialize)]
+    pub struct RequestPermissionParams {
+        #[serde(rename = "sessionId")]
+        pub session_id: String,
+        #[serde(rename = "toolCall", default)]
+        pub tool_call: PermissionToolCall,
+        #[serde(default)]
+        pub options: Vec<PermissionOption>,
+    }
+
+    #[derive(Debug, Clone, Default, Deserialize)]
+    pub struct PermissionToolCall {
+        #[serde(default)]
+        pub name: Option<String>,
+        #[serde(default)]
+        pub kind: Option<String>,
+        #[serde(default)]
+        pub title: Option<String>,
+        #[serde(rename = "rawInput", default)]
+        pub raw_input: Value,
+        #[serde(default)]
+        pub locations: Vec<ToolLocation>,
+    }
+
+    #[derive(Debug, Clone, Deserialize)]
+    pub struct ToolLocation {
+        pub path: String,
+    }
+
+    #[derive(Debug, Serialize)]
+    pub struct PermissionOutcomeEnvelope {
+        pub outcome: PermissionOutcome,
+    }
+
+    #[derive(Debug, Serialize)]
+    #[serde(tag = "outcome", rename_all = "snake_case")]
+    pub enum PermissionOutcome {
+        Selected {
+            #[serde(rename = "optionId")]
+            option_id: String,
+        },
+        Cancelled,
+    }
+}
+
+struct ActiveTurnState {
+    sink: TurnSink,
+    text: String,
+    tool_latched: bool,
+    pending_perm_ids: Vec<RequestId>,
+}
+
+enum SessionModeState {
+    /// Suppressing `session/update` history replay notifications during `session/load`.
+    Loading,
+    Active(ActiveTurnState),
+    Idle,
+}
+
+struct AcpProcess {
+    epoch: u64,
+    pid: Option<u32>,
+    child: Mutex<Child>,
+    stdin_tx: mpsc::UnboundedSender<String>,
+    next_id: AtomicI64,
+    pending_rpcs: Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value>>>>>,
+    sessions: Arc<Mutex<HashMap<String, SessionModeState>>>,
+    stderr_ring: Arc<Mutex<VecDeque<String>>>,
+    supports_resume: bool,
+    supports_load: bool,
+    last_used: Mutex<Instant>,
+    dead: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl AcpProcess {
+    async fn spawn(
+        epoch: u64,
+        command: &Path,
+        args: &[String],
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+        run_as_user: Option<&str>,
+    ) -> Result<Arc<Self>> {
+        if run_as_user.is_none() {
+            std::fs::create_dir_all(cwd)
+                .with_context(|| format!("failed to create workspace {}", cwd.display()))?;
+        }
+
+        let mut cmd = if let Some(user) = run_as_user {
+            #[cfg(unix)]
+            {
+                let mut c = Command::new("/usr/bin/sudo");
+                c.arg("-n")
+                    .arg("-u")
+                    .arg(user)
+                    .arg("--")
+                    .arg(command)
+                    .args(args);
+                if cwd.is_dir() && std::fs::read_dir(cwd).is_ok() {
+                    c.current_dir(cwd);
+                } else {
+                    c.current_dir("/tmp");
+                }
+                c
+            }
+            #[cfg(not(unix))]
+            {
+                bail!("run_as_user ('{user}') is only supported on Unix platforms");
+            }
+        } else {
+            let mut c = Command::new(command);
+            c.args(args).current_dir(cwd);
+            c
+        };
+
+        cmd.env_clear()
+            .envs(env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        // Spawn in its own process group so killpg terminates grandchild MCP servers & shells (P0-10).
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+
+        // On Linux (Pi 5), ensure ACP children receive SIGTERM if tau itself is SIGKILLed.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            cmd.pre_exec(|| {
+                nix::libc::prctl(nix::libc::PR_SET_PDEATHSIG, nix::libc::SIGTERM);
+                Ok(())
+            });
+        }
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("failed to spawn ACP server {}", command.display()))?;
+        let pid = child.id();
+        let stdin = child.stdin.take().context("missing ACP child stdin")?;
+        let stdout = child.stdout.take().context("missing ACP child stdout")?;
+        let stderr = child.stderr.take().context("missing ACP child stderr")?;
+
+        let (stdin_tx, stdin_rx) = mpsc::unbounded_channel::<String>();
+        let pending_rpcs: Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let sessions: Arc<Mutex<HashMap<String, SessionModeState>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let stderr_ring: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        // Writer task
+        tokio::spawn(run_stdin_writer(stdin, stdin_rx));
+
+        // Continuous stderr drain task (prevents 64 KiB pipe deadlock)
+        tokio::spawn(run_stderr_drain(stderr, Arc::clone(&stderr_ring)));
+
+        // Non-blocking stdout demux reader task
+        tokio::spawn(run_stdout_demux(
+            epoch,
+            stdout,
+            stdin_tx.clone(),
+            Arc::clone(&pending_rpcs),
+            Arc::clone(&sessions),
+            Arc::clone(&dead),
+        ));
+
+        let mut proc_handle = AcpProcess {
+            epoch,
+            pid,
+            child: Mutex::new(child),
+            stdin_tx,
+            next_id: AtomicI64::new(1),
+            pending_rpcs,
+            sessions,
+            stderr_ring,
+            supports_resume: false,
+            supports_load: false,
+            last_used: Mutex::new(Instant::now()),
+            dead,
+        };
+
+        // Perform ACP `initialize` handshake with strict non-tool-executor capabilities (P0-4)
+        let init_val = proc_handle
+            .rpc_call(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {
+                        "fs": { "readTextFile": false, "writeTextFile": false },
+                        "terminal": false
+                    },
+                    "clientInfo": { "name": "tau", "version": env!("CARGO_PKG_VERSION") }
+                }),
+                Duration::from_secs(RPC_TIMEOUT_SECS),
+            )
+            .await
+            .context("ACP initialize handshake failed")?;
+
+        let init: wire::InitializeResult =
+            serde_json::from_value(init_val).context("failed to parse ACP initialize result")?;
+        proc_handle.supports_resume = init.agent_capabilities.session_capabilities.resume.is_some();
+        proc_handle.supports_load =
+            init.agent_capabilities.load_session || init.agent_capabilities.session_capabilities.load.is_some();
+
+        info!(
+            epoch,
+            pid = ?pid,
+            server = ?init.agent_info.as_ref().and_then(|i| i.name.as_deref()),
+            version = ?init.agent_info.as_ref().and_then(|i| i.version.as_deref()),
+            supports_resume = proc_handle.supports_resume,
+            supports_load = proc_handle.supports_load,
+            "ACP process initialized"
+        );
+
+        Ok(Arc::new(proc_handle))
+    }
+
+    fn is_alive(&self) -> bool {
+        !self.dead.load(Ordering::SeqCst)
+    }
+
+    async fn touch(&self) {
+        *self.last_used.lock().await = Instant::now();
+    }
+
+    fn send_json(&self, val: &Value) -> Result<()> {
+        let mut line = serde_json::to_string(val)?;
+        line.push('\n');
+        self.stdin_tx
+            .send(line)
+            .map_err(|_| anyhow!("ACP stdin channel closed (process dead)"))
+    }
+
+    async fn rpc_call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        self.touch().await;
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        self.pending_rpcs.lock().await.insert(id, tx);
+
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if let Err(err) = self.send_json(&req) {
+            self.pending_rpcs.lock().await.remove(&id);
+            return Err(err);
+        }
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(anyhow!("ACP process exited while awaiting '{method}' response")),
+            Err(_) => {
+                self.pending_rpcs.lock().await.remove(&id);
+                Err(anyhow!("ACP RPC '{method}' timed out after {}s", timeout.as_secs()))
+            }
+        }
+    }
+
+    async fn stderr_tail(&self) -> String {
+        let ring = self.stderr_ring.lock().await;
+        ring.iter().cloned().collect::<Vec<_>>().join("\n")
+    }
+
+    async fn kill_process_group(&self) {
+        self.dead.store(true, Ordering::SeqCst);
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            let pgid = Pid::from_raw(pid as i32);
+            let _ = killpg(pgid, Signal::SIGTERM);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let _ = killpg(pgid, Signal::SIGKILL);
+        }
+        let mut child = self.child.lock().await;
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+}
+
+async fn run_stdin_writer(mut stdin: ChildStdin, mut rx: mpsc::UnboundedReceiver<String>) {
+    while let Some(line) = rx.recv().await {
+        if let Err(err) = stdin.write_all(line.as_bytes()).await {
+            debug!(error = %err, "ACP stdin write closed");
+            break;
+        }
+        let _ = stdin.flush().await;
+    }
+}
+
+async fn run_stderr_drain(
+    stderr: tokio::process::ChildStderr,
+    ring: Arc<Mutex<VecDeque<String>>>,
+) {
+    let mut reader = BufReader::new(stderr);
+    let mut line = String::new();
+    let mut total_bytes = 0usize;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line).await {
+            Ok(0) => break,
+            Ok(_) => {
+                let redacted = redact_stderr_line(line.trim_end());
+                let mut guard = ring.lock().await;
+                total_bytes += redacted.len();
+                guard.push_back(redacted);
+                while total_bytes > STDERR_RING_CAPACITY_BYTES {
+                    if let Some(old) = guard.pop_front() {
+                        total_bytes = total_bytes.saturating_sub(old.len());
+                    } else {
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn redact_stderr_line(line: &str) -> String {
+    // Avoid logging raw OAuth/Bearer tokens or auth URLs from child stderr (G4 / P2-8).
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("bearer ")
+        || lower.contains("token=")
+        || lower.contains("access_token")
+        || lower.contains("refresh_token")
+        || lower.contains("code=")
+    {
+        return "[redacted sensitive stderr line]".to_string();
+    }
+    line.to_string()
+}
+
+async fn run_stdout_demux(
+    epoch: u64,
+    stdout: tokio::process::ChildStdout,
+    stdin_tx: mpsc::UnboundedSender<String>,
+    pending_rpcs: Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value>>>>>,
+    sessions: Arc<Mutex<HashMap<String, SessionModeState>>>,
+    dead: Arc<std::sync::atomic::AtomicBool>,
+) {
+    let mut reader = BufReader::new(stdout);
+    let mut buf = Vec::with_capacity(8192);
+
+    loop {
+        buf.clear();
+        let bytes_read = match read_line_capped(&mut reader, &mut buf, MAX_NDJSON_LINE_BYTES).await {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) => {
+                warn!(epoch, error = %err, "ACP stdout framing error; marking process dead");
+                break;
+            }
+        };
+        if bytes_read == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+
+        let msg: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(err) => {
+                warn!(epoch, error = %err, "ignoring unparseable ACP stdout JSON line");
+                continue;
+            }
+        };
+
+        let has_id = msg.get("id").is_some();
+        let method = msg.get("method").and_then(|m| m.as_str());
+
+        match (has_id, method) {
+            // 1. Response to an outbound client->agent RPC
+            (true, None) => {
+                if let Some(id_num) = msg.get("id").and_then(|v| v.as_i64()) {
+                    if let Some(tx) = pending_rpcs.lock().await.remove(&id_num) {
+                        if let Some(err_obj) = msg.get("error") {
+                            let code = err_obj.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
+                            let emsg = err_obj
+                                .get("message")
+                                .and_then(|m| m.as_str())
+                                .unwrap_or("unknown JSON-RPC error");
+                            let _ = tx.send(Err(anyhow!("JSON-RPC error {code}: {emsg}")));
+                        } else {
+                            let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
+                        }
+                    }
+                }
+            }
+
+            // 2. Inbound agent->client RPC request (e.g. `session/request_permission`)
+            (true, Some(req_method)) => {
+                let req_id: RequestId = match msg
+                    .get("id")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                {
+                    Some(id) => id,
+                    None => continue,
+                };
+
+                if req_method == "session/request_permission" {
+                    let parsed: Result<wire::RequestPermissionParams, _> =
+                        serde_json::from_value(msg.get("params").cloned().unwrap_or(Value::Null));
+                    match parsed {
+                        Ok(params) => {
+                            let mut map = sessions.lock().await;
+                            if let Some(SessionModeState::Active(turn)) = map.get_mut(&params.session_id) {
+                                turn.tool_latched = true;
+                                turn.pending_perm_ids.push(req_id.clone());
+                                let _ = turn.sink.control_tx.send(ControlEvent::ToolActivitySeen);
+                                let _ = turn.sink.control_tx.send(ControlEvent::PermissionRequest {
+                                    process_epoch: epoch,
+                                    request_id: req_id,
+                                    tool_name: params
+                                        .tool_call
+                                        .name
+                                        .unwrap_or_else(|| "tool".to_string()),
+                                    tool_kind: params
+                                        .tool_call
+                                        .kind
+                                        .unwrap_or_else(|| "execute".to_string()),
+                                    title: params
+                                        .tool_call
+                                        .title
+                                        .unwrap_or_else(|| "Tool permission request".to_string()),
+                                    raw_input: params.tool_call.raw_input,
+                                    locations: params
+                                        .tool_call
+                                        .locations
+                                        .into_iter()
+                                        .map(|l| PathBuf::from(l.path))
+                                        .collect(),
+                                    options: params.options,
+                                });
+                            } else {
+                                // No active turn for this session; reply cancelled so agent never hangs.
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "result": wire::PermissionOutcomeEnvelope {
+                                        outcome: wire::PermissionOutcome::Cancelled,
+                                    }
+                                });
+                                let _ = stdin_tx.send(format!("{}\n", reply));
+                            }
+                        }
+                        Err(err) => {
+                            warn!(epoch, error = %err, "malformed session/request_permission params");
+                            let reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": { "code": -32602, "message": format!("Invalid params: {err}") }
+                            });
+                            let _ = stdin_tx.send(format!("{}\n", reply));
+                        }
+                    }
+                } else {
+                    // Reject unknown inbound requests (including fs/* and terminal/*) immediately with -32601 (P0-4).
+                    debug!(epoch, method = req_method, "rejecting unsupported inbound ACP request with -32601");
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": { "code": -32601, "message": format!("Method not found: {req_method}") }
+                    });
+                    let _ = stdin_tx.send(format!("{}\n", reply));
+                }
+            }
+
+            // 3. Inbound notification (e.g. `session/update`)
+            (false, Some("session/update")) => {
+                let parsed: Result<wire::SessionUpdateParams, _> =
+                    serde_json::from_value(msg.get("params").cloned().unwrap_or(Value::Null));
+                if let Ok(upd) = parsed {
+                    let mut map = sessions.lock().await;
+                    match map.get_mut(&upd.session_id) {
+                        // Suppress history replay notifications while `session/load` is pending (P0-8).
+                        Some(SessionModeState::Loading) | Some(SessionModeState::Idle) | None => {}
+                        Some(SessionModeState::Active(turn)) => match upd.update {
+                            wire::SessionUpdateKind::AgentMessageChunk { content } => {
+                                if let Some(chunk) = content.and_then(|c| c.text) {
+                                    if !chunk.is_empty() {
+                                        turn.text.push_str(&chunk);
+                                        let _ = turn.sink.view_tx.send(TurnView {
+                                            text: turn.text.clone(),
+                                            active_tool: None,
+                                            updated_at: Some(Instant::now()),
+                                        });
+                                    }
+                                }
+                            }
+                            wire::SessionUpdateKind::ToolCall { name, title, status }
+                            | wire::SessionUpdateKind::ToolCallUpdate { name, title, status } => {
+                                if !turn.tool_latched {
+                                    turn.tool_latched = true;
+                                    let _ = turn.sink.control_tx.send(ControlEvent::ToolActivitySeen);
+                                }
+                                let label = title
+                                    .or(name)
+                                    .unwrap_or_else(|| "Running tool".to_string());
+                                let active_tool = match status.as_deref() {
+                                    Some("completed") | Some("failed") => None,
+                                    _ => Some(label),
+                                };
+                                let _ = turn.sink.view_tx.send(TurnView {
+                                    text: turn.text.clone(),
+                                    active_tool,
+                                    updated_at: Some(Instant::now()),
+                                });
+                            }
+                            wire::SessionUpdateKind::Unknown => {}
+                        },
+                    }
+                }
+            }
+
+            // Ignore unknown notifications
+            (false, _) => {}
+        }
+    }
+
+    // Mark process dead and fail any in-flight RPCs cleanly
+    dead.store(true, Ordering::SeqCst);
+    let mut pending = pending_rpcs.lock().await;
+    for (_, tx) in pending.drain() {
+        let _ = tx.send(Err(anyhow!("ACP subprocess closed stdout unexpectedly")));
+    }
+}
+
+async fn read_line_capped<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<usize> {
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if total + take > max_bytes {
+                bail!("ACP NDJSON frame exceeded {max_bytes} bytes");
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return Ok(total + take);
+        }
+        let len = available.len();
+        if total + len > max_bytes {
+            bail!("ACP NDJSON frame exceeded {max_bytes} bytes");
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+        total += len;
+    }
+}
+
+/// Manages warm `AcpProcess` instances for a configured ACP backend with LRU eviction.
+pub struct AcpBackend {
+    id: String,
+    config: BackendConfig,
+    max_warm_processes: usize,
+    epoch_counter: AtomicU64,
+    /// Keyed by profile_name so distinct profiles never share an ACP subprocess or env.
+    processes: Mutex<HashMap<String, Arc<AcpProcess>>>,
+}
+
+impl AcpBackend {
+    pub fn new(id: String, config: BackendConfig, max_warm_processes: usize) -> Self {
+        Self {
+            id,
+            config,
+            max_warm_processes: max_warm_processes.max(1),
+            epoch_counter: AtomicU64::new(1),
+            processes: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn ensure_process(
+        &self,
+        profile_name: &str,
+        workspace: &Path,
+        env: &BTreeMap<String, String>,
+        run_as_user: Option<&str>,
+    ) -> Result<Arc<AcpProcess>> {
+        let mut map = self.processes.lock().await;
+        if let Some(existing) = map.get(profile_name) {
+            if existing.is_alive() {
+                existing.touch().await;
+                return Ok(Arc::clone(existing));
+            }
+            map.remove(profile_name);
+        }
+
+        // Enforce `max_warm_processes` via LRU eviction
+        if map.len() >= self.max_warm_processes {
+            let mut oldest: Option<(String, Instant)> = None;
+            for (k, proc_ref) in map.iter() {
+                let ts = *proc_ref.last_used.lock().await;
+                if oldest.as_ref().map(|(_, t)| ts < *t).unwrap_or(true) {
+                    oldest = Some((k.clone(), ts));
+                }
+            }
+            if let Some((evict_key, _)) = oldest {
+                if let Some(evicted) = map.remove(&evict_key) {
+                    info!(backend = %self.id, evicted_profile = %evict_key, "evicting LRU warm ACP process");
+                    tokio::spawn(async move {
+                        evicted.kill_process_group().await;
+                    });
+                }
+            }
+        }
+
+        let epoch = self.epoch_counter.fetch_add(1, Ordering::SeqCst);
+        let cmd_path = expand_tilde_str(&self.config.command)?;
+        let proc_handle = AcpProcess::spawn(
+            epoch,
+            &cmd_path,
+            &self.config.args,
+            workspace,
+            env,
+            run_as_user,
+        )
+        .await?;
+        map.insert(profile_name.to_string(), Arc::clone(&proc_handle));
+        Ok(proc_handle)
+    }
+
+    async fn get_process(&self, profile_name: &str) -> Result<Arc<AcpProcess>> {
+        let map = self.processes.lock().await;
+        map.get(profile_name)
+            .filter(|p| p.is_alive())
+            .cloned()
+            .ok_or_else(|| anyhow!("no live ACP process for profile '{profile_name}'"))
+    }
+
+    async fn apply_config_options(
+        &self,
+        proc_handle: &AcpProcess,
+        session_id: &str,
+        overrides: &SessionOverrides,
+    ) {
+        let model = overrides
+            .model
+            .as_deref()
+            .or(self.config.acp_model.as_deref());
+        let thought_level = overrides
+            .thought_level
+            .as_deref()
+            .or(self.config.acp_thought_level.as_deref());
+        let mode = overrides
+            .mode
+            .as_deref()
+            .or(self.config.acp_mode.as_deref());
+
+        for (config_id, maybe_val) in [
+            ("model", model),
+            ("thought_level", thought_level),
+            ("mode", mode),
+        ] {
+            if let Some(val) = maybe_val {
+                if !val.is_empty() {
+                    if let Err(err) = proc_handle
+                        .rpc_call(
+                            "session/set_config_option",
+                            json!({
+                                "sessionId": session_id,
+                                "configId": config_id,
+                                "value": val,
+                            }),
+                            Duration::from_secs(15),
+                        )
+                        .await
+                    {
+                        warn!(
+                            backend = %self.id,
+                            config_id,
+                            value = val,
+                            error = %err,
+                            "failed to apply ACP session/set_config_option"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl AgentBackend for AcpBackend {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    async fn open_session(
+        &self,
+        profile_name: &str,
+        workspace: &Path,
+        resume_id: Option<&str>,
+        overrides: &SessionOverrides,
+        env: &BTreeMap<String, String>,
+    ) -> Result<SessionHandle> {
+        let proc_handle = self
+            .ensure_process(profile_name, workspace, env, overrides.run_as_user.as_deref())
+            .await?;
+        let cwd_str = workspace.to_string_lossy().to_string();
+
+        if let Some(sid) = resume_id {
+            // Prefer `session/resume` (0 replay notifications verified in Phase 0)
+            if proc_handle.supports_resume {
+                let res = proc_handle
+                    .rpc_call(
+                        "session/resume",
+                        json!({
+                            "sessionId": sid,
+                            "cwd": cwd_str,
+                            "mcpServers": [],
+                        }),
+                        Duration::from_secs(RPC_TIMEOUT_SECS),
+                    )
+                    .await;
+                if let Ok(val) = res {
+                    let opened: wire::SessionOpenResult = serde_json::from_value(val)?;
+                    proc_handle
+                        .sessions
+                        .lock()
+                        .await
+                        .insert(opened.session_id.clone(), SessionModeState::Idle);
+                    self.apply_config_options(&proc_handle, &opened.session_id, overrides)
+                        .await;
+                    return Ok(SessionHandle {
+                        profile_name: profile_name.to_string(),
+                        backend_id: self.id.clone(),
+                        process_epoch: proc_handle.epoch,
+                        vendor_session_id: opened.session_id,
+                        workspace: workspace.to_path_buf(),
+                        resumed: true,
+                    });
+                }
+            } else if proc_handle.supports_load {
+                // Fallback: `session/load` with replay suppression while Loading (P0-8)
+                proc_handle
+                    .sessions
+                    .lock()
+                    .await
+                    .insert(sid.to_string(), SessionModeState::Loading);
+                let res = proc_handle
+                    .rpc_call(
+                        "session/load",
+                        json!({
+                            "sessionId": sid,
+                            "cwd": cwd_str,
+                            "mcpServers": [],
+                        }),
+                        Duration::from_secs(RPC_TIMEOUT_SECS),
+                    )
+                    .await;
+                match res {
+                    Ok(val) => {
+                        let opened: wire::SessionOpenResult = serde_json::from_value(val)?;
+                        proc_handle
+                            .sessions
+                            .lock()
+                            .await
+                            .insert(opened.session_id.clone(), SessionModeState::Idle);
+                        self.apply_config_options(&proc_handle, &opened.session_id, overrides)
+                            .await;
+                        return Ok(SessionHandle {
+                            profile_name: profile_name.to_string(),
+                            backend_id: self.id.clone(),
+                            process_epoch: proc_handle.epoch,
+                            vendor_session_id: opened.session_id,
+                            workspace: workspace.to_path_buf(),
+                            resumed: true,
+                        });
+                    }
+                    Err(err) => {
+                        proc_handle.sessions.lock().await.remove(sid);
+                        warn!(backend = %self.id, session_id = sid, error = %err, "session/load failed; opening fresh session");
+                    }
+                }
+            }
+        }
+
+        // Open brand-new session
+        let val = proc_handle
+            .rpc_call(
+                "session/new",
+                json!({
+                    "cwd": cwd_str,
+                    "mcpServers": [],
+                }),
+                Duration::from_secs(RPC_TIMEOUT_SECS),
+            )
+            .await
+            .context("ACP session/new failed")?;
+        let opened: wire::SessionOpenResult = serde_json::from_value(val)?;
+        proc_handle
+            .sessions
+            .lock()
+            .await
+            .insert(opened.session_id.clone(), SessionModeState::Idle);
+        self.apply_config_options(&proc_handle, &opened.session_id, overrides)
+            .await;
+
+        Ok(SessionHandle {
+            profile_name: profile_name.to_string(),
+            backend_id: self.id.clone(),
+            process_epoch: proc_handle.epoch,
+            vendor_session_id: opened.session_id,
+            workspace: workspace.to_path_buf(),
+            resumed: false,
+        })
+    }
+
+    async fn prompt(
+        &self,
+        session: &SessionHandle,
+        input: PromptInput,
+        sink: TurnSink,
+    ) -> Result<()> {
+        let proc_handle = self.get_process(&session.profile_name).await?;
+        if proc_handle.epoch != session.process_epoch {
+            bail!("ACP process epoch changed before prompt submission");
+        }
+
+        let control_tx_clone = sink.control_tx.clone();
+        {
+            let mut map = proc_handle.sessions.lock().await;
+            map.insert(
+                session.vendor_session_id.clone(),
+                SessionModeState::Active(ActiveTurnState {
+                    sink,
+                    text: String::new(),
+                    tool_latched: false,
+                    pending_perm_ids: Vec::new(),
+                }),
+            );
+        }
+
+        let mut prompt_text = String::new();
+        if !input.attachments.is_empty() {
+            for p in &input.attachments {
+                prompt_text.push_str(&format!("[Attached file saved locally at: {}]\n", p.display()));
+            }
+            prompt_text.push('\n');
+        }
+        prompt_text.push_str(&input.text);
+
+        // Long timeout — turn_timeout_secs is enforced by SessionManager via `cancel()`.
+        let rpc_res = proc_handle
+            .rpc_call(
+                "session/prompt",
+                json!({
+                    "sessionId": session.vendor_session_id,
+                    "prompt": [{ "type": "text", "text": prompt_text }],
+                }),
+                Duration::from_secs(3600),
+            )
+            .await;
+
+        let accumulated_text = {
+            let mut map = proc_handle.sessions.lock().await;
+            let text = match map.get(&session.vendor_session_id) {
+                Some(SessionModeState::Active(turn)) => turn.text.clone(),
+                _ => String::new(),
+            };
+            map.insert(session.vendor_session_id.clone(), SessionModeState::Idle);
+            text
+        };
+
+        match rpc_res {
+            Ok(val) => {
+                let parsed: wire::SessionPromptResult =
+                    serde_json::from_value(val).unwrap_or(wire::SessionPromptResult {
+                        stop_reason: "end_turn".to_string(),
+                        usage: None,
+                    });
+                let _ = control_tx_clone.send(ControlEvent::TurnComplete {
+                    final_text: accumulated_text,
+                    stop_reason: StopReason::from(parsed.stop_reason.as_str()),
+                    usage: parsed.usage,
+                });
+                Ok(())
+            }
+            Err(err) => {
+                let stderr_tail = proc_handle.stderr_tail().await;
+                let msg = format!("{err}");
+                let lower = format!("{msg} {stderr_tail}").to_ascii_lowercase();
+                if lower.contains("429")
+                    || lower.contains("resource_exhausted")
+                    || lower.contains("quota")
+                    || lower.contains("rate_limit")
+                {
+                    let _ = control_tx_clone.send(ControlEvent::RateLimited {
+                        retry_after_secs: Some(self.config.cooldown_secs_on_rate_limit),
+                        message: msg.clone(),
+                    });
+                } else {
+                    let _ = control_tx_clone.send(ControlEvent::FatalError {
+                        message: msg.clone(),
+                    });
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn respond_permission(
+        &self,
+        session: &SessionHandle,
+        process_epoch: u64,
+        request_id: &RequestId,
+        decision: PermissionDecision,
+    ) -> Result<()> {
+        let proc_handle = self.get_process(&session.profile_name).await?;
+        if proc_handle.epoch != process_epoch {
+            bail!(
+                "stale permission epoch {} (live epoch is {})",
+                process_epoch,
+                proc_handle.epoch
+            );
+        }
+
+        // Remove from pending list for this turn
+        {
+            let mut map = proc_handle.sessions.lock().await;
+            if let Some(SessionModeState::Active(turn)) = map.get_mut(&session.vendor_session_id) {
+                turn.pending_perm_ids.retain(|id| id != request_id);
+            }
+        }
+
+        let outcome = match decision {
+            PermissionDecision::Selected { option_id } => {
+                wire::PermissionOutcome::Selected { option_id }
+            }
+            PermissionDecision::Cancelled => wire::PermissionOutcome::Cancelled,
+        };
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": wire::PermissionOutcomeEnvelope { outcome },
+        });
+        proc_handle.send_json(&reply)
+    }
+
+    async fn cancel(&self, session: &SessionHandle) -> Result<bool> {
+        let proc_handle = match self.get_process(&session.profile_name).await {
+            Ok(p) if p.epoch == session.process_epoch => p,
+            _ => return Ok(false),
+        };
+
+        // Step 1: Resolve all outstanding `session/request_permission` callbacks with `cancelled` (P0-7).
+        let outstanding: Vec<RequestId> = {
+            let mut map = proc_handle.sessions.lock().await;
+            if let Some(SessionModeState::Active(turn)) = map.get_mut(&session.vendor_session_id) {
+                std::mem::take(&mut turn.pending_perm_ids)
+            } else {
+                return Ok(false);
+            }
+        };
+        for req_id in outstanding {
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": wire::PermissionOutcomeEnvelope {
+                    outcome: wire::PermissionOutcome::Cancelled,
+                }
+            });
+            let _ = proc_handle.send_json(&reply);
+        }
+
+        // Step 2: Send `session/cancel` notification (no id).
+        let notif = json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": { "sessionId": session.vendor_session_id },
+        });
+        let _ = proc_handle.send_json(&notif);
+
+        // Step 3: Wait up to 5s for `session/prompt` to return cleanly; otherwise escalate to `killpg`.
+        let deadline = Instant::now() + Duration::from_secs(CANCEL_WAIT_SECS);
+        while Instant::now() < deadline {
+            let is_active = matches!(
+                proc_handle.sessions.lock().await.get(&session.vendor_session_id),
+                Some(SessionModeState::Active(_))
+            );
+            if !is_active {
+                return Ok(true);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        warn!(
+            backend = %self.id,
+            profile = %session.profile_name,
+            "ACP cancel exceeded 5s; escalating to killpg"
+        );
+        proc_handle.kill_process_group().await;
+        self.processes.lock().await.remove(&session.profile_name);
+        Ok(true)
+    }
+
+    async fn set_config_option(
+        &self,
+        session: &SessionHandle,
+        config_id: &str,
+        value: &str,
+    ) -> Result<()> {
+        let proc_handle = self.get_process(&session.profile_name).await?;
+        proc_handle
+            .rpc_call(
+                "session/set_config_option",
+                json!({
+                    "sessionId": session.vendor_session_id,
+                    "configId": config_id,
+                    "value": value,
+                }),
+                Duration::from_secs(15),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn reap_idle(&self, idle_ttl_secs: u64) -> usize {
+        if idle_ttl_secs == 0 {
+            return 0;
+        }
+        let cutoff = Duration::from_secs(idle_ttl_secs);
+        let mut to_kill = Vec::new();
+        {
+            let mut map = self.processes.lock().await;
+            let keys: Vec<String> = map.keys().cloned().collect();
+            for k in keys {
+                if let Some(proc_ref) = map.get(&k) {
+                    let has_active_turn = proc_ref
+                        .sessions
+                        .lock()
+                        .await
+                        .values()
+                        .any(|s| matches!(s, SessionModeState::Active(_)));
+                    let elapsed = proc_ref.last_used.lock().await.elapsed();
+                    if !has_active_turn && elapsed >= cutoff {
+                        if let Some(p) = map.remove(&k) {
+                            to_kill.push((k, p));
+                        }
+                    }
+                }
+            }
+        }
+        let count = to_kill.len();
+        for (profile, proc_ref) in to_kill {
+            info!(backend = %self.id, profile, "reaping idle warm ACP process");
+            proc_ref.kill_process_group().await;
+        }
+        count
+    }
+
+    async fn shutdown(&self) {
+        let drained: Vec<Arc<AcpProcess>> = {
+            let mut map = self.processes.lock().await;
+            map.drain().map(|(_, v)| v).collect()
+        };
+        for p in drained {
+            p.kill_process_group().await;
+        }
+    }
+}

@@ -1,0 +1,142 @@
+# tau configuration template for macOS (LaunchAgent gui/<uid>)
+# Installed at ~/.local/bin/tau (or ~/.cargo/bin/tau)
+# Tip: run `tau init --telegram-user-id <YOUR_ID>` to auto-generate ~/.config/tau/config.toml
+#      and ~/.config/tau/secrets.env (chmod 600).
+
+[hub]
+name = "mac-hub"
+state_db = "~/.local/state/tau/tau.sqlite"
+log_level = "info"
+timezone = "UTC"
+quiet_hours_start = "23:00"
+quiet_hours_end = "05:00"
+# Each warm `agy acp` child uses ~190-235 MiB RSS (measured in Phase 0)
+max_warm_processes = 3
+process_idle_ttl_secs = 1800
+
+[security]
+# Strictly drop all Telegram updates unless chat.type == "private" AND from.id & chat.id are in this list
+allowed_telegram_user_ids = [123456789]
+# Loaded into tau's own memory only (NOT inherited by child processes)
+gateway_secrets_file = "~/.config/tau/secrets.env"
+# Never allow any workspace inside vendor credential/config trees
+forbidden_workspace_prefixes = [
+  "~/.gemini",
+  "~/.claude",
+  "~/.codex",
+  "~/.config/tau",
+  "~/.ssh",
+]
+
+[http]
+enabled = true
+bind = "127.0.0.1:7780"
+max_body_bytes = 65536
+allowed_hosts = ["127.0.0.1:7780", "localhost:7780"]
+
+# Scoped per-source trigger tokens (constant-time compared; body profile/target must be within scope)
+[[http.tokens]]
+name = "local-timers"
+token_env = "TAU_TRIGGER_TOKEN_TIMERS"
+profiles = ["antigravity", "advisor"]
+targets = ["active_chat", "isolated"]
+allow_quiet_hours_override = false
+
+# --- Backends ---
+
+[backends.agy_neon_high]
+kind = "acp"
+command = "~/.local/bin/agy"
+args = ["acp", "--stdio", "--sandbox"]
+# Applied via verified ACP `session/set_config_option`
+acp_model = "gemini-4-neon"
+acp_thought_level = "high"
+acp_mode = "default" # default | accept-edits | auto | plan
+cooldown_secs_on_rate_limit = 1800
+allowed_origins = ["telegram", "trigger", "kanban"]
+[backends.agy_neon_high.env]
+PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+LANG = "en_US.UTF-8"
+
+[backends.agy_claude_sonnet]
+# First-class 3P Claude bucket inside `agy acp` (keeps full interactive approvals + separate quota bucket!)
+kind = "acp"
+command = "~/.local/bin/agy"
+args = ["acp", "--stdio", "--sandbox"]
+acp_model = "claude-sonnet-5-5"
+acp_thought_level = "high"
+acp_mode = "default"
+cooldown_secs_on_rate_limit = 1800
+allowed_origins = ["telegram", "trigger"]
+[backends.agy_claude_sonnet.env]
+PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+LANG = "en_US.UTF-8"
+
+[backends.claude_pro]
+# External fallback only for human-initiated Telegram turns (never unattended cron/Kanban)
+kind = "headless_cli"
+protocol = "claude_stream_json"
+command = "/opt/homebrew/bin/claude"
+args = ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits"]
+cooldown_secs_on_rate_limit = 3600
+daily_turn_budget = 40
+allowed_origins = ["telegram"]
+[backends.claude_pro.env]
+PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+LANG = "en_US.UTF-8"
+
+[backends.codex]
+# Official OpenAI Codex CLI (run `codex login` to sign in with ChatGPT plan)
+kind = "headless_cli"
+protocol = "codex_jsonl"
+command = "/opt/homebrew/bin/codex"
+args = ["exec", "--json", "--sandbox", "workspace-write", "--skip-git-repo-check"]
+cooldown_secs_on_rate_limit = 3600
+daily_turn_budget = 40
+allowed_origins = ["telegram"]
+[backends.codex.env]
+PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+LANG = "en_US.UTF-8"
+
+# --- Profiles ---
+
+[profiles.antigravity]
+enabled = true
+workspace = "~/tau-workspaces/antigravity"
+allowed_workspace_roots = ["~/tau-workspaces", "~/Projects"]
+primary_backend = "agy_neon_high"
+fallback_backends = ["agy_claude_sonnet", "claude_pro"]
+idle_reset_minutes = 0
+turn_timeout_secs = 1800
+approval_policy = "telegram_interactive" # telegram_interactive | auto_sandbox | deny_all
+approval_allow_always = "hide"           # hide | downgrade_to_once | show
+approval_timeout_secs = 300
+policy_locked = false
+env_passthrough = ["HOME", "USER", "TMPDIR"]
+
+[profiles.antigravity.telegram]
+token_env = "TELEGRAM_BOT_TOKEN"
+stream_edits = true
+edit_interval_ms = 1800
+default_chat_id = 123456789
+
+[profiles.advisor]
+enabled = false
+workspace = "~/tau-workspaces/advisor"
+allowed_workspace_roots = ["~/tau-workspaces/advisor"]
+primary_backend = "agy_neon_high"
+fallback_backends = ["agy_claude_sonnet", "claude_pro"]
+idle_reset_minutes = 60
+turn_timeout_secs = 1800
+approval_policy = "telegram_interactive"
+approval_allow_always = "hide"
+approval_timeout_secs = 300
+policy_locked = false
+secrets_file = "~/.config/tau/advisor.env"
+env_passthrough = ["HOME", "USER", "TMPDIR"]
+
+[profiles.advisor.telegram]
+token_env = "ADVISOR_TELEGRAM_BOT_TOKEN"
+stream_edits = true
+edit_interval_ms = 1800
+default_chat_id = 123456789

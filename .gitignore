@@ -1,0 +1,10 @@
+/target/
+target/
+*.sqlite
+*.sqlite*
+.env
+secrets.env
+config.toml
+*.log
+*.bak
+.DS_Store

@@ -1,0 +1,35 @@
+# systemd --user unit template for `tau` on Raspberry Pi 5 / Linux
+#
+# Install via deploy/setup-pi5.sh or manually:
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/tau.service.template ~/.config/systemd/user/tau.service
+#   systemctl --user daemon-reload
+#   # Leave disabled until deploy/cutover-pi.sh --execute!
+#
+# Note on NoNewPrivileges=yes:
+#   NoNewPrivileges=yes blocks setuid binaries (including `sudo -n -u acp-untrusted`).
+#   If `profiles.gmail` invokes `sudo` directly from this user service, either run the
+#   untrusted profile via a dedicated system unit/socket or relax NoNewPrivileges only
+#   with a narrow `/etc/sudoers.d/tau-untrusted` rule.
+
+[Unit]
+Description=tau — Compliant Rust ACP Control Plane (Linux / Pi 5 Hub)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+Environment=RUST_LOG=info
+Environment=PATH=%h/.local/bin:%h/.npm-global/bin:/usr/local/bin:/usr/bin:/bin
+Environment=LANG=en_US.UTF-8
+ExecStart=%h/.local/bin/tau --config %h/.config/tau/config.toml run
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=tau
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,1193 @@
+//! Hardened localhost HTTP API (`/trigger`, `/send-message`, `/send-media`, `/usage`, `/health`) with scoped Bearer tokens,
+//! constant-time auth, Host-header DNS-rebinding guard, 64 KiB body cap, quiet hours, and silent-sentinel suppression.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::{NaiveTime, Timelike};
+use chrono_tz::Tz;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use subtle::ConstantTimeEq;
+use tracing::{info, warn};
+
+use crate::config::{
+    check_workspace_not_forbidden, expand_tilde_str, HttpTokenConfig, ResolvedConfig,
+};
+use crate::db::{unix_now, Db};
+use crate::session::{ProfileRunner, TriggerRequest};
+use crate::telegram::MAX_ATTACHMENT_BYTES;
+
+#[derive(Clone)]
+pub struct HttpState {
+    pub config: Arc<ResolvedConfig>,
+    pub db: Db,
+    pub runners: Arc<HashMap<String, Arc<ProfileRunner>>>,
+    pub allowed_hosts: Vec<String>,
+    pub scoped_tokens: Vec<(HttpTokenConfig, String)>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TriggerPayload {
+    pub profile: String,
+    #[serde(default = "default_target")]
+    pub target: String, // "active_chat" | "isolated"
+    pub prompt: String,
+    #[serde(default = "default_source")]
+    pub source: String,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    #[serde(default = "default_true")]
+    pub respect_quiet_hours: bool,
+    #[serde(default = "default_true")]
+    pub suppress_no_reply: bool,
+    #[serde(default)]
+    pub allow_fresh: bool,
+    #[serde(default)]
+    pub wait: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TriggerResponse {
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SendMessagePayload {
+    pub profile: String,
+    pub text: String,
+    #[serde(default)]
+    pub chat_id: Option<i64>,
+    #[serde(default = "default_true")]
+    pub respect_quiet_hours: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SendMessageResponse {
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SendMediaPayload {
+    pub profile: String,
+    pub kind: String, // "photo" | "document"
+    pub path: String,
+    #[serde(default)]
+    pub caption: Option<String>,
+    #[serde(default)]
+    pub chat_id: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SendMediaResponse {
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+fn default_target() -> String {
+    "active_chat".to_string()
+}
+fn default_source() -> String {
+    "trigger".to_string()
+}
+fn default_true() -> bool {
+    true
+}
+
+pub fn build_router(state: HttpState, max_body_bytes: usize) -> Router {
+    Router::new()
+        .route("/health", get(handle_health))
+        .route("/usage", get(handle_usage))
+        .route("/trigger", post(handle_trigger))
+        .route("/send-message", post(handle_send_message))
+        .route("/send-media", post(handle_send_media))
+        .layer(DefaultBodyLimit::max(max_body_bytes))
+        .with_state(Arc::new(state))
+}
+
+pub fn resolve_http_tokens(cfg: &ResolvedConfig) -> Vec<(HttpTokenConfig, String)> {
+    let Some(ref http) = cfg.raw.http else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for tok_cfg in &http.tokens {
+        let val = cfg
+            .gateway_secrets
+            .get(&tok_cfg.token_env)
+            .cloned()
+            .or_else(|| std::env::var(&tok_cfg.token_env).ok())
+            .unwrap_or_default();
+        if !val.is_empty() {
+            out.push((tok_cfg.clone(), val));
+        } else {
+            warn!(token = %tok_cfg.name, env = %tok_cfg.token_env, "HTTP trigger token env missing; token disabled");
+        }
+    }
+    out
+}
+
+fn check_host_header(headers: &HeaderMap, allowed_hosts: &[String]) -> bool {
+    if allowed_hosts.is_empty() {
+        return true;
+    }
+    let Some(host) = headers.get("host").and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(host))
+}
+
+fn authenticate_bearer<'a>(
+    headers: &HeaderMap,
+    scoped_tokens: &'a [(HttpTokenConfig, String)],
+) -> Option<&'a HttpTokenConfig> {
+    let auth = headers.get("authorization")?.to_str().ok()?;
+    let candidate = auth.strip_prefix("Bearer ")?.as_bytes();
+    for (cfg, secret) in scoped_tokens {
+        let secret_bytes = secret.as_bytes();
+        if candidate.len() == secret_bytes.len() && bool::from(candidate.ct_eq(secret_bytes)) {
+            return Some(cfg);
+        }
+    }
+    None
+}
+
+async fn handle_health(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    if !check_host_header(&headers, &state.allowed_hosts) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "invalid Host header" })));
+    }
+    if authenticate_bearer(&headers, &state.scoped_tokens).is_none() {
+        return (StatusCode::OK, Json(json!({ "ok": true })));
+    }
+    let paused = state.db.is_paused().await.unwrap_or(false);
+    let cooldowns = state.db.list_active_cooldowns().await.unwrap_or_default();
+    let profiles: Vec<&String> = state.runners.keys().collect();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "hub": state.config.raw.hub.name,
+            "paused": paused,
+            "profiles": profiles,
+            "cooldowns": cooldowns,
+        })),
+    )
+}
+
+async fn handle_usage(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    if !check_host_header(&headers, &state.allowed_hosts) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "invalid Host header" })),
+        );
+    }
+    if authenticate_bearer(&headers, &state.scoped_tokens).is_none() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "missing or invalid Bearer token" })),
+        );
+    }
+    let report = crate::usage::collect_usage_report(&state.config, &state.db).await;
+    let body = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+    (StatusCode::OK, Json(body))
+}
+
+async fn handle_trigger(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(payload): Json<TriggerPayload>,
+) -> (StatusCode, Json<TriggerResponse>) {
+    if !check_host_header(&headers, &state.allowed_hosts) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(TriggerResponse {
+                status: "forbidden".into(),
+                detail: Some("invalid Host header".into()),
+                output: None,
+            }),
+        );
+    }
+
+    let Some(token_cfg) = authenticate_bearer(&headers, &state.scoped_tokens) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(TriggerResponse {
+                status: "unauthorized".into(),
+                detail: Some("missing or invalid Bearer token".into()),
+                output: None,
+            }),
+        );
+    };
+
+    // Enforce token scope (P0-3)
+    if !token_cfg.profiles.iter().any(|p| p == &payload.profile) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(TriggerResponse {
+                status: "forbidden".into(),
+                detail: Some(format!("token '{}' not scoped for profile '{}'", token_cfg.name, payload.profile)),
+                output: None,
+            }),
+        );
+    }
+    if !token_cfg.targets.iter().any(|t| t == &payload.target) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(TriggerResponse {
+                status: "forbidden".into(),
+                detail: Some(format!("token '{}' not scoped for target '{}'", token_cfg.name, payload.target)),
+                output: None,
+            }),
+        );
+    }
+    if !payload.respect_quiet_hours && !token_cfg.allow_quiet_hours_override {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(TriggerResponse {
+                status: "forbidden".into(),
+                detail: Some("token may not override quiet hours".into()),
+                output: None,
+            }),
+        );
+    }
+
+    if state.db.is_paused().await.unwrap_or(false) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(TriggerResponse {
+                status: "paused".into(),
+                detail: Some("tau hub is paused".into()),
+                output: None,
+            }),
+        );
+    }
+
+    // Idempotency deduplication
+    if let Some(ref key) = payload.idempotency_key {
+        match state
+            .db
+            .claim_trigger_idempotency(key.clone(), payload.profile.clone(), payload.source.clone())
+            .await
+        {
+            Ok(false) => {
+                return (
+                    StatusCode::OK,
+                    Json(TriggerResponse {
+                        status: "duplicate".into(),
+                        detail: Some(format!("idempotency_key '{key}' already processed")),
+                        output: None,
+                    }),
+                );
+            }
+            Ok(true) => {}
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(TriggerResponse {
+                        status: "error".into(),
+                        detail: Some(err.to_string()),
+                        output: None,
+                    }),
+                );
+            }
+        }
+    }
+
+    let Some(runner) = state.runners.get(&payload.profile).cloned() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(TriggerResponse {
+                status: "not_found".into(),
+                detail: Some(format!("profile '{}' is not active", payload.profile)),
+                output: None,
+            }),
+        );
+    };
+
+    let req = TriggerRequest {
+        target: payload.target,
+        prompt: payload.prompt,
+        source: payload.source,
+        respect_quiet_hours: payload.respect_quiet_hours,
+        suppress_no_reply: payload.suppress_no_reply,
+        allow_failover: !token_cfg.side_effectful,
+        allow_fresh: payload.allow_fresh,
+    };
+
+    if payload.wait {
+        let timeout_secs = runner.profile_cfg.turn_timeout_secs.max(1);
+        return match tokio::time::timeout(
+            Duration::from_secs(timeout_secs),
+            runner.handle_trigger(req),
+        )
+        .await
+        {
+            Ok(Ok(output)) => (
+                StatusCode::OK,
+                Json(TriggerResponse {
+                    status: "completed".into(),
+                    detail: None,
+                    output,
+                }),
+            ),
+            Ok(Err(err)) => {
+                warn!(profile = %runner.profile_name, error = %err, "synchronous trigger execution failed");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(TriggerResponse {
+                        status: "error".into(),
+                        detail: Some(err.to_string()),
+                        output: None,
+                    }),
+                )
+            }
+            Err(_) => {
+                warn!(profile = %runner.profile_name, timeout_secs, "synchronous trigger timed out");
+                (
+                    StatusCode::GATEWAY_TIMEOUT,
+                    Json(TriggerResponse {
+                        status: "timeout".into(),
+                        detail: Some(format!("trigger timed out after {timeout_secs}s")),
+                        output: None,
+                    }),
+                )
+            }
+        };
+    }
+
+    tokio::spawn(async move {
+        if let Err(err) = runner.handle_trigger(req).await {
+            warn!(profile = %runner.profile_name, error = %err, "trigger execution failed");
+        }
+    });
+
+    (
+        StatusCode::ACCEPTED,
+        Json(TriggerResponse {
+            status: "accepted".into(),
+            detail: None,
+            output: None,
+        }),
+    )
+}
+
+async fn handle_send_message(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(payload): Json<SendMessagePayload>,
+) -> (StatusCode, Json<SendMessageResponse>) {
+    if !check_host_header(&headers, &state.allowed_hosts) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(SendMessageResponse {
+                status: "forbidden".into(),
+                detail: Some("invalid Host header".into()),
+            }),
+        );
+    }
+
+    let Some(token_cfg) = authenticate_bearer(&headers, &state.scoped_tokens) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(SendMessageResponse {
+                status: "unauthorized".into(),
+                detail: Some("missing or invalid Bearer token".into()),
+            }),
+        );
+    };
+
+    if !token_cfg.profiles.iter().any(|p| p == &payload.profile) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(SendMessageResponse {
+                status: "forbidden".into(),
+                detail: Some(format!(
+                    "token '{}' not scoped for profile '{}'",
+                    token_cfg.name, payload.profile
+                )),
+            }),
+        );
+    }
+
+    if !payload.respect_quiet_hours && !token_cfg.allow_quiet_hours_override {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(SendMessageResponse {
+                status: "forbidden".into(),
+                detail: Some("token may not override quiet hours".into()),
+            }),
+        );
+    }
+
+    if let Some(ref key) = payload.idempotency_key {
+        match state
+            .db
+            .claim_trigger_idempotency(
+                key.clone(),
+                payload.profile.clone(),
+                "send_message".to_string(),
+            )
+            .await
+        {
+            Ok(false) => {
+                return (
+                    StatusCode::OK,
+                    Json(SendMessageResponse {
+                        status: "duplicate".into(),
+                        detail: Some(format!("idempotency_key '{key}' already processed")),
+                    }),
+                );
+            }
+            Ok(true) => {}
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(SendMessageResponse {
+                        status: "error".into(),
+                        detail: Some(err.to_string()),
+                    }),
+                );
+            }
+        }
+    }
+
+    let Some(runner) = state.runners.get(&payload.profile).cloned() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(SendMessageResponse {
+                status: "not_found".into(),
+                detail: Some(format!("profile '{}' is not active", payload.profile)),
+            }),
+        );
+    };
+
+    let Some(ref tg) = runner.tg else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(SendMessageResponse {
+                status: "bad_request".into(),
+                detail: Some(format!(
+                    "profile '{}' has no configured Telegram client",
+                    payload.profile
+                )),
+            }),
+        );
+    };
+
+    let chat_id = if let Some(cid) = payload.chat_id {
+        cid
+    } else if let Some(default_cid) = runner
+        .profile_cfg
+        .telegram
+        .as_ref()
+        .and_then(|t| t.default_chat_id)
+    {
+        default_cid
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(SendMessageResponse {
+                status: "bad_request".into(),
+                detail: Some(
+                    "profile has no telegram.default_chat_id and no chat_id provided".into(),
+                ),
+            }),
+        );
+    };
+
+    if !state.config.allowed_users.contains(&chat_id) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(SendMessageResponse {
+                status: "forbidden".into(),
+                detail: Some("chat_id is not in allowed_telegram_user_ids".into()),
+            }),
+        );
+    }
+
+    if is_no_reply(&payload.text) {
+        return (
+            StatusCode::OK,
+            Json(SendMessageResponse {
+                status: "suppressed".into(),
+                detail: None,
+            }),
+        );
+    }
+
+    if payload.respect_quiet_hours {
+        if let Some(deliver_after) = quiet_hours_defer_until(
+            &state.config.raw.hub.timezone,
+            &state.config.raw.hub.quiet_hours_start,
+            &state.config.raw.hub.quiet_hours_end,
+            chrono::Utc::now(),
+        ) {
+            match state
+                .db
+                .enqueue_deferred_notification(
+                    payload.profile.clone(),
+                    chat_id,
+                    payload.text.clone(),
+                    deliver_after,
+                )
+                .await
+            {
+                Ok(()) => {
+                    info!(
+                        profile = %runner.profile_name,
+                        deliver_after,
+                        "deferred send-message for quiet hours"
+                    );
+                    return (
+                        StatusCode::ACCEPTED,
+                        Json(SendMessageResponse {
+                            status: "deferred".into(),
+                            detail: Some(format!("deferred until {deliver_after}")),
+                        }),
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        profile = %runner.profile_name,
+                        error = %err,
+                        "failed to enqueue deferred send-message notification"
+                    );
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(SendMessageResponse {
+                            status: "error".into(),
+                            detail: Some(err.to_string()),
+                        }),
+                    );
+                }
+            }
+        }
+    }
+
+    match tg.send_long_message(chat_id, &payload.text, None, None).await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(SendMessageResponse {
+                status: "sent".into(),
+                detail: None,
+            }),
+        ),
+        Err(err) => {
+            warn!(profile = %runner.profile_name, error = %err, "send-message failed");
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(SendMessageResponse {
+                    status: "error".into(),
+                    detail: Some(err.to_string()),
+                }),
+            )
+        }
+    }
+}
+
+async fn handle_send_media(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(payload): Json<SendMediaPayload>,
+) -> (StatusCode, Json<SendMediaResponse>) {
+    if !check_host_header(&headers, &state.allowed_hosts) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(SendMediaResponse {
+                status: "forbidden".into(),
+                message_id: None,
+                detail: Some("invalid Host header".into()),
+            }),
+        );
+    }
+
+    let Some(token_cfg) = authenticate_bearer(&headers, &state.scoped_tokens) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(SendMediaResponse {
+                status: "unauthorized".into(),
+                message_id: None,
+                detail: Some("missing or invalid Bearer token".into()),
+            }),
+        );
+    };
+
+    if !token_cfg.profiles.iter().any(|p| p == &payload.profile) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(SendMediaResponse {
+                status: "forbidden".into(),
+                message_id: None,
+                detail: Some(format!(
+                    "token '{}' not scoped for profile '{}'",
+                    token_cfg.name, payload.profile
+                )),
+            }),
+        );
+    }
+
+    let kind = payload.kind.trim().to_ascii_lowercase();
+    if kind != "photo" && kind != "document" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(SendMediaResponse {
+                status: "bad_request".into(),
+                message_id: None,
+                detail: Some("kind must be 'photo' or 'document'".into()),
+            }),
+        );
+    }
+
+    let Some(runner) = state.runners.get(&payload.profile).cloned() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(SendMediaResponse {
+                status: "not_found".into(),
+                message_id: None,
+                detail: Some(format!("profile '{}' is not active", payload.profile)),
+            }),
+        );
+    };
+
+    // Expand & canonicalize target path, then enforce forbidden prefixes + profile workspace roots
+    let expanded = match expand_tilde_str(&payload.path) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(SendMediaResponse {
+                    status: "bad_request".into(),
+                    message_id: None,
+                    detail: Some(format!("invalid path: {err}")),
+                }),
+            );
+        }
+    };
+    let canon = match std::fs::canonicalize(&expanded) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(SendMediaResponse {
+                    status: "bad_request".into(),
+                    message_id: None,
+                    detail: Some(format!("media path cannot be resolved: {err}")),
+                }),
+            );
+        }
+    };
+    if !canon.is_file() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(SendMediaResponse {
+                status: "bad_request".into(),
+                message_id: None,
+                detail: Some("media path must be a regular file".into()),
+            }),
+        );
+    }
+    if let Err(err) = check_workspace_not_forbidden(&canon, &state.config.forbidden_prefixes) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(SendMediaResponse {
+                status: "forbidden".into(),
+                message_id: None,
+                detail: Some(err.to_string()),
+            }),
+        );
+    }
+
+    let mut allowed_roots: Vec<PathBuf> = Vec::new();
+    if let Ok(ws_exp) = expand_tilde_str(&runner.profile_cfg.workspace) {
+        if let Ok(ws_canon) = std::fs::canonicalize(&ws_exp) {
+            allowed_roots.push(ws_canon);
+        }
+    }
+    for root_str in &runner.profile_cfg.allowed_workspace_roots {
+        if let Ok(root_exp) = expand_tilde_str(root_str) {
+            if let Ok(root_canon) = std::fs::canonicalize(&root_exp) {
+                if !allowed_roots.contains(&root_canon) {
+                    allowed_roots.push(root_canon);
+                }
+            }
+        }
+    }
+
+    if !allowed_roots.iter().any(|root| canon.starts_with(root)) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(SendMediaResponse {
+                status: "forbidden".into(),
+                message_id: None,
+                detail: Some("media path is outside profile workspace or allowed_workspace_roots".into()),
+            }),
+        );
+    }
+
+    match tokio::fs::metadata(&canon).await {
+        Ok(meta) if meta.len() > MAX_ATTACHMENT_BYTES => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(SendMediaResponse {
+                    status: "payload_too_large".into(),
+                    message_id: None,
+                    detail: Some(format!(
+                        "media file exceeds 20 MiB cap ({} bytes)",
+                        meta.len()
+                    )),
+                }),
+            );
+        }
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(SendMediaResponse {
+                    status: "bad_request".into(),
+                    message_id: None,
+                    detail: Some(format!("failed to stat media file: {err}")),
+                }),
+            );
+        }
+        Ok(_) => {}
+    }
+
+    let chat_id = if let Some(cid) = payload.chat_id {
+        if !state.config.allowed_users.contains(&cid) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(SendMediaResponse {
+                    status: "forbidden".into(),
+                    message_id: None,
+                    detail: Some("chat_id is not in allowed_telegram_user_ids".into()),
+                }),
+            );
+        }
+        cid
+    } else if let Some(default_cid) = runner
+        .profile_cfg
+        .telegram
+        .as_ref()
+        .and_then(|t| t.default_chat_id)
+    {
+        default_cid
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(SendMediaResponse {
+                status: "bad_request".into(),
+                message_id: None,
+                detail: Some("profile has no telegram.default_chat_id and no chat_id provided".into()),
+            }),
+        );
+    };
+
+    let Some(ref tg) = runner.tg else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(SendMediaResponse {
+                status: "bad_request".into(),
+                message_id: None,
+                detail: Some(format!("profile '{}' has no configured Telegram client", payload.profile)),
+            }),
+        );
+    };
+
+    let send_res = if kind == "photo" {
+        tg.send_photo(chat_id, &canon, payload.caption.as_deref()).await
+    } else {
+        tg.send_document(chat_id, &canon, payload.caption.as_deref()).await
+    };
+
+    match send_res {
+        Ok(msg) => (
+            StatusCode::OK,
+            Json(SendMediaResponse {
+                status: "sent".into(),
+                message_id: Some(msg.message_id),
+                detail: None,
+            }),
+        ),
+        Err(err) => {
+            warn!(profile = %runner.profile_name, error = %err, "send-media failed");
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(SendMediaResponse {
+                    status: "error".into(),
+                    message_id: None,
+                    detail: Some(err.to_string()),
+                }),
+            )
+        }
+    }
+}
+
+/// Evaluate whether `now_utc` falls inside `[quiet_start, quiet_end)` in `tz_name` (e.g. `America/Chicago`).
+/// Returns `Some(deliver_after_unix)` if currently in quiet hours.
+pub fn quiet_hours_defer_until(
+    tz_name: &str,
+    quiet_start: &str,
+    quiet_end: &str,
+    now_utc: chrono::DateTime<chrono::Utc>,
+) -> Option<i64> {
+    let tz: Tz = tz_name.parse().ok()?;
+    let local = now_utc.with_timezone(&tz);
+    let start = NaiveTime::parse_from_str(quiet_start, "%H:%M").ok()?;
+    let end = NaiveTime::parse_from_str(quiet_end, "%H:%M").ok()?;
+    let cur = local.time();
+
+    let in_quiet = if start > end {
+        // Overnight window e.g. 23:00 -> 05:00
+        cur >= start || cur < end
+    } else if start < end {
+        cur >= start && cur < end
+    } else {
+        false
+    };
+
+    if !in_quiet {
+        return None;
+    }
+
+    let secs_until_end = if cur < end {
+        (end.num_seconds_from_midnight() - cur.num_seconds_from_midnight()) as i64
+    } else {
+        (86_400 - cur.num_seconds_from_midnight() + end.num_seconds_from_midnight()) as i64
+    };
+    Some(now_utc.timestamp() + secs_until_end.max(60))
+}
+
+pub fn is_no_reply(text: &str) -> bool {
+    let t = text.trim();
+    t.is_empty()
+        || t.eq_ignore_ascii_case("NO_REPLY")
+        || t.eq_ignore_ascii_case("SKIP_NOTIFY")
+        || t.eq_ignore_ascii_case("HEARTBEAT_OK")
+}
+
+pub async fn serve_http(
+    state: HttpState,
+    bind: &str,
+    max_body_bytes: usize,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    let app = build_router(state, max_body_bytes);
+    let listener = tokio::net::TcpListener::bind(bind)
+        .await
+        .with_context(|| format!("failed to bind tau HTTP listener on {bind}"))?;
+    info!(bind, "tau localhost HTTP API listening");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.changed().await;
+        })
+        .await?;
+    Ok(())
+}
+
+/// Periodically deliver quiet-hours deferred notifications once `deliver_after` passes.
+pub async fn run_deferred_delivery_loop(
+    db: Db,
+    runners: Arc<HashMap<String, Arc<ProfileRunner>>>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {
+                if let Ok(due) = db.pop_due_deferred_notifications().await {
+                    for (_id, profile, chat_id, text) in due {
+                        if let Some(runner) = runners.get(&profile) {
+                            if let Some(ref tg) = runner.tg {
+                                let _ = tg.send_long_message(chat_id, &text, None, None).await;
+                            }
+                        }
+                    }
+                }
+                let _ = unix_now();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::TauConfig;
+    use crate::telegram::TelegramClient;
+
+    fn test_config_toml(db_path: &std::path::Path, ws: &std::path::Path, q_start: &str, q_end: &str) -> String {
+        format!(
+            r#"
+[hub]
+name = "test-hub"
+state_db = "{db}"
+timezone = "UTC"
+quiet_hours_start = "{q_start}"
+quiet_hours_end = "{q_end}"
+
+[security]
+allowed_telegram_user_ids = [10001]
+
+[backends.mock]
+kind = "headless_cli"
+command = "/bin/echo"
+
+[profiles.alerts]
+workspace = "{ws}"
+primary_backend = "mock"
+
+[profiles.alerts.telegram]
+token_env = "TEST_BOT_TOKEN"
+default_chat_id = 10001
+
+[profiles.headless]
+workspace = "{ws}"
+primary_backend = "mock"
+"#,
+            db = db_path.display(),
+            ws = ws.display(),
+        )
+    }
+
+    #[tokio::test]
+    async fn send_message_auth_scope_idempotency_suppression_and_quiet_hours() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        // Force quiet hours to cover all 24h (00:00 -> 23:59, or compute window around current UTC hour)
+        let now_utc = chrono::Utc::now();
+        let start_hour = (now_utc.hour() + 23) % 24;
+        let end_hour = (now_utc.hour() + 2) % 24;
+        let q_start = format!("{start_hour:02}:00");
+        let q_end = format!("{end_hour:02}:00");
+
+        let raw: TauConfig = toml::from_str(&test_config_toml(&db_path, &ws, &q_start, &q_end)).unwrap();
+        let cfg = Arc::new(ResolvedConfig::from_raw(raw).unwrap());
+        let db = Db::open(&db_path).unwrap();
+
+        let tg = Arc::new(TelegramClient::new("bot_test".into(), "dummy".into()).unwrap());
+        let alerts_runner = ProfileRunner::new(
+            "alerts".into(),
+            cfg.raw.profiles["alerts"].clone(),
+            Arc::clone(&cfg),
+            db.clone(),
+            Arc::new(HashMap::new()),
+            Some(tg),
+        );
+        let headless_runner = ProfileRunner::new(
+            "headless".into(),
+            cfg.raw.profiles["headless"].clone(),
+            Arc::clone(&cfg),
+            db.clone(),
+            Arc::new(HashMap::new()),
+            None,
+        );
+
+        let mut runners = HashMap::new();
+        runners.insert("alerts".to_string(), alerts_runner);
+        runners.insert("headless".to_string(), headless_runner);
+
+        let token_cfg = HttpTokenConfig {
+            name: "notifier".into(),
+            token_env: "TEST_HTTP_TOKEN".into(),
+            profiles: vec!["alerts".into(), "headless".into(), "missing".into()],
+            targets: vec!["isolated".into()],
+            allow_quiet_hours_override: false,
+            side_effectful: false,
+        };
+
+        let state = Arc::new(HttpState {
+            config: Arc::clone(&cfg),
+            db: db.clone(),
+            runners: Arc::new(runners),
+            allowed_hosts: vec!["127.0.0.1:8787".into()],
+            scoped_tokens: vec![(token_cfg, "test-secret".into())],
+        });
+
+        let make_headers = |host: &str, auth: Option<&str>| {
+            let mut h = HeaderMap::new();
+            h.insert("host", host.parse().unwrap());
+            if let Some(a) = auth {
+                h.insert("authorization", a.parse().unwrap());
+            }
+            h
+        };
+
+        // 1. Bad Host -> 403
+        let (code, _) = handle_send_message(
+            State(Arc::clone(&state)),
+            make_headers("evil.example", Some("Bearer test-secret")),
+            Json(SendMessagePayload {
+                profile: "alerts".into(),
+                text: "hello".into(),
+                chat_id: None,
+                respect_quiet_hours: true,
+                idempotency_key: None,
+            }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::FORBIDDEN);
+
+        // 2. Missing Bearer -> 401
+        let (code, _) = handle_send_message(
+            State(Arc::clone(&state)),
+            make_headers("127.0.0.1:8787", None),
+            Json(SendMessagePayload {
+                profile: "alerts".into(),
+                text: "hello".into(),
+                chat_id: None,
+                respect_quiet_hours: true,
+                idempotency_key: None,
+            }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::UNAUTHORIZED);
+
+        // 3. Out-of-scope profile -> 403
+        let (code, _) = handle_send_message(
+            State(Arc::clone(&state)),
+            make_headers("127.0.0.1:8787", Some("Bearer test-secret")),
+            Json(SendMessagePayload {
+                profile: "other".into(),
+                text: "hello".into(),
+                chat_id: None,
+                respect_quiet_hours: true,
+                idempotency_key: None,
+            }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::FORBIDDEN);
+
+        // 4. Quiet hours override denied -> 403
+        let (code, _) = handle_send_message(
+            State(Arc::clone(&state)),
+            make_headers("127.0.0.1:8787", Some("Bearer test-secret")),
+            Json(SendMessagePayload {
+                profile: "alerts".into(),
+                text: "hello".into(),
+                chat_id: None,
+                respect_quiet_hours: false,
+                idempotency_key: None,
+            }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::FORBIDDEN);
+
+        // 5. Missing runner -> 404
+        let (code, _) = handle_send_message(
+            State(Arc::clone(&state)),
+            make_headers("127.0.0.1:8787", Some("Bearer test-secret")),
+            Json(SendMessagePayload {
+                profile: "missing".into(),
+                text: "hello".into(),
+                chat_id: None,
+                respect_quiet_hours: true,
+                idempotency_key: None,
+            }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+
+        // 6. Headless profile without Telegram -> 400
+        let (code, _) = handle_send_message(
+            State(Arc::clone(&state)),
+            make_headers("127.0.0.1:8787", Some("Bearer test-secret")),
+            Json(SendMessagePayload {
+                profile: "headless".into(),
+                text: "hello".into(),
+                chat_id: None,
+                respect_quiet_hours: true,
+                idempotency_key: None,
+            }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+
+        // 7. Unauthorized chat_id -> 403
+        let (code, _) = handle_send_message(
+            State(Arc::clone(&state)),
+            make_headers("127.0.0.1:8787", Some("Bearer test-secret")),
+            Json(SendMessagePayload {
+                profile: "alerts".into(),
+                text: "hello".into(),
+                chat_id: Some(99999),
+                respect_quiet_hours: true,
+                idempotency_key: None,
+            }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::FORBIDDEN);
+
+        // 8. NO_REPLY -> 200 suppressed
+        let (code, Json(resp)) = handle_send_message(
+            State(Arc::clone(&state)),
+            make_headers("127.0.0.1:8787", Some("Bearer test-secret")),
+            Json(SendMessagePayload {
+                profile: "alerts".into(),
+                text: "NO_REPLY".into(),
+                chat_id: None,
+                respect_quiet_hours: true,
+                idempotency_key: None,
+            }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(resp.status, "suppressed");
+
+        // 9. Quiet hours -> 202 deferred + idempotency duplicate on repeat
+        let (code, Json(resp)) = handle_send_message(
+            State(Arc::clone(&state)),
+            make_headers("127.0.0.1:8787", Some("Bearer test-secret")),
+            Json(SendMessagePayload {
+                profile: "alerts".into(),
+                text: "nightly digest ready".into(),
+                chat_id: None,
+                respect_quiet_hours: true,
+                idempotency_key: Some("msg-key-1".into()),
+            }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::ACCEPTED);
+        assert_eq!(resp.status, "deferred");
+
+        let (code, Json(dup_resp)) = handle_send_message(
+            State(Arc::clone(&state)),
+            make_headers("127.0.0.1:8787", Some("Bearer test-secret")),
+            Json(SendMessagePayload {
+                profile: "alerts".into(),
+                text: "nightly digest ready".into(),
+                chat_id: None,
+                respect_quiet_hours: true,
+                idempotency_key: Some("msg-key-1".into()),
+            }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(dup_resp.status, "duplicate");
+    }
+}

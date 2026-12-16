@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Example macOS launchd scheduled timer calling `tau trigger`.
+  Replace `/Users/alice` and `com.tau.morning-briefing` with your own paths/label,
+  copy into ~/Library/LaunchAgents/, and run:
+    launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.tau.morning-briefing.plist
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.tau.morning-briefing</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/alice/.local/bin/tau</string>
+    <string>--config</string>
+    <string>/Users/alice/.config/tau/config.toml</string>
+    <string>trigger</string>
+    <string>--profile</string>
+    <string>default</string>
+    <string>--target</string>
+    <string>active_chat</string>
+    <string>--source</string>
+    <string>morning-timer</string>
+    <string>--prompt</string>
+    <string>Prepare a concise morning briefing from STATE.md and today's notes, or reply NO_REPLY if nothing new.</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>7</integer>
+    <key>Minute</key>
+    <integer>0</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/Users/alice/Library/Logs/tau-timer.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/alice/Library/Logs/tau-timer.log</string>
+</dict>
+</plist>
