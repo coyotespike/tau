@@ -31,6 +31,13 @@ use uuid::Uuid;
 use crate::config::expand_tilde;
 
 pub const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
+/// Env var the tau daemon sets (to its own PID) on every spawned backend/agent child so a nested
+/// `tau update` can detect it is running inside the service and auto-switch to a detached restart.
+pub const SERVICE_PID_ENV: &str = "TAU_SERVICE_PID";
+/// Upper bound on parent-process hops when walking the ancestor chain (guards against cycles/races).
+const MAX_ANCESTOR_DEPTH: usize = 64;
+/// Upper bound on any single service-manager / `ps` probe used for auto-detach detection.
+const DETECTION_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_HEALTH_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -49,6 +56,8 @@ pub struct UpdateOptions {
     pub force: bool,
     pub no_restart: bool,
     pub detach_restart: bool,
+    /// Disable auto-switching to a detached restart when invoked from inside the tau service.
+    pub no_auto_detach: bool,
     pub service: Option<String>,
     pub codesign_identity: Option<String>,
     pub skip_config_check: bool,
@@ -69,6 +78,7 @@ impl UpdateOptions {
             force: false,
             no_restart: false,
             detach_restart: false,
+            no_auto_detach: false,
             service: None,
             codesign_identity: None,
             skip_config_check: false,
@@ -125,6 +135,157 @@ pub trait ServiceManager: Send + Sync {
     fn describe(&self) -> String;
     async fn is_active(&self) -> Result<bool>;
     async fn restart(&self, detach: bool) -> Result<()>;
+    /// Best-effort main PID of the running service (None when unknown / not running).
+    async fn main_pid(&self) -> Option<u32> {
+        None
+    }
+}
+
+/// Returns true when `target_pid` is a strict ancestor of `start_pid`.
+///
+/// `ppid_of` maps a PID to its parent PID (None on lookup failure). The walk is capped at
+/// `max_depth` hops, stops at PID 0/1 (init/launchd are never treated as the service), detects
+/// cycles, and fails safe to `false` on any lookup error.
+pub fn is_ancestor_pid<F>(start_pid: u32, target_pid: u32, max_depth: usize, mut ppid_of: F) -> bool
+where
+    F: FnMut(u32) -> Option<u32>,
+{
+    if target_pid <= 1 || start_pid == 0 || start_pid == target_pid {
+        return false;
+    }
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(start_pid);
+    let mut cur = start_pid;
+    for _ in 0..max_depth {
+        let Some(parent) = ppid_of(cur) else {
+            return false;
+        };
+        if parent == target_pid {
+            return true;
+        }
+        if parent <= 1 || !seen.insert(parent) {
+            return false;
+        }
+        cur = parent;
+    }
+    false
+}
+
+/// Parses a `TAU_SERVICE_PID` value; rejects empty, non-numeric, and PID 0/1.
+pub fn parse_service_pid(raw: Option<&str>) -> Option<u32> {
+    raw.map(str::trim)
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|pid| *pid > 1)
+}
+
+/// Pure core of [`running_inside_service`]: true if either the `TAU_SERVICE_PID` env PID or the
+/// service manager's main PID is an ancestor of `self_pid`.
+pub fn running_inside_service_with<F>(
+    self_pid: u32,
+    env_service_pid: Option<u32>,
+    service_main_pid: Option<u32>,
+    max_depth: usize,
+    mut ppid_of: F,
+) -> bool
+where
+    F: FnMut(u32) -> Option<u32>,
+{
+    if let Some(pid) = env_service_pid {
+        if is_ancestor_pid(self_pid, pid, max_depth, &mut ppid_of) {
+            return true;
+        }
+    }
+    if let Some(pid) = service_main_pid.filter(|p| Some(*p) != env_service_pid) {
+        if is_ancestor_pid(self_pid, pid, max_depth, &mut ppid_of) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extracts the PPID (4th field) from a Linux `/proc/<pid>/stat` line.
+/// The `comm` field may contain spaces/parens, so parse after the last `)`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_stat_ppid(stat: &str) -> Option<u32> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    let mut fields = rest.split_whitespace();
+    let _state = fields.next()?;
+    fields.next()?.parse().ok()
+}
+
+/// Extracts `"PID" = <n>;` from `launchctl list <label>` output.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_launchctl_list_pid(out: &str) -> Option<u32> {
+    out.lines()
+        .find_map(|line| {
+            let (key, val) = line.trim().split_once('=')?;
+            if key.trim().trim_matches('"') != "PID" {
+                return None;
+            }
+            val.trim().trim_end_matches(';').trim().parse::<u32>().ok()
+        })
+        .filter(|pid| *pid > 1)
+}
+
+/// Best-effort OS lookup of a process's parent PID. Fails safe to None.
+fn system_ppid_of(pid: u32) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        parse_proc_stat_ppid(&stat)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let out = StdCommand::new("ps")
+            .args(["-o", "ppid=", "-p", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Detects whether the current process descends from the running tau service, either via the
+/// daemon-injected `TAU_SERVICE_PID` env var or the service manager's main PID.
+/// Any error (timeouts, missing tools, unreadable /proc) fails safe to `false`.
+pub async fn running_inside_service(service: &dyn ServiceManager) -> bool {
+    let env_pid = parse_service_pid(std::env::var(SERVICE_PID_ENV).ok().as_deref());
+    let main_pid = tokio::time::timeout(DETECTION_PROBE_TIMEOUT, service.main_pid())
+        .await
+        .ok()
+        .flatten();
+    if env_pid.is_none() && main_pid.is_none() {
+        return false;
+    }
+    let self_pid = std::process::id();
+    let walk = tokio::task::spawn_blocking(move || {
+        running_inside_service_with(
+            self_pid,
+            env_pid,
+            main_pid,
+            MAX_ANCESTOR_DEPTH,
+            system_ppid_of,
+        )
+    });
+    matches!(
+        tokio::time::timeout(DETECTION_PROBE_TIMEOUT, walk).await,
+        Ok(Ok(true))
+    )
+}
+
+/// Whether auto-detach detection should run for these options. `--no-restart` and an explicit
+/// `--detach-restart` take precedence; `--no-auto-detach` and `--check` disable it.
+pub fn auto_detach_applicable(opts: &UpdateOptions) -> bool {
+    !opts.no_restart && !opts.detach_restart && !opts.no_auto_detach && !opts.check
 }
 
 /// Best-effort partial config loader so `tau update` works before `tau init` or during migrations.
@@ -1069,6 +1230,49 @@ impl ServiceManager for OsServiceManager {
             Ok(())
         }
     }
+
+    async fn main_pid(&self) -> Option<u32> {
+        #[cfg(target_os = "macos")]
+        {
+            let out = TokioCommand::new("launchctl")
+                .args(["list", &self.service_name])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .output()
+                .await
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            parse_launchctl_list_pid(&String::from_utf8_lossy(&out.stdout))
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let out = TokioCommand::new("systemctl")
+                .args(["--user", "show", "-p", "MainPID", "--value", &self.service_name])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .output()
+                .await
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|pid| *pid > 1)
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            None
+        }
+    }
 }
 
 /// Run `tau update` using the real OS service manager and production GitHub API base URL.
@@ -1079,6 +1283,21 @@ pub async fn run_update(opts: &UpdateOptions) -> Result<UpdateOutcome> {
         .as_ref()
         .and_then(|h| h.service_name.as_deref());
     let service = OsServiceManager::resolve(opts.service.as_deref(), svc_name);
+
+    // A synchronous restart would kill an agent that runs `tau update` from inside the service
+    // (e.g. an ACP backend spawned by the daemon) mid-turn, so auto-switch to a detached restart.
+    if auto_detach_applicable(opts) && running_inside_service(&service).await {
+        let note = format!(
+            "note: detected invocation from inside {}; using detached restart (pass --no-auto-detach to force a synchronous restart)",
+            service.describe()
+        );
+        info!(service = %service.describe(), "auto-detaching restart: invoked from inside service");
+        eprintln!("{note}");
+        let mut effective = opts.clone();
+        effective.detach_restart = true;
+        return run_update_with_runtime(&effective, &UpdateRuntime::default(), &service).await;
+    }
+
     run_update_with_runtime(opts, &UpdateRuntime::default(), &service).await
 }
 
@@ -1658,5 +1877,156 @@ mod tests {
             "x86_64-unknown-linux-gnu"
         );
         assert!(target_triple_for("riscv64", "linux").is_err());
+    }
+
+    /// Fake process table: child -> parent.
+    fn fake_ppid(table: &[(u32, u32)]) -> impl FnMut(u32) -> Option<u32> + '_ {
+        move |pid| table.iter().find(|(c, _)| *c == pid).map(|(_, p)| *p)
+    }
+
+    // Chain: 500 (tau update) -> 400 (sh) -> 300 (agy acp) -> 200 (tau daemon) -> 1 (init)
+    const CHAIN: &[(u32, u32)] = &[(500, 400), (400, 300), (300, 200), (200, 1)];
+
+    #[test]
+    fn ancestor_found_in_chain() {
+        assert!(is_ancestor_pid(500, 200, 64, fake_ppid(CHAIN)));
+        assert!(is_ancestor_pid(500, 400, 64, fake_ppid(CHAIN)));
+    }
+
+    #[test]
+    fn ancestor_not_found_or_unsafe_target() {
+        assert!(!is_ancestor_pid(500, 999, 64, fake_ppid(CHAIN)));
+        // Self is not its own ancestor; PID 0/1 are never treated as the service.
+        assert!(!is_ancestor_pid(500, 500, 64, fake_ppid(CHAIN)));
+        assert!(!is_ancestor_pid(500, 1, 64, fake_ppid(CHAIN)));
+        assert!(!is_ancestor_pid(500, 0, 64, fake_ppid(CHAIN)));
+        // Lookup failure mid-walk fails safe.
+        assert!(!is_ancestor_pid(500, 200, 64, fake_ppid(&[(500, 400)])));
+    }
+
+    #[test]
+    fn ancestor_walk_handles_cycles_and_depth_cap() {
+        let cycle = &[(10, 11), (11, 12), (12, 10)];
+        let mut calls = 0;
+        let found = is_ancestor_pid(10, 999, 64, |pid| {
+            calls += 1;
+            fake_ppid(cycle)(pid)
+        });
+        assert!(!found);
+        assert!(calls <= 3, "cycle must be detected, got {calls} lookups");
+
+        // Depth cap: target is 5 hops up, cap of 3 must not reach it; cap of 5 must.
+        let deep = &[(1000, 999), (999, 998), (998, 997), (997, 996), (996, 995)];
+        assert!(!is_ancestor_pid(1000, 995, 3, fake_ppid(deep)));
+        assert!(is_ancestor_pid(1000, 995, 5, fake_ppid(deep)));
+
+        // Unbounded synthetic chain terminates at the cap.
+        let mut hops = 0;
+        assert!(!is_ancestor_pid(1_000_000, 7, 64, |pid| {
+            hops += 1;
+            Some(pid - 1)
+        }));
+        assert_eq!(hops, 64);
+    }
+
+    #[test]
+    fn stale_env_pid_not_in_chain_is_false() {
+        // TAU_SERVICE_PID points at a dead/reused PID outside our ancestry, and no service main PID.
+        assert!(!running_inside_service_with(
+            500,
+            Some(4242),
+            None,
+            64,
+            fake_ppid(CHAIN)
+        ));
+        // Stale env PID but service main PID is an ancestor => true via fallback.
+        assert!(running_inside_service_with(
+            500,
+            Some(4242),
+            Some(200),
+            64,
+            fake_ppid(CHAIN)
+        ));
+        // Env PID ancestor => true.
+        assert!(running_inside_service_with(
+            500,
+            Some(200),
+            None,
+            64,
+            fake_ppid(CHAIN)
+        ));
+        // Neither signal available => false.
+        assert!(!running_inside_service_with(
+            500,
+            None,
+            None,
+            64,
+            fake_ppid(CHAIN)
+        ));
+        // Service main PID not an ancestor (e.g. plain terminal invocation) => false.
+        assert!(!running_inside_service_with(
+            500,
+            None,
+            Some(4242),
+            64,
+            fake_ppid(CHAIN)
+        ));
+    }
+
+    #[test]
+    fn parse_service_pid_rejects_garbage() {
+        assert_eq!(parse_service_pid(Some(" 1234 ")), Some(1234));
+        assert_eq!(parse_service_pid(Some("")), None);
+        assert_eq!(parse_service_pid(Some("abc")), None);
+        assert_eq!(parse_service_pid(Some("-5")), None);
+        assert_eq!(parse_service_pid(Some("1")), None);
+        assert_eq!(parse_service_pid(Some("0")), None);
+        assert_eq!(parse_service_pid(None), None);
+    }
+
+    #[test]
+    fn parse_proc_stat_and_launchctl_list_pid() {
+        assert_eq!(
+            parse_proc_stat_ppid("1234 (agy acp) S 567 1234 1234 0 -1"),
+            Some(567)
+        );
+        assert_eq!(
+            parse_proc_stat_ppid("99 (weird) name)) R 42 99 99 0"),
+            Some(42)
+        );
+        assert_eq!(parse_proc_stat_ppid("garbage"), None);
+
+        let out = "{\n\t\"LimitLoadToSessionType\" = \"Aqua\";\n\t\"Label\" = \"com.example.tau\";\n\t\"OnDemand\" = false;\n\t\"LastExitStatus\" = 0;\n\t\"PID\" = 8123;\n\t\"Program\" = \"/usr/local/bin/tau\";\n};\n";
+        assert_eq!(parse_launchctl_list_pid(out), Some(8123));
+        assert_eq!(
+            parse_launchctl_list_pid("{\n\t\"Label\" = \"x\";\n\t\"LastExitStatus\" = 0;\n};"),
+            None
+        );
+    }
+
+    #[test]
+    fn auto_detach_respects_flag_precedence() {
+        let base = UpdateOptions::default_with_config(PathBuf::from("/tmp/c.toml"));
+        assert!(auto_detach_applicable(&base));
+        for mutate in [
+            (|o: &mut UpdateOptions| o.no_restart = true) as fn(&mut UpdateOptions),
+            |o| o.detach_restart = true,
+            |o| o.no_auto_detach = true,
+            |o| o.check = true,
+        ] {
+            let mut o = base.clone();
+            mutate(&mut o);
+            assert!(!auto_detach_applicable(&o));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_ppid_lookup_matches_std_parent_id() {
+        let me = std::process::id();
+        let parent = std::os::unix::process::parent_id();
+        assert_eq!(system_ppid_of(me), Some(parent));
+        let found = is_ancestor_pid(me, parent, MAX_ANCESTOR_DEPTH, system_ppid_of);
+        assert!(found || parent <= 1);
     }
 }

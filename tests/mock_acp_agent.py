@@ -9,9 +9,39 @@ import threading
 import time
 
 MODE = os.environ.get("MOCK_ACP_MODE", "resume")  # "resume" or "load_only"
+ADVERTISE_CATALOG = os.environ.get("MOCK_ACP_ADVERTISE_CATALOG", "0") == "1"
 SESSIONS = {}
 NEXT_SID = 1
 SEND_LOCK = threading.Lock()
+
+
+def mock_config_options():
+    if not ADVERTISE_CATALOG:
+        return []
+    return [
+        {
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "options": [
+                {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                {"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"},
+                {"value": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5"},
+                {"value": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+            ],
+        },
+        {
+            "id": "thought_level",
+            "name": "Thought Level",
+            "category": "thought_level",
+            "options": [
+                {"value": "low", "name": "Low"},
+                {"value": "medium", "name": "Medium"},
+                {"value": "high", "name": "High"},
+                {"value": "xhigh", "name": "Max"},
+            ],
+        },
+    ]
 
 
 def send(obj):
@@ -65,12 +95,18 @@ def main():
             sid = f"mock-sess-{NEXT_SID}"
             NEXT_SID += 1
             SESSIONS[sid] = {"config": {}, "history": []}
-            send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}})
+            result = {"sessionId": sid}
+            if ADVERTISE_CATALOG:
+                result["configOptions"] = mock_config_options()
+            send({"jsonrpc": "2.0", "id": req_id, "result": result})
 
         elif method == "session/resume":
             sid = params["sessionId"]
             SESSIONS.setdefault(sid, {"config": {}, "history": []})
-            send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}})
+            result = {"sessionId": sid}
+            if ADVERTISE_CATALOG:
+                result["configOptions"] = mock_config_options()
+            send({"jsonrpc": "2.0", "id": req_id, "result": result})
 
         elif method == "session/load":
             sid = params["sessionId"]
@@ -119,6 +155,8 @@ def main():
         elif method == "session/prompt":
             sid = params["sessionId"]
             text = (params.get("prompt") or [{}])[0].get("text", "")
+            sess = SESSIONS.setdefault(sid, {"config": {}, "history": []})
+            sess["history"].append(text)
             # Match mock TRIGGER_* directives only against non-context-bridge lines
             # while still preserving full `text` for the default ECHO response.
             trigger_text = "\n".join(
@@ -134,6 +172,11 @@ def main():
 
             if "TRIGGER_SLOW_TURN" in trigger_text:
                 # Signal that the turn is active, then wait until `session/cancel` arrives.
+                if "TRIGGER_SLOW_TURN_READY:" in trigger_text:
+                    ready_path = trigger_text.split("TRIGGER_SLOW_TURN_READY:", 1)[1].split()[0].strip()
+                    with open(ready_path, "w") as rf:
+                        rf.write(sid)
+                        rf.flush()
                 send({
                     "jsonrpc": "2.0",
                     "method": "session/update",
@@ -150,6 +193,7 @@ def main():
                     if next_msg is None:
                         return
                     if next_msg.get("method") == "session/cancel":
+                        sess["cancelled"] = sess.get("cancelled", 0) + 1
                         send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled"}})
                         break
                 continue
@@ -395,8 +439,33 @@ def main():
                 send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
                 continue
 
+            if "SHOW_SESSION_INFO" in trigger_text:
+                reply = (
+                    f"SID={sid}|CANCELLED={sess.get('cancelled', 0)}"
+                    f"|HISTORY_COUNT={len(sess.get('history', []))}|ECHO:{text}"
+                )
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}},
+                    },
+                })
+                send({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "stopReason": "end_turn",
+                        "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+                    },
+                })
+                continue
+
             cfg = SESSIONS.get(sid, {}).get("config", {})
             reply = f"ECHO:{text}|MODEL={cfg.get('model', 'unset')}"
+            if ADVERTISE_CATALOG:
+                reply += f"|EFFORT={cfg.get('thought_level', 'unset')}"
             send({
                 "jsonrpc": "2.0",
                 "method": "session/update",

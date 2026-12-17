@@ -203,6 +203,10 @@ impl BoardCli {
     async fn run_cmd(&self, args: &[&str]) -> Result<String> {
         let out = Command::new(&self.cli_path)
             .args(args)
+            .env(
+                crate::update::SERVICE_PID_ENV,
+                std::process::id().to_string(),
+            )
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

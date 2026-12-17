@@ -8,7 +8,7 @@
 //! - Non-blocking demux reader (16 MiB line cap) + continuous 64 KiB stderr ring buffer
 //! - `process_group(0)` + `kill_on_drop(true)` + `killpg` (`SIGTERM` -> 2s -> `SIGKILL`)
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -27,9 +27,9 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use tracing::{debug, info, warn};
 
 use crate::backend::{
-    AgentBackend, AsyncSessionEvent, ControlEvent, IdlePermissionRequest, PermissionDecision,
-    PermissionOption, PromptInput, RequestId, SessionHandle, SessionOverrides, StopReason,
-    TurnSink, TurnView, UsageStats,
+    AgentBackend, AsyncSessionEvent, BackendConfigCatalog, ConfigOptionChoice, ControlEvent,
+    IdlePermissionRequest, PermissionDecision, PermissionOption, PromptInput, RequestId,
+    SessionHandle, SessionOverrides, StopReason, TurnSink, TurnView, UsageStats,
 };
 use crate::config::{expand_tilde_str, BackendConfig};
 
@@ -107,6 +107,10 @@ pub mod wire {
         },
         #[serde(rename = "tool_call")]
         ToolCall {
+            #[serde(rename = "toolCallId", default)]
+            tool_call_id: Option<String>,
+            #[serde(default)]
+            id: Option<String>,
             #[serde(default)]
             name: Option<String>,
             #[serde(default)]
@@ -116,6 +120,10 @@ pub mod wire {
         },
         #[serde(rename = "tool_call_update")]
         ToolCallUpdate {
+            #[serde(rename = "toolCallId", default)]
+            tool_call_id: Option<String>,
+            #[serde(default)]
+            id: Option<String>,
             #[serde(default)]
             name: Option<String>,
             #[serde(default)]
@@ -147,6 +155,8 @@ pub mod wire {
 
     #[derive(Debug, Clone, Default, Deserialize)]
     pub struct PermissionToolCall {
+        #[serde(rename = "toolCallId", default)]
+        pub tool_call_id: Option<String>,
         #[serde(default)]
         pub name: Option<String>,
         #[serde(default)]
@@ -184,7 +194,13 @@ struct ActiveTurnState {
     sink: TurnSink,
     text: String,
     tool_latched: bool,
+    seen_tool_call_ids: HashSet<String>,
+    anonymous_tool_calls: u32,
     pending_perm_ids: Vec<RequestId>,
+}
+
+fn is_ephemeral_process_key(key: &str) -> bool {
+    key.contains("::job:") || key.contains("::review:")
 }
 
 enum SessionModeState {
@@ -252,8 +268,16 @@ impl AcpProcess {
             c
         };
 
+        // TAU_SERVICE_PID lets a nested `tau update` detect it runs inside the service and
+        // auto-detach its restart. On the sudo path it is set on sudo's own environment (like
+        // `env` above) rather than forced via `--preserve-env`/`VAR=val`, which a restrictive
+        // sudoers policy may reject; it survives only if sudoers keeps it (e.g. `env_keep`).
         cmd.env_clear()
             .envs(env)
+            .env(
+                crate::update::SERVICE_PID_ENV,
+                std::process::id().to_string(),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -585,6 +609,16 @@ async fn run_stdout_demux(
                                     turn.tool_latched = true;
                                     turn.pending_perm_ids.push(req_id.clone());
                                     let _ = turn.sink.control_tx.send(ControlEvent::ToolActivitySeen);
+                                    if let Some(ref cid) = params.tool_call.tool_call_id {
+                                        if turn.seen_tool_call_ids.insert(cid.clone()) {
+                                            let _ = turn.sink.control_tx.send(ControlEvent::ToolCallCounted);
+                                        }
+                                    } else if turn.seen_tool_call_ids.is_empty()
+                                        && turn.anonymous_tool_calls == 0
+                                    {
+                                        turn.anonymous_tool_calls += 1;
+                                        let _ = turn.sink.control_tx.send(ControlEvent::ToolCallCounted);
+                                    }
                                     let _ = turn.sink.control_tx.send(ControlEvent::PermissionRequest {
                                         process_epoch: epoch,
                                         request_id: req_id,
@@ -753,8 +787,13 @@ async fn run_stdout_demux(
                                     }
                                 }
                             }
-                            wire::SessionUpdateKind::ToolCall { name, title, status }
-                            | wire::SessionUpdateKind::ToolCallUpdate { name, title, status } => {
+                            wire::SessionUpdateKind::ToolCall {
+                                tool_call_id,
+                                id,
+                                name,
+                                title,
+                                status,
+                            } => {
                                 if !turn.tool_latched {
                                     turn.tool_latched = true;
                                     let _ = turn.sink.control_tx.send(ControlEvent::ToolActivitySeen);
@@ -762,6 +801,53 @@ async fn run_stdout_demux(
                                 let label = title
                                     .or(name)
                                     .unwrap_or_else(|| "Running tool".to_string());
+                                let is_new_call =
+                                    if let Some(cid) = tool_call_id.or(id).filter(|s| !s.is_empty()) {
+                                        turn.seen_tool_call_ids.insert(cid)
+                                    } else {
+                                        turn.anonymous_tool_calls += 1;
+                                        true
+                                    };
+                                if is_new_call {
+                                    let _ = turn.sink.control_tx.send(ControlEvent::ToolCallCounted);
+                                    let _ = turn.sink.control_tx.send(ControlEvent::ToolLabelObserved {
+                                        label: label.clone(),
+                                    });
+                                }
+                                let active_tool = match status.as_deref() {
+                                    Some("completed") | Some("failed") => None,
+                                    _ => Some(label),
+                                };
+                                let _ = turn.sink.view_tx.send(TurnView {
+                                    text: turn.text.clone(),
+                                    active_tool,
+                                    updated_at: Some(Instant::now()),
+                                });
+                            }
+                            wire::SessionUpdateKind::ToolCallUpdate {
+                                tool_call_id,
+                                id,
+                                name,
+                                title,
+                                status,
+                            } => {
+                                if !turn.tool_latched {
+                                    turn.tool_latched = true;
+                                    let _ = turn.sink.control_tx.send(ControlEvent::ToolActivitySeen);
+                                }
+                                let label = title
+                                    .or(name)
+                                    .unwrap_or_else(|| "Running tool".to_string());
+                                if let Some(cid) = tool_call_id.or(id).filter(|s| !s.is_empty()) {
+                                    if turn.seen_tool_call_ids.insert(cid) {
+                                        let _ = turn.sink.control_tx.send(ControlEvent::ToolCallCounted);
+                                        let _ = turn.sink.control_tx.send(
+                                            ControlEvent::ToolLabelObserved {
+                                                label: label.clone(),
+                                            },
+                                        );
+                                    }
+                                }
                                 let active_tool = match status.as_deref() {
                                     Some("completed") | Some("failed") => None,
                                     _ => Some(label),
@@ -821,6 +907,115 @@ async fn read_line_capped<R: AsyncBufReadExt + Unpin>(
     }
 }
 
+fn push_unique_choice(
+    out: &mut Vec<ConfigOptionChoice>,
+    seen: &mut HashSet<String>,
+    value: &str,
+    label: Option<&str>,
+) {
+    let trimmed_val = value.trim();
+    if trimmed_val.is_empty() || !seen.insert(trimmed_val.to_string()) {
+        return;
+    }
+    let clean_label = label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed_val)
+        .to_string();
+    out.push(ConfigOptionChoice {
+        value: trimmed_val.to_string(),
+        label: clean_label,
+    });
+}
+
+fn extract_option_choices(
+    options: &[Value],
+    out: &mut Vec<ConfigOptionChoice>,
+    seen: &mut HashSet<String>,
+) {
+    for item in options {
+        if let Some(s) = item.as_str() {
+            push_unique_choice(out, seen, s, None);
+            continue;
+        }
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if let Some(nested) = obj.get("options").and_then(|v| v.as_array()) {
+            extract_option_choices(nested, out, seen);
+            continue;
+        }
+        let val = obj
+            .get("value")
+            .or_else(|| obj.get("modelId"))
+            .or_else(|| obj.get("id"))
+            .and_then(|v| v.as_str());
+        let label = obj
+            .get("name")
+            .or_else(|| obj.get("label"))
+            .or_else(|| obj.get("title"))
+            .and_then(|v| v.as_str());
+        if let Some(v) = val {
+            push_unique_choice(out, seen, v, label);
+        }
+    }
+}
+
+/// Extract available models and thought levels from ACP `session/new`, `session/resume`,
+/// `session/load`, or `session/set_config_option` result payloads.
+pub fn parse_acp_config_catalog(val: &Value) -> BackendConfigCatalog {
+    let mut models = Vec::new();
+    let mut seen_models = HashSet::new();
+    let mut thought_levels = Vec::new();
+    let mut seen_levels = HashSet::new();
+
+    if let Some(config_options) = val.get("configOptions").and_then(|v| v.as_array()) {
+        for opt in config_options {
+            let Some(obj) = opt.as_object() else {
+                continue;
+            };
+            let id = obj
+                .get("id")
+                .or_else(|| obj.get("configId"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let category = obj
+                .get("category")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let Some(opts) = obj.get("options").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            if id == "model" || category == "model" {
+                extract_option_choices(opts, &mut models, &mut seen_models);
+            } else if matches!(
+                id.as_str(),
+                "thought_level" | "effort" | "reasoning_effort" | "thinking_level"
+            ) || category == "thought_level"
+            {
+                extract_option_choices(opts, &mut thought_levels, &mut seen_levels);
+            }
+        }
+    }
+
+    if let Some(avail_models) = val
+        .get("models")
+        .and_then(|m| m.get("availableModels"))
+        .and_then(|v| v.as_array())
+    {
+        extract_option_choices(avail_models, &mut models, &mut seen_models);
+    }
+
+    BackendConfigCatalog {
+        models,
+        thought_levels,
+    }
+}
+
 /// Manages warm `AcpProcess` instances for a configured ACP backend with LRU eviction.
 pub struct AcpBackend {
     id: String,
@@ -830,6 +1025,9 @@ pub struct AcpBackend {
     /// Keyed by `process_key` (defaults to `profile_name`; background jobs use `<profile>::job:<id>`)
     /// so distinct profiles and detached workers never share or evict each other's ACP subprocess.
     processes: Mutex<HashMap<String, Arc<AcpProcess>>>,
+    /// Cached dynamic ACP config options (available models & thought levels) keyed by profile name
+    /// plus `"*"` for the most recently observed catalog on this backend.
+    config_catalogs: Mutex<HashMap<String, BackendConfigCatalog>>,
 }
 
 impl AcpBackend {
@@ -840,6 +1038,24 @@ impl AcpBackend {
             max_warm_processes: max_warm_processes.max(1),
             epoch_counter: AtomicU64::new(1),
             processes: Mutex::new(HashMap::new()),
+            config_catalogs: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn record_config_catalog(&self, profile_name: &str, val: &Value) {
+        let parsed = parse_acp_config_catalog(val);
+        if parsed.models.is_empty() && parsed.thought_levels.is_empty() {
+            return;
+        }
+        let mut catalogs = self.config_catalogs.lock().await;
+        for key in [profile_name.to_string(), "*".to_string()] {
+            let entry = catalogs.entry(key).or_default();
+            if !parsed.models.is_empty() {
+                entry.models = parsed.models.clone();
+            }
+            if !parsed.thought_levels.is_empty() {
+                entry.thought_levels = parsed.thought_levels.clone();
+            }
         }
     }
 
@@ -851,7 +1067,7 @@ impl AcpBackend {
         run_as_user: Option<&str>,
         args_override: Option<&[String]>,
     ) -> Result<Arc<AcpProcess>> {
-        let is_job = process_key.contains("::job:");
+        let is_ephemeral = is_ephemeral_process_key(process_key);
         {
             let mut map = self.processes.lock().await;
             if let Some(existing) = map.get(process_key) {
@@ -862,15 +1078,15 @@ impl AcpBackend {
                 map.remove(process_key);
             }
 
-            // Enforce `max_warm_processes` via LRU eviction ONLY among non-job warm processes.
-            // Detached `::job:` workers are bounded by JobManager's semaphore and torn down on close,
+            // Enforce `max_warm_processes` via LRU eviction ONLY among non-ephemeral warm processes.
+            // Detached `::job:` / `::review:` workers are bounded and torn down on close,
             // so they NEVER evict an interactive main-chat ACP process.
-            if !is_job {
-                let warm_count = map.keys().filter(|k| !k.contains("::job:")).count();
+            if !is_ephemeral {
+                let warm_count = map.keys().filter(|k| !is_ephemeral_process_key(k)).count();
                 if warm_count >= self.max_warm_processes {
                     let mut oldest: Option<(String, Instant)> = None;
                     for (k, proc_ref) in map.iter() {
-                        if k.contains("::job:") {
+                        if is_ephemeral_process_key(k) {
                             continue;
                         }
                         let has_active_turn = proc_ref
@@ -938,6 +1154,7 @@ impl AcpBackend {
 
     async fn apply_config_options(
         &self,
+        profile_name: &str,
         proc_handle: &AcpProcess,
         session_id: &str,
         overrides: &SessionOverrides,
@@ -962,7 +1179,7 @@ impl AcpBackend {
         ] {
             if let Some(val) = maybe_val {
                 if !val.is_empty() {
-                    if let Err(err) = proc_handle
+                    match proc_handle
                         .rpc_call(
                             "session/set_config_option",
                             json!({
@@ -974,13 +1191,18 @@ impl AcpBackend {
                         )
                         .await
                     {
-                        warn!(
-                            backend = %self.id,
-                            config_id,
-                            value = val,
-                            error = %err,
-                            "failed to apply ACP session/set_config_option"
-                        );
+                        Ok(resp_val) => {
+                            self.record_config_catalog(profile_name, &resp_val).await;
+                        }
+                        Err(err) => {
+                            warn!(
+                                backend = %self.id,
+                                config_id,
+                                value = val,
+                                error = %err,
+                                "failed to apply ACP session/set_config_option"
+                            );
+                        }
                     }
                 }
             }
@@ -1032,14 +1254,20 @@ impl AgentBackend for AcpBackend {
                     )
                     .await;
                 if let Ok(val) = res {
+                    self.record_config_catalog(profile_name, &val).await;
                     let opened: wire::SessionOpenResult = serde_json::from_value(val)?;
                     proc_handle
                         .sessions
                         .lock()
                         .await
                         .insert(opened.session_id.clone(), SessionModeState::Idle);
-                    self.apply_config_options(&proc_handle, &opened.session_id, overrides)
-                        .await;
+                    self.apply_config_options(
+                        profile_name,
+                        &proc_handle,
+                        &opened.session_id,
+                        overrides,
+                    )
+                    .await;
                     return Ok(SessionHandle {
                         profile_name: profile_name.to_string(),
                         process_key,
@@ -1070,14 +1298,20 @@ impl AgentBackend for AcpBackend {
                     .await;
                 match res {
                     Ok(val) => {
+                        self.record_config_catalog(profile_name, &val).await;
                         let opened: wire::SessionOpenResult = serde_json::from_value(val)?;
                         proc_handle
                             .sessions
                             .lock()
                             .await
                             .insert(opened.session_id.clone(), SessionModeState::Idle);
-                        self.apply_config_options(&proc_handle, &opened.session_id, overrides)
-                            .await;
+                        self.apply_config_options(
+                            profile_name,
+                            &proc_handle,
+                            &opened.session_id,
+                            overrides,
+                        )
+                        .await;
                         return Ok(SessionHandle {
                             profile_name: profile_name.to_string(),
                             process_key,
@@ -1108,13 +1342,14 @@ impl AgentBackend for AcpBackend {
             )
             .await
             .context("ACP session/new failed")?;
+        self.record_config_catalog(profile_name, &val).await;
         let opened: wire::SessionOpenResult = serde_json::from_value(val)?;
         proc_handle
             .sessions
             .lock()
             .await
             .insert(opened.session_id.clone(), SessionModeState::Idle);
-        self.apply_config_options(&proc_handle, &opened.session_id, overrides)
+        self.apply_config_options(profile_name, &proc_handle, &opened.session_id, overrides)
             .await;
 
         Ok(SessionHandle {
@@ -1148,6 +1383,8 @@ impl AgentBackend for AcpBackend {
                     sink,
                     text: String::new(),
                     tool_latched: false,
+                    seen_tool_call_ids: HashSet::new(),
+                    anonymous_tool_calls: 0,
                     pending_perm_ids: Vec::new(),
                 }),
             );
@@ -1324,7 +1561,7 @@ impl AgentBackend for AcpBackend {
         value: &str,
     ) -> Result<()> {
         let proc_handle = self.get_process(&session.process_key).await?;
-        proc_handle
+        let val = proc_handle
             .rpc_call(
                 "session/set_config_option",
                 json!({
@@ -1335,7 +1572,17 @@ impl AgentBackend for AcpBackend {
                 Duration::from_secs(15),
             )
             .await?;
+        self.record_config_catalog(&session.profile_name, &val).await;
         Ok(())
+    }
+
+    async fn cached_config_catalog(&self, profile_name: &str) -> BackendConfigCatalog {
+        let catalogs = self.config_catalogs.lock().await;
+        catalogs
+            .get(profile_name)
+            .or_else(|| catalogs.get("*"))
+            .cloned()
+            .unwrap_or_default()
     }
 
     async fn close_session(&self, session: &SessionHandle) -> Result<()> {
@@ -1371,8 +1618,8 @@ impl AgentBackend for AcpBackend {
                 .await;
         }
 
-        // Immediately tear down ephemeral background-job ACP worker processes to keep RSS low.
-        if session.process_key.contains("::job:") {
+        // Immediately tear down ephemeral background-job / self-review ACP worker processes to keep RSS low.
+        if is_ephemeral_process_key(&session.process_key) {
             let removed = {
                 let mut map = self.processes.lock().await;
                 if map

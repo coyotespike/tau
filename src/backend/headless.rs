@@ -151,6 +151,10 @@ impl AgentBackend for HeadlessCliBackend {
             .current_dir(&session.workspace)
             .env_clear()
             .envs(&self.config.env)
+            .env(
+                crate::update::SERVICE_PID_ENV,
+                std::process::id().to_string(),
+            )
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -366,9 +370,14 @@ fn parse_headless_event(
                             *tool_latched = true;
                             let _ = sink.control_tx.send(ControlEvent::ToolActivitySeen);
                         }
+                        let label = st.replace('_', " ");
+                        let _ = sink.control_tx.send(ControlEvent::ToolCallCounted);
+                        let _ = sink
+                            .control_tx
+                            .send(ControlEvent::ToolLabelObserved { label: label.clone() });
                         let _ = sink.view_tx.send(TurnView {
                             text: text.clone(),
-                            active_tool: Some(st.replace('_', " ")),
+                            active_tool: Some(label),
                             updated_at: Some(Instant::now()),
                         });
                     }
@@ -421,6 +430,10 @@ fn parse_headless_event(
                                     .and_then(|n| n.as_str())
                                     .unwrap_or("tool")
                                     .to_string();
+                                let _ = sink.control_tx.send(ControlEvent::ToolCallCounted);
+                                let _ = sink
+                                    .control_tx
+                                    .send(ControlEvent::ToolLabelObserved { label: name.clone() });
                                 let _ = sink.view_tx.send(TurnView {
                                     text: text.clone(),
                                     active_tool: Some(name),
@@ -459,9 +472,12 @@ fn parse_headless_event(
                                 });
                             }
                         }
-                        Some("command_execution") | Some("mcp_tool_call") if !*tool_latched => {
-                            *tool_latched = true;
-                            let _ = sink.control_tx.send(ControlEvent::ToolActivitySeen);
+                        Some("command_execution") | Some("mcp_tool_call") => {
+                            if !*tool_latched {
+                                *tool_latched = true;
+                                let _ = sink.control_tx.send(ControlEvent::ToolActivitySeen);
+                            }
+                            let _ = sink.control_tx.send(ControlEvent::ToolCallCounted);
                         }
                         _ => {}
                     }
@@ -522,6 +538,10 @@ fn parse_headless_event(
                     *tool_latched = true;
                     let _ = sink.control_tx.send(ControlEvent::ToolActivitySeen);
                 }
+                let _ = sink.control_tx.send(ControlEvent::ToolCallCounted);
+                let _ = sink.control_tx.send(ControlEvent::ToolLabelObserved {
+                    label: "codex tool".to_string(),
+                });
                 let _ = sink.view_tx.send(TurnView {
                     text: text.clone(),
                     active_tool: Some("codex tool".to_string()),

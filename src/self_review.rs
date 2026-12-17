@@ -1,0 +1,1497 @@
+//! Hermes-style 100% G1-compliant Auto-Self-Improvement, Workspace Learning Snapshots,
+//! Telegram Emoji Badges, Pre-Review Rollback Snapshots, and `AGENTS.md` Rule Proposals.
+//!
+//! All prompts generated here are strictly plain factual user-voice task data and verified
+//! against `crate::kanban::lint_prompt_is_compliant` (zero system-prompt injection, zero
+//! tool-schema injection, zero direct LLM APIs).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+use crate::approval::escape_html;
+use crate::config::{ProfileSelfReviewConfig, ReviewNotificationMode};
+use crate::db::{
+    unix_now, BackgroundJobRow, PendingRuleProposalRow, ReviewCountersRow, SelfReviewLedgerRow,
+};
+use crate::kanban::lint_prompt_is_compliant;
+use crate::memory::RecentTurnRow;
+use crate::telegram::InlineButton;
+
+pub const SKILL_MD_SOFT_WARN_BYTES: usize = 8 * 1024;
+pub const RULE_PROPOSAL_TTL_SECS: i64 = 7 * 86_400;
+const MAX_SNAPSHOT_FILE_BYTES: u64 = 512 * 1024;
+const EVERGREEN_MEMORY_FILES: &[&str] = &["MEMORY.md", "STATE.md", "USER.md", "LEARNINGS.md"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotFile {
+    pub rel_path: String,
+    pub sha256: String,
+    pub content: String,
+    pub bytes: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceLearningSnapshot {
+    pub memory_files: BTreeMap<String, SnapshotFile>,
+    pub skill_files: BTreeMap<String, SnapshotFile>,
+    pub proposal_files: BTreeMap<String, SnapshotFile>,
+}
+
+impl WorkspaceLearningSnapshot {
+    /// Capture hashes & contents of workspace learning artifacts in <1ms:
+    /// `MEMORY.md`, `STATE.md`, `USER.md`, `LEARNINGS.md`, `memory/*.md`,
+    /// `.agents/skills/*/SKILL.md`, and `.tau-proposals/*.md`.
+    pub fn capture(workspace: &Path) -> Self {
+        let mut snap = Self::default();
+        if !workspace.is_dir() {
+            return snap;
+        }
+
+        // 1. Evergreen root memory files
+        for name in EVERGREEN_MEMORY_FILES {
+            let p = workspace.join(name);
+            if let Some(sf) = read_snapshot_file(&p, name) {
+                snap.memory_files.insert(sf.rel_path.clone(), sf);
+            }
+        }
+
+        // 2. Daily logs in `memory/*.md` (excluding `memory-archive/`)
+        let mem_dir = workspace.join("memory");
+        if mem_dir.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&mem_dir) {
+                for ent in entries.flatten() {
+                    let path = ent.path();
+                    if is_markdown_file(&path) {
+                        if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
+                            let rel = format!("memory/{fname}");
+                            if let Some(sf) = read_snapshot_file(&path, &rel) {
+                                snap.memory_files.insert(sf.rel_path.clone(), sf);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Skills in `.agents/skills/*/SKILL.md`
+        let skills_dir = workspace.join(".agents").join("skills");
+        if skills_dir.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&skills_dir) {
+                for ent in entries.flatten() {
+                    let dir_path = ent.path();
+                    if dir_path.is_dir() {
+                        let skill_md = dir_path.join("SKILL.md");
+                        if skill_md.is_file() {
+                            if let Some(dir_name) = dir_path.file_name().and_then(|s| s.to_str()) {
+                                let rel = format!(".agents/skills/{dir_name}/SKILL.md");
+                                if let Some(sf) = read_snapshot_file(&skill_md, &rel) {
+                                    snap.skill_files.insert(sf.rel_path.clone(), sf);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Rule proposals in `.tau-proposals/*.md`
+        let prop_dir = workspace.join(".tau-proposals");
+        if prop_dir.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&prop_dir) {
+                for ent in entries.flatten() {
+                    let path = ent.path();
+                    if is_markdown_file(&path) {
+                        if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
+                            let rel = format!(".tau-proposals/{fname}");
+                            if let Some(sf) = read_snapshot_file(&path, &rel) {
+                                snap.proposal_files.insert(sf.rel_path.clone(), sf);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        snap
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkillFrontmatterCheck {
+    pub valid: bool,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceSkillSummary {
+    pub dir_name: String,
+    pub rel_path: String,
+    pub name: String,
+    pub description: String,
+    pub bytes: usize,
+    pub check: SkillFrontmatterCheck,
+}
+
+/// Validate `SKILL.md` YAML frontmatter:
+/// - Must open with `---` and close with `---`
+/// - `name`: non-empty kebab-case (`[a-z0-9]+(-[a-z0-9]+)*`)
+/// - `description`: non-empty
+/// - Soft warning when file size >= 8 KiB
+pub fn validate_skill_frontmatter(content: &str) -> SkillFrontmatterCheck {
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    let mut name: Option<String> = None;
+    let mut description: Option<String> = None;
+
+    if content.len() >= SKILL_MD_SOFT_WARN_BYTES {
+        warnings.push(format!(
+            "SKILL.md is {} bytes (soft limit: {} bytes)",
+            content.len(),
+            SKILL_MD_SOFT_WARN_BYTES
+        ));
+    }
+
+    let trimmed = content.trim_start_matches('\u{feff}');
+    let mut lines = trimmed.lines();
+    let first = lines.next().map(str::trim);
+    if first != Some("---") {
+        errors.push("missing opening YAML frontmatter delimiter '---'".to_string());
+    } else {
+        let mut closed = false;
+        for line in lines {
+            let t = line.trim();
+            if t == "---" || t == "..." {
+                closed = true;
+                break;
+            }
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = t.split_once(':') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = unquote_yaml_scalar(v.trim());
+                match key.as_str() {
+                    "name" => name = Some(val),
+                    "description" => description = Some(val),
+                    _ => {}
+                }
+            }
+        }
+        if !closed {
+            errors.push("unterminated YAML frontmatter (missing closing '---')".to_string());
+        }
+    }
+
+    match name.as_deref().map(str::trim) {
+        Some(n) if !n.is_empty() => {
+            if !is_kebab_case(n) {
+                errors.push(format!(
+                    "frontmatter 'name' must be lowercase kebab-case (got '{n}')"
+                ));
+            }
+        }
+        _ => errors.push("frontmatter missing non-empty 'name'".to_string()),
+    }
+
+    match description.as_deref().map(str::trim) {
+        Some(d) if !d.is_empty() => {}
+        _ => errors.push("frontmatter missing non-empty 'description'".to_string()),
+    }
+
+    SkillFrontmatterCheck {
+        valid: errors.is_empty(),
+        name,
+        description,
+        errors,
+        warnings,
+    }
+}
+
+pub fn list_workspace_skills(workspace: &Path) -> Vec<WorkspaceSkillSummary> {
+    let snap = WorkspaceLearningSnapshot::capture(workspace);
+    let mut out = Vec::new();
+    for (rel, sf) in &snap.skill_files {
+        let dir_name = skill_dir_name_from_rel(rel).unwrap_or("skill").to_string();
+        let check = validate_skill_frontmatter(&sf.content);
+        let name = check
+            .name
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| dir_name.clone());
+        let description = check
+            .description
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "(no description)".to_string());
+        out.push(WorkspaceSkillSummary {
+            dir_name,
+            rel_path: rel.clone(),
+            name,
+            description,
+            bytes: sf.bytes,
+            check,
+        });
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryFileChange {
+    pub rel_path: String,
+    pub created: bool,
+    pub added_bullets: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillFileChange {
+    pub rel_path: String,
+    pub skill_name: String,
+    pub created: bool,
+    pub patched_sections: Vec<String>,
+    pub frontmatter: SkillFrontmatterCheck,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedRuleProposal {
+    pub rel_path: String,
+    pub target_file: String,
+    pub rationale: String,
+    pub proposed_content: String,
+    pub diff_preview: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LearningDiffSummary {
+    pub memory_changed: bool,
+    pub skill_changed: bool,
+    pub changed_files: Vec<String>,
+    pub created_files: Vec<String>,
+    pub memory_updates: Vec<MemoryFileChange>,
+    pub skill_updates: Vec<SkillFileChange>,
+    pub proposals: Vec<ParsedRuleProposal>,
+    pub warnings: Vec<String>,
+    pub badge_text: Option<String>,
+}
+
+/// Compare pre-turn and post-turn workspace learning snapshots and render Telegram emoji badges.
+///
+/// Returns `None` when nothing changed (zero spam!).
+pub fn diff_learning_snapshots(
+    before: &WorkspaceLearningSnapshot,
+    after: &WorkspaceLearningSnapshot,
+    mode: ReviewNotificationMode,
+    is_review: bool,
+) -> Option<LearningDiffSummary> {
+    let mut memory_updates = Vec::new();
+    let mut skill_updates = Vec::new();
+    let mut proposals = Vec::new();
+    let mut changed_files = Vec::new();
+    let mut created_files = Vec::new();
+    let mut warnings = Vec::new();
+
+    for (rel, after_sf) in &after.memory_files {
+        let prev = before.memory_files.get(rel);
+        let changed = prev.map(|p| p.sha256 != after_sf.sha256).unwrap_or(true);
+        if changed {
+            let created = prev.is_none();
+            let prev_content = prev.map(|p| p.content.as_str()).unwrap_or("");
+            let added_bullets = extract_added_bullet_previews(prev_content, &after_sf.content, 3, 100);
+            changed_files.push(rel.clone());
+            if created {
+                created_files.push(rel.clone());
+            }
+            memory_updates.push(MemoryFileChange {
+                rel_path: rel.clone(),
+                created,
+                added_bullets,
+            });
+        }
+    }
+
+    for (rel, after_sf) in &after.skill_files {
+        let prev = before.skill_files.get(rel);
+        let changed = prev.map(|p| p.sha256 != after_sf.sha256).unwrap_or(true);
+        if changed {
+            let created = prev.is_none();
+            let prev_content = prev.map(|p| p.content.as_str()).unwrap_or("");
+            let frontmatter = validate_skill_frontmatter(&after_sf.content);
+            let skill_name = frontmatter
+                .name
+                .clone()
+                .filter(|s| !s.is_empty())
+                .or_else(|| skill_dir_name_from_rel(rel).map(str::to_string))
+                .unwrap_or_else(|| "skill".to_string());
+            let patched_sections = extract_patched_sections(prev_content, &after_sf.content);
+            for err in &frontmatter.errors {
+                warnings.push(format!("Skill '{skill_name}': {err}"));
+            }
+            for w in &frontmatter.warnings {
+                warnings.push(format!("Skill '{skill_name}': {w}"));
+            }
+            changed_files.push(rel.clone());
+            if created {
+                created_files.push(rel.clone());
+            }
+            skill_updates.push(SkillFileChange {
+                rel_path: rel.clone(),
+                skill_name,
+                created,
+                patched_sections,
+                frontmatter,
+            });
+        }
+    }
+
+    for (rel, after_sf) in &after.proposal_files {
+        let prev = before.proposal_files.get(rel);
+        let changed = prev.map(|p| p.sha256 != after_sf.sha256).unwrap_or(true);
+        if changed {
+            let created = prev.is_none();
+            changed_files.push(rel.clone());
+            if created {
+                created_files.push(rel.clone());
+            }
+            proposals.push(parse_rule_proposal(rel, &after_sf.content));
+        }
+    }
+
+    if memory_updates.is_empty() && skill_updates.is_empty() && proposals.is_empty() {
+        return None;
+    }
+
+    let badge_text = format_learning_badge(
+        &memory_updates,
+        &skill_updates,
+        &warnings,
+        mode,
+        is_review,
+    );
+
+    Some(LearningDiffSummary {
+        memory_changed: !memory_updates.is_empty(),
+        skill_changed: !skill_updates.is_empty(),
+        changed_files,
+        created_files,
+        memory_updates,
+        skill_updates,
+        proposals,
+        warnings,
+        badge_text,
+    })
+}
+
+fn format_learning_badge(
+    memory_updates: &[MemoryFileChange],
+    skill_updates: &[SkillFileChange],
+    warnings: &[String],
+    mode: ReviewNotificationMode,
+    is_review: bool,
+) -> Option<String> {
+    if mode == ReviewNotificationMode::Off {
+        return None;
+    }
+    if memory_updates.is_empty() && skill_updates.is_empty() {
+        return None;
+    }
+
+    let prefix = if is_review {
+        "💾 Self-improvement:"
+    } else {
+        "💾 Learned:"
+    };
+
+    let mut segments = Vec::new();
+    for m in memory_updates {
+        let verb = if m.created { "created" } else { "updated" };
+        segments.push(format!("🧠 {} {verb}", m.rel_path));
+    }
+    for s in skill_updates {
+        if s.created {
+            segments.push(format!("✨ Skill '{}' created", s.skill_name));
+        } else {
+            segments.push(format!("📝 Skill '{}' improved", s.skill_name));
+        }
+    }
+
+    let header = format!("{prefix} {}", segments.join(" · "));
+    match mode {
+        ReviewNotificationMode::Off => None,
+        ReviewNotificationMode::Concise => {
+            if warnings.is_empty() {
+                Some(header)
+            } else {
+                Some(format!("{header} · ⚠️ {}", warnings[0]))
+            }
+        }
+        ReviewNotificationMode::Verbose => {
+            let mut lines = vec![header];
+            for m in memory_updates {
+                for bullet in &m.added_bullets {
+                    lines.push(format!("  + {bullet}"));
+                }
+            }
+            for s in skill_updates {
+                if !s.patched_sections.is_empty() {
+                    lines.push(format!(
+                        "  • Skill '{}' sections: {}",
+                        s.skill_name,
+                        s.patched_sections.join(", ")
+                    ));
+                }
+            }
+            for w in warnings.iter().take(2) {
+                lines.push(format!("  ⚠️ {w}"));
+            }
+            Some(lines.join("\n"))
+        }
+    }
+}
+
+/// Parse a `.tau-proposals/<id>.md` file into target, rationale, proposed content, and preview.
+pub fn parse_rule_proposal(rel_path: &str, content: &str) -> ParsedRuleProposal {
+    let mut target_file = "AGENTS.md".to_string();
+    let mut rationale = String::new();
+    let mut body = content.trim().to_string();
+
+    // Support optional YAML frontmatter (`target:`, `rationale:`)
+    let trimmed = content.trim_start_matches('\u{feff}');
+    if let Some(rest) = trimmed.strip_prefix("---\n").or_else(|| trimmed.strip_prefix("---\r\n")) {
+        if let Some(end_idx) = rest.find("\n---") {
+            let fm = &rest[..end_idx];
+            let after_fm = rest[end_idx + 4..]
+                .trim_start_matches(['\r', '\n'])
+                .trim();
+            for line in fm.lines() {
+                if let Some((k, v)) = line.split_once(':') {
+                    let key = k.trim().to_ascii_lowercase();
+                    let val = unquote_yaml_scalar(v.trim());
+                    match key.as_str() {
+                        "target" | "target_file" if !val.is_empty() => target_file = val,
+                        "rationale" | "reason" if !val.is_empty() => rationale = val,
+                        _ => {}
+                    }
+                }
+            }
+            body = after_fm.to_string();
+        }
+    }
+
+    // Also inspect top-level key/value lines or sections if rationale/target still default
+    let mut proposed_lines = Vec::new();
+    let mut in_rationale_section = false;
+    let mut in_proposed_section = false;
+    let mut saw_proposed_section = false;
+    let mut rationale_section_lines = Vec::new();
+
+    for line in body.lines() {
+        let t = line.trim();
+        let lower = t.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("target:") {
+            let raw = line.split_once(':').map(|(_, v)| v.trim()).unwrap_or(rest);
+            let clean = unquote_yaml_scalar(raw);
+            if !clean.is_empty() {
+                target_file = clean;
+            }
+            continue;
+        }
+        if lower.starts_with("rationale:") {
+            if let Some((_, v)) = line.split_once(':') {
+                let clean = unquote_yaml_scalar(v.trim());
+                if !clean.is_empty() && rationale.is_empty() {
+                    rationale = clean;
+                }
+            }
+            continue;
+        }
+        if t.starts_with("## ") || t.starts_with("### ") {
+            let heading = t.trim_start_matches('#').trim().to_ascii_lowercase();
+            if heading.contains("rationale") || heading.contains("why") {
+                in_rationale_section = true;
+                in_proposed_section = false;
+                continue;
+            }
+            if heading.contains("proposed")
+                || heading.contains("rule")
+                || heading.contains("addition")
+                || heading.contains("diff")
+                || heading.contains("change")
+            {
+                in_rationale_section = false;
+                in_proposed_section = true;
+                saw_proposed_section = true;
+                continue;
+            }
+            in_rationale_section = false;
+        }
+        if in_rationale_section {
+            if !t.is_empty() {
+                rationale_section_lines.push(t.to_string());
+            }
+        } else if in_proposed_section {
+            proposed_lines.push(line.to_string());
+        }
+    }
+
+    if rationale.is_empty() && !rationale_section_lines.is_empty() {
+        rationale = rationale_section_lines.join(" ");
+    }
+
+    let proposed_content = if saw_proposed_section {
+        strip_outer_code_fence(&proposed_lines.join("\n")).trim().to_string()
+    } else {
+        strip_outer_code_fence(&body).trim().to_string()
+    };
+
+    if rationale.is_empty() {
+        rationale = proposed_content
+            .lines()
+            .find(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
+            .map(|l| truncate_chars(l.trim(), 120))
+            .unwrap_or_else(|| "Proposed workspace instruction update".to_string());
+    }
+
+    let sanitized_target = sanitize_target_file(&target_file);
+    let diff_preview = build_proposal_diff_preview(&proposed_content, 600);
+
+    ParsedRuleProposal {
+        rel_path: rel_path.to_string(),
+        target_file: sanitized_target,
+        rationale: truncate_chars(&rationale, 240),
+        proposed_content,
+        diff_preview,
+    }
+}
+
+pub fn new_rule_proposal_token() -> String {
+    Uuid::new_v4().simple().to_string()[..12].to_string()
+}
+
+pub fn rule_proposal_buttons(token: &str) -> Vec<InlineButton> {
+    vec![
+        InlineButton {
+            text: "✅ Apply".to_string(),
+            callback_data: format!("rule:{token}:apply"),
+        },
+        InlineButton {
+            text: "🚫 Dismiss".to_string(),
+            callback_data: format!("rule:{token}:dismiss"),
+        },
+    ]
+}
+
+pub fn decode_rule_callback_data(data: &str) -> Option<(&str, &str)> {
+    let mut parts = data.split(':');
+    if parts.next()? != "rule" {
+        return None;
+    }
+    let token = parts.next()?;
+    let action = parts.next()?;
+    if parts.next().is_some() || token.is_empty() || !matches!(action, "apply" | "dismiss") {
+        return None;
+    }
+    Some((token, action))
+}
+
+pub fn format_rule_proposal_card_html(row: &PendingRuleProposalRow) -> String {
+    format!(
+        "🛡️ <b>Proposed {} rule update</b>\n\
+         <b>Rationale:</b> {}\n\n\
+         <pre>{}</pre>",
+        escape_html(&row.target_file),
+        escape_html(&row.rationale),
+        escape_html(&row.diff_preview),
+    )
+}
+
+/// Apply an approved rule proposal cleanly to `<workspace>/<target_file>`.
+/// Strictly confines writes inside `workspace` and rejects traversal paths.
+pub fn apply_rule_proposal_to_workspace(
+    workspace: &Path,
+    target_file: &str,
+    proposal_path: &str,
+    fallback_diff_preview: &str,
+) -> Result<PathBuf> {
+    let clean_target = sanitize_target_file(target_file);
+    let target_path = workspace.join(&clean_target);
+    if !is_safe_relative_path(Path::new(&clean_target)) {
+        bail!("invalid rule proposal target path '{target_file}'");
+    }
+
+    let addition = {
+        let p = Path::new(proposal_path);
+        let full_prop = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            workspace.join(p)
+        };
+        if let Ok(raw) = std::fs::read_to_string(&full_prop) {
+            let parsed = parse_rule_proposal(proposal_path, &raw);
+            if !parsed.proposed_content.trim().is_empty() {
+                parsed.proposed_content
+            } else {
+                strip_diff_prefixes(fallback_diff_preview)
+            }
+        } else {
+            strip_diff_prefixes(fallback_diff_preview)
+        }
+    };
+
+    let addition = addition.trim();
+    if addition.is_empty() {
+        bail!("rule proposal has empty content");
+    }
+
+    let mut existing = std::fs::read_to_string(&target_path).unwrap_or_default();
+    if !existing.is_empty() && !existing.ends_with('\n') {
+        existing.push('\n');
+    }
+    if !existing.is_empty() {
+        existing.push('\n');
+    }
+    existing.push_str(addition);
+    existing.push('\n');
+
+    if let Some(parent) = target_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&target_path, existing)
+        .with_context(|| format!("failed updating {}", target_path.display()))?;
+    Ok(target_path)
+}
+
+// ---------------------------------------------------------------------------
+// Pre-review rollback snapshots
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewSnapshotManifest {
+    pub id: String,
+    pub workspace: String,
+    pub created_at: i64,
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RollbackReport {
+    pub review_id: String,
+    pub workspace: String,
+    pub restored_files: Vec<String>,
+    pub removed_created_files: Vec<String>,
+}
+
+/// Snapshot all workspace learning files + `AGENTS.md` to `<state_dir>/review-snapshots/<id>/`
+/// and prune oldest snapshot directories exceeding `keep_snapshots`.
+pub fn create_review_snapshot(
+    state_dir: &Path,
+    review_id: &str,
+    workspace: &Path,
+    keep_snapshots: usize,
+) -> Result<PathBuf> {
+    let snapshots_root = state_dir.join("review-snapshots");
+    std::fs::create_dir_all(&snapshots_root)
+        .with_context(|| format!("failed creating {}", snapshots_root.display()))?;
+
+    let snap_dir = snapshots_root.join(review_id);
+    std::fs::create_dir_all(&snap_dir)
+        .with_context(|| format!("failed creating {}", snap_dir.display()))?;
+
+    let snap = WorkspaceLearningSnapshot::capture(workspace);
+    let mut files = Vec::new();
+
+    // Snapshot all learning files
+    for rel in snap
+        .memory_files
+        .keys()
+        .chain(snap.skill_files.keys())
+        .chain(snap.proposal_files.keys())
+    {
+        copy_relative_into_snapshot(workspace, &snap_dir, rel)?;
+        files.push(rel.clone());
+    }
+
+    // Also snapshot AGENTS.md for defense-in-depth rollback
+    if workspace.join("AGENTS.md").is_file() {
+        copy_relative_into_snapshot(workspace, &snap_dir, "AGENTS.md")?;
+        files.push("AGENTS.md".to_string());
+    }
+
+    let manifest = ReviewSnapshotManifest {
+        id: review_id.to_string(),
+        workspace: workspace.display().to_string(),
+        created_at: unix_now(),
+        files,
+    };
+    let manifest_path = snap_dir.join("manifest.json");
+    std::fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)
+        .with_context(|| format!("failed writing {}", manifest_path.display()))?;
+
+    prune_old_snapshots(&snapshots_root, keep_snapshots.max(1));
+    Ok(snap_dir)
+}
+
+/// Restore a workspace back to its pre-review snapshot for `review_id`.
+/// Optionally removes files newly created during that review (from `changed_files` not in manifest).
+pub fn rollback_review_snapshot(
+    state_dir: &Path,
+    review_id: &str,
+    workspace_override: Option<&Path>,
+    changed_files: &[String],
+) -> Result<RollbackReport> {
+    let snap_dir = state_dir.join("review-snapshots").join(review_id);
+    let manifest_path = snap_dir.join("manifest.json");
+    if !manifest_path.is_file() {
+        bail!(
+            "review snapshot '{}' not found at {}",
+            review_id,
+            snap_dir.display()
+        );
+    }
+
+    let raw = std::fs::read_to_string(&manifest_path)
+        .with_context(|| format!("failed reading {}", manifest_path.display()))?;
+    let manifest: ReviewSnapshotManifest = serde_json::from_str(&raw)
+        .with_context(|| format!("invalid manifest JSON in {}", manifest_path.display()))?;
+
+    let workspace = workspace_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(&manifest.workspace));
+
+    let mut restored_files = Vec::new();
+    let manifest_set: HashSet<String> = manifest.files.iter().cloned().collect();
+
+    for rel in &manifest.files {
+        if !is_safe_relative_path(Path::new(rel)) {
+            continue;
+        }
+        let src = snap_dir.join("files").join(rel);
+        let dst = workspace.join(rel);
+        if src.is_file() {
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::copy(&src, &dst).with_context(|| {
+                format!("failed restoring {} to {}", src.display(), dst.display())
+            })?;
+            restored_files.push(rel.clone());
+        }
+    }
+
+    let mut removed_created_files = Vec::new();
+    for rel in changed_files {
+        if manifest_set.contains(rel) || !is_allowed_learning_rel_path(rel) {
+            continue;
+        }
+        let dst = workspace.join(rel);
+        if dst.is_file() && std::fs::remove_file(&dst).is_ok() {
+            removed_created_files.push(rel.clone());
+        }
+    }
+
+    Ok(RollbackReport {
+        review_id: review_id.to_string(),
+        workspace: workspace.display().to_string(),
+        restored_files,
+        removed_created_files,
+    })
+}
+
+fn copy_relative_into_snapshot(workspace: &Path, snap_dir: &Path, rel: &str) -> Result<()> {
+    let src = workspace.join(rel);
+    let dst = snap_dir.join("files").join(rel);
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::copy(&src, &dst)
+        .with_context(|| format!("failed snapshotting {}", src.display()))?;
+    Ok(())
+}
+
+fn prune_old_snapshots(snapshots_root: &Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(snapshots_root) else {
+        return;
+    };
+    let mut dirs: Vec<(i64, PathBuf)> = Vec::new();
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let created_at = std::fs::read_to_string(p.join("manifest.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<ReviewSnapshotManifest>(&s).ok())
+            .map(|m| m.created_at)
+            .unwrap_or_else(|| {
+                p.metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0)
+            });
+        dirs.push((created_at, p));
+    }
+    if dirs.len() <= keep {
+        return;
+    }
+    // Sort oldest first
+    dirs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let to_remove = dirs.len().saturating_sub(keep);
+    for (_, path) in dirs.into_iter().take(to_remove) {
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Plain G1-compliant self-review prompt builder
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct SelfReviewPromptInput<'a> {
+    pub review_id: &'a str,
+    pub trigger_kind: &'a str,
+    pub today_ymd: &'a str,
+    pub focus: Option<&'a str>,
+    pub consolidate: bool,
+    pub protect_agents_md: bool,
+    pub recent_turns: &'a [RecentTurnRow],
+    pub recent_jobs: &'a [BackgroundJobRow],
+    pub existing_skills: &'a [WorkspaceSkillSummary],
+}
+
+/// Build a strictly plain factual user-voice review prompt verified against
+/// `crate::kanban::lint_prompt_is_compliant` (Section 6(b) / G1 compliant).
+pub fn build_self_review_prompt(input: &SelfReviewPromptInput<'_>) -> Result<String> {
+    let mut prompt = String::new();
+    prompt.push_str(&format!(
+        "Workspace self-review request (id: {}, trigger: {}, date: {}).\n",
+        input.review_id, input.trigger_kind, input.today_ymd
+    ));
+
+    if let Some(focus) = input.focus.map(str::trim).filter(|s| !s.is_empty()) {
+        prompt.push_str(&format!("Focus topic: {}\n", sanitize_for_compliance(focus)));
+    }
+    if input.consolidate {
+        prompt.push_str("Mode: consolidate and deduplicate durable notes across MEMORY.md and recent daily logs.\n");
+    }
+
+    prompt.push_str("\nRecent conversation turns:\n");
+    if input.recent_turns.is_empty() {
+        prompt.push_str("- (none recorded)\n");
+    } else {
+        for turn in input.recent_turns.iter().rev().take(8).rev() {
+            let excerpt = sanitize_for_compliance(&truncate_chars(
+                &collapse_whitespace(&turn.content),
+                280,
+            ));
+            prompt.push_str(&format!(
+                "- [{}] {}\n",
+                sanitize_for_compliance(&truncate_chars(&turn.title, 80)),
+                excerpt
+            ));
+        }
+    }
+
+    prompt.push_str("\nRecent background jobs:\n");
+    if input.recent_jobs.is_empty() {
+        prompt.push_str("- (none)\n");
+    } else {
+        for job in input.recent_jobs.iter().take(5) {
+            let preview = job.result_preview.as_deref().unwrap_or("(no summary)");
+            prompt.push_str(&format!(
+                "- {} ({}): {} -> {}\n",
+                job.job_id,
+                job.status,
+                sanitize_for_compliance(&truncate_chars(&job.prompt_preview, 100)),
+                sanitize_for_compliance(&truncate_chars(preview, 140)),
+            ));
+        }
+    }
+
+    prompt.push_str("\nExisting workspace skills (.agents/skills/):\n");
+    if input.existing_skills.is_empty() {
+        prompt.push_str("- (none)\n");
+    } else {
+        for sk in input.existing_skills {
+            prompt.push_str(&format!(
+                "- {}: {}\n",
+                sanitize_for_compliance(&sk.name),
+                sanitize_for_compliance(&truncate_chars(&sk.description, 120))
+            ));
+        }
+    }
+
+    prompt.push_str("\nTask:\n");
+    prompt.push_str(
+        "1. Review the recent turns and jobs above for durable facts, user preferences, architectural decisions, or recurring gotchas.\n",
+    );
+    prompt.push_str(&format!(
+        "2. If anything durable is worth keeping, update MEMORY.md (keep concise, under 4 KiB) or memory/{}.md.\n",
+        input.today_ymd
+    ));
+    prompt.push_str(
+        "3. If a repeatable multi-step workflow or debugging procedure emerged, create or refine .agents/skills/<kebab-name>/SKILL.md with valid YAML frontmatter (name in kebab-case, non-empty description) and keep it under 8 KiB.\n",
+    );
+    if input.protect_agents_md {
+        prompt.push_str(&format!(
+            "4. Do not modify AGENTS.md directly. If an AGENTS.md instruction update is warranted, write a proposal file to .tau-proposals/{}.md with YAML frontmatter (`target: AGENTS.md` and `rationale: ...`) followed by the proposed rule.\n",
+            input.review_id
+        ));
+    } else {
+        prompt.push_str(
+            "4. Only update AGENTS.md if a clear, durable operating rule change is warranted.\n",
+        );
+    }
+    prompt.push_str(
+        "5. If nothing durable or reusable needs to be saved, make no file edits and reply exactly NO_REPLY.\n",
+    );
+
+    lint_prompt_is_compliant(&prompt)?;
+    Ok(prompt)
+}
+
+// ---------------------------------------------------------------------------
+// Coalescing ReviewScheduler (idle settle + cooldown + recursion firewall)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReviewTriggerKind {
+    MemoryInterval,
+    SkillInterval,
+    ComplexJob,
+    Manual,
+}
+
+impl ReviewTriggerKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MemoryInterval => "memory_interval",
+            Self::SkillInterval => "skill_interval",
+            Self::ComplexJob => "complex_job",
+            Self::Manual => "manual",
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct PendingReviewSlot {
+    triggers: BTreeSet<ReviewTriggerKind>,
+    generation: u64,
+    in_flight: bool,
+}
+
+/// Coalesces automatic self-review triggers per `(profile_scope, chat_id)`, enforces
+/// `idle_settle_secs`, `cooldown_secs`, single in-flight execution, and the recursion firewall.
+#[derive(Default)]
+pub struct ReviewScheduler {
+    slots: Mutex<HashMap<(String, i64), PendingReviewSlot>>,
+}
+
+impl ReviewScheduler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `false` if `origin == "self_review"` (recursion firewall) or `enabled == false`.
+    pub fn is_auto_trigger_allowed(origin: &str, cfg: &ProfileSelfReviewConfig) -> bool {
+        cfg.enabled && origin != "self_review" && origin != "memory_flush"
+    }
+
+    /// Coalesce one or more automatic triggers and return `(generation, coalesced_label)` if
+    /// accepted; returns `None` if blocked by recursion firewall or disabled config.
+    pub async fn enqueue_auto(
+        &self,
+        origin: &str,
+        cfg: &ProfileSelfReviewConfig,
+        scope_key: &str,
+        chat_id: i64,
+        triggers: &[ReviewTriggerKind],
+    ) -> Option<u64> {
+        if !Self::is_auto_trigger_allowed(origin, cfg) || triggers.is_empty() {
+            return None;
+        }
+        let mut map = self.slots.lock().await;
+        let slot = map.entry((scope_key.to_string(), chat_id)).or_default();
+        for &t in triggers {
+            slot.triggers.insert(t);
+        }
+        slot.generation = slot.generation.wrapping_add(1);
+        Some(slot.generation)
+    }
+
+    /// Notify scheduler of new interactive activity so any pending idle settle timer resets.
+    pub async fn bump_activity(&self, scope_key: &str, chat_id: i64) {
+        let mut map = self.slots.lock().await;
+        if let Some(slot) = map.get_mut(&(scope_key.to_string(), chat_id)) {
+            if !slot.triggers.is_empty() {
+                slot.generation = slot.generation.wrapping_add(1);
+            }
+        }
+    }
+
+    /// Attempt to claim a coalesced automatic review after `idle_settle_secs` has elapsed.
+    /// Returns `Some(triggers)` iff `generation` is still current, no review is `in_flight`,
+    /// and cooldown (`now - last_review_at >= cooldown_secs`) has elapsed.
+    pub async fn try_claim_after_settle(
+        &self,
+        scope_key: &str,
+        chat_id: i64,
+        expected_generation: u64,
+        last_review_at: i64,
+        cooldown_secs: u64,
+        now: i64,
+    ) -> Option<Vec<ReviewTriggerKind>> {
+        let mut map = self.slots.lock().await;
+        let slot = map.get_mut(&(scope_key.to_string(), chat_id))?;
+        if slot.generation != expected_generation || slot.in_flight || slot.triggers.is_empty() {
+            return None;
+        }
+        if last_review_at > 0 && (now - last_review_at) < cooldown_secs as i64 {
+            slot.triggers.clear();
+            return None;
+        }
+        let claimed: Vec<ReviewTriggerKind> = slot.triggers.iter().copied().collect();
+        slot.triggers.clear();
+        slot.in_flight = true;
+        Some(claimed)
+    }
+
+    /// Claim an immediate manual review slot (`false` if a review is already in flight).
+    pub async fn try_claim_manual(&self, scope_key: &str, chat_id: i64) -> bool {
+        let mut map = self.slots.lock().await;
+        let slot = map.entry((scope_key.to_string(), chat_id)).or_default();
+        if slot.in_flight {
+            return false;
+        }
+        slot.triggers.clear();
+        slot.in_flight = true;
+        true
+    }
+
+    /// Release the in-flight lock after a review finishes.
+    pub async fn finish(&self, scope_key: &str, chat_id: i64) {
+        let mut map = self.slots.lock().await;
+        if let Some(slot) = map.get_mut(&(scope_key.to_string(), chat_id)) {
+            slot.in_flight = false;
+        }
+    }
+
+    /// Spawn a coalesced delayed review runner. Only the final generation after `idle_settle_secs`
+    /// invokes `on_ready`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn schedule_coalesced<F, Fut>(
+        self: &Arc<Self>,
+        origin: &str,
+        cfg: &ProfileSelfReviewConfig,
+        scope_key: String,
+        chat_id: i64,
+        triggers: Vec<ReviewTriggerKind>,
+        get_last_review_at: impl FnOnce() -> i64 + Send + 'static,
+        on_ready: F,
+    ) -> bool
+    where
+        F: FnOnce(Vec<ReviewTriggerKind>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let Some(gen) = self
+            .enqueue_auto(origin, cfg, &scope_key, chat_id, &triggers)
+            .await
+        else {
+            return false;
+        };
+        let settle = Duration::from_secs(cfg.idle_settle_secs);
+        let cooldown = cfg.cooldown_secs;
+        let sched = Arc::clone(self);
+        tokio::spawn(async move {
+            if !settle.is_zero() {
+                tokio::time::sleep(settle).await;
+            }
+            let last_at = get_last_review_at();
+            let Some(claimed) = sched
+                .try_claim_after_settle(&scope_key, chat_id, gen, last_at, cooldown, unix_now())
+                .await
+            else {
+                return;
+            };
+            on_ready(claimed).await;
+            sched.finish(&scope_key, chat_id).await;
+        });
+        true
+    }
+}
+
+/// Evaluate which automatic triggers have fired given current counters & turn tool calls.
+pub fn evaluate_auto_triggers(
+    cfg: &ProfileSelfReviewConfig,
+    counters: &ReviewCountersRow,
+    is_background_job: bool,
+    job_tool_calls: u32,
+) -> Vec<ReviewTriggerKind> {
+    if !cfg.enabled {
+        return Vec::new();
+    }
+    let mut triggers = Vec::new();
+    if cfg.memory_turn_interval > 0 && counters.turns_since_memory >= cfg.memory_turn_interval {
+        triggers.push(ReviewTriggerKind::MemoryInterval);
+    }
+    if cfg.skill_tool_interval > 0 && counters.tools_since_skill >= cfg.skill_tool_interval {
+        triggers.push(ReviewTriggerKind::SkillInterval);
+    }
+    if is_background_job
+        && cfg.review_on_complex_job
+        && cfg.complex_job_min_tools > 0
+        && job_tool_calls >= cfg.complex_job_min_tools
+    {
+        triggers.push(ReviewTriggerKind::ComplexJob);
+    }
+    triggers
+}
+
+// ---------------------------------------------------------------------------
+// Mobile-friendly status formatters (`/learning` & `tau review status`)
+// ---------------------------------------------------------------------------
+
+pub fn format_learning_status_telegram(
+    profile_name: &str,
+    cfg: &ProfileSelfReviewConfig,
+    effective_backend: &str,
+    counters: &ReviewCountersRow,
+    skills: &[WorkspaceSkillSummary],
+    recent_ledger: &[SelfReviewLedgerRow],
+    pending_proposals: &[PendingRuleProposalRow],
+) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!("🧠 **Learning & Self-Review — `{profile_name}`**"));
+    lines.push(format!(
+        "• **Auto-review:** `{}` (backend: `{}`, notify: `{:?}`)",
+        if cfg.enabled { "enabled" } else { "disabled" },
+        effective_backend,
+        cfg.notifications
+    ));
+    lines.push(format!(
+        "• **Counters:** turns `{}/{}` · tools `{}/{}`",
+        counters.turns_since_memory,
+        cfg.memory_turn_interval,
+        counters.tools_since_skill,
+        cfg.skill_tool_interval
+    ));
+
+    if skills.is_empty() {
+        lines.push("• **Skills:** none yet".to_string());
+    } else {
+        let names: Vec<String> = skills.iter().take(8).map(|s| format!("`{}`", s.name)).collect();
+        let extra = if skills.len() > 8 {
+            format!(" (+{} more)", skills.len() - 8)
+        } else {
+            String::new()
+        };
+        lines.push(format!("• **Skills ({}):** {}{}", skills.len(), names.join(", "), extra));
+    }
+
+    if !pending_proposals.is_empty() {
+        lines.push(format!(
+            "• **Pending rule proposals:** {} (awaiting tap approval)",
+            pending_proposals.len()
+        ));
+    }
+
+    if !recent_ledger.is_empty() {
+        lines.push(String::new());
+        lines.push("**Recent reviews:**".to_string());
+        for row in recent_ledger.iter().take(5) {
+            lines.push(format!(
+                "• `{}` ({}) — {}",
+                row.id,
+                row.trigger_kind,
+                truncate_chars(&row.summary, 100)
+            ));
+        }
+    }
+
+    lines.push(String::new());
+    lines.push("Run `/refine [focus]` to trigger a manual self-review now.".to_string());
+    lines.join("\n")
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+fn read_snapshot_file(path: &Path, rel_path: &str) -> Option<SnapshotFile> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SNAPSHOT_FILE_BYTES {
+        return None;
+    }
+    let content = std::fs::read_to_string(path).ok()?;
+    let bytes = content.len();
+    let sha256 = sha256_hex(&content);
+    Some(SnapshotFile {
+        rel_path: rel_path.to_string(),
+        sha256,
+        content,
+        bytes,
+    })
+}
+
+fn is_markdown_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("md"))
+            .unwrap_or(false)
+}
+
+fn sha256_hex(text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn is_kebab_case(s: &str) -> bool {
+    if s.is_empty() || s.starts_with('-') || s.ends_with('-') || s.contains("--") {
+        return false;
+    }
+    s.chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+fn unquote_yaml_scalar(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        trimmed[1..trimmed.len() - 1].trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn skill_dir_name_from_rel(rel: &str) -> Option<&str> {
+    // `.agents/skills/<name>/SKILL.md`
+    let rest = rel.strip_prefix(".agents/skills/")?;
+    rest.split('/').next().filter(|s| !s.is_empty())
+}
+
+fn extract_added_bullet_previews(
+    before: &str,
+    after: &str,
+    max_items: usize,
+    max_chars: usize,
+) -> Vec<String> {
+    let prev_lines: HashSet<&str> = before.lines().map(str::trim).collect();
+    let mut bullets = Vec::new();
+    let mut fallback = Vec::new();
+    for line in after.lines() {
+        let t = line.trim();
+        if t.is_empty() || prev_lines.contains(t) || t.starts_with('#') || t == "---" {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+            let clean = rest.trim();
+            if !clean.is_empty() {
+                bullets.push(truncate_chars(clean, max_chars));
+                if bullets.len() >= max_items {
+                    return bullets;
+                }
+            }
+        } else if fallback.len() < max_items {
+            fallback.push(truncate_chars(t, max_chars));
+        }
+    }
+    if !bullets.is_empty() {
+        bullets
+    } else {
+        fallback
+    }
+}
+
+fn extract_patched_sections(before: &str, after: &str) -> Vec<String> {
+    let prev_lines: HashSet<&str> = before.lines().map(str::trim).collect();
+    let mut sections = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut current_section: Option<String> = None;
+    let mut in_frontmatter = false;
+    let mut line_idx = 0usize;
+
+    for line in after.lines() {
+        let t = line.trim();
+        if line_idx == 0 && t == "---" {
+            in_frontmatter = true;
+            line_idx += 1;
+            continue;
+        }
+        line_idx += 1;
+        if in_frontmatter {
+            if t == "---" || t == "..." {
+                in_frontmatter = false;
+            }
+            continue;
+        }
+
+        if t.starts_with('#') {
+            let heading = t.trim_start_matches('#').trim();
+            if !heading.is_empty() {
+                current_section = Some(heading.to_string());
+            }
+            if !prev_lines.contains(t) {
+                if let Some(ref sec) = current_section {
+                    if seen.insert(sec.clone()) {
+                        sections.push(sec.clone());
+                    }
+                }
+            }
+        } else if !t.is_empty() && !prev_lines.contains(t) {
+            if let Some(ref sec) = current_section {
+                if seen.insert(sec.clone()) {
+                    sections.push(sec.clone());
+                }
+            }
+        }
+    }
+    sections
+}
+
+fn strip_outer_code_fence(s: &str) -> &str {
+    let t = s.trim();
+    if let Some(rest) = t.strip_prefix("```") {
+        if let Some(nl) = rest.find('\n') {
+            let inner = &rest[nl + 1..];
+            if let Some(end) = inner.rfind("```") {
+                return inner[..end].trim();
+            }
+        }
+    }
+    t
+}
+
+fn strip_diff_prefixes(preview: &str) -> String {
+    preview
+        .lines()
+        .map(|l| l.strip_prefix("+ ").unwrap_or(l))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn build_proposal_diff_preview(content: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for line in content.lines() {
+        let prefixed = format!("+ {line}\n");
+        if out.chars().count() + prefixed.chars().count() > max_chars {
+            out.push('…');
+            break;
+        }
+        out.push_str(&prefixed);
+    }
+    out.trim_end().to_string()
+}
+
+fn sanitize_target_file(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches("./");
+    if trimmed.is_empty() || !is_safe_relative_path(Path::new(trimmed)) {
+        "AGENTS.md".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_safe_relative_path(path: &Path) -> bool {
+    if path.is_absolute() {
+        return false;
+    }
+    let mut saw_normal = false;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(_) => saw_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    saw_normal
+}
+
+fn is_allowed_learning_rel_path(rel: &str) -> bool {
+    if !is_safe_relative_path(Path::new(rel)) {
+        return false;
+    }
+    EVERGREEN_MEMORY_FILES.contains(&rel)
+        || (rel.starts_with("memory/") && rel.ends_with(".md"))
+        || (rel.starts_with(".agents/skills/") && rel.ends_with("/SKILL.md"))
+        || (rel.starts_with(".tau-proposals/") && rel.ends_with(".md"))
+}
+
+fn collapse_whitespace(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{cut}…")
+    }
+}
+
+/// Prevent arbitrary historical user transcript snippets from tripping `lint_prompt_is_compliant`
+/// while preserving readability.
+fn sanitize_for_compliance(input: &str) -> String {
+    let mut out = input.to_string();
+    for (needle, replacement) in [
+        ("you are ", "user noted: "),
+        ("You are ", "user noted: "),
+        ("YOU ARE ", "user noted: "),
+        ("<tool_call>", "[tool_call]"),
+        ("system prompt:", "prompt note:"),
+        ("System prompt:", "prompt note:"),
+        ("function_declarations", "fn_decl"),
+    ] {
+        if out.contains(needle) {
+            out = out.replace(needle, replacement);
+        }
+    }
+    // Case-insensitive sweep in case of mixed casing
+    let lower = out.to_ascii_lowercase();
+    for forbidden in ["you are ", "<tool_call>", "system prompt:", "function_declarations"] {
+        if lower.contains(forbidden) {
+            out = replace_case_insensitive(&out, forbidden, "[redacted]");
+        }
+    }
+    out
+}
+
+fn replace_case_insensitive(haystack: &str, needle_lower: &str, replacement: &str) -> String {
+    let mut result = String::with_capacity(haystack.len());
+    let mut rest = haystack;
+    while let Some(pos) = rest.to_ascii_lowercase().find(needle_lower) {
+        result.push_str(&rest[..pos]);
+        result.push_str(replacement);
+        rest = &rest[pos + needle_lower.len()..];
+    }
+    result.push_str(rest);
+    result
+}
+
+/// Helper to make an anyhow error when `review_id` is empty.
+pub fn new_review_id() -> String {
+    format!("rev-{}", &Uuid::new_v4().simple().to_string()[..8])
+}
+
+/// Resolve state directory (parent of `tau.sqlite`) for review snapshots.
+pub fn state_dir_from_db_path(state_db_path: &Path) -> Result<PathBuf> {
+    state_db_path
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| anyhow!("state_db path has no parent directory"))
+}

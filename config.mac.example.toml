@@ -16,6 +16,7 @@ process_idle_ttl_secs = 1800
 max_background_workers = 2
 # Optional self-update settings (`tau update`):
 # update_repo = "owner/tau"
+# update_source = "~/src/tau"        # local checkout for Telegram `/update` (from-source build; wins over update_repo)
 # service_name = "com.example.tau"   # defaults to com.<user>.tau on macOS
 # codesign_identity = "tau-local"    # preserves macOS TCC/Local Network grants across updates
 
@@ -39,13 +40,43 @@ bind = "127.0.0.1:7780"
 max_body_bytes = 65536
 allowed_hosts = ["127.0.0.1:7780", "localhost:7780"]
 
+[memory]
+# Native SQLite WAL + dual-FTS5 search index (default sibling `memory.sqlite` of `hub.state_db`)
+enabled = true
+decay_half_life_days = 30.0
+[memory.embeddings]
+provider = "none" # none | ollama | openai_compatible
+# endpoint = "http://127.0.0.1:11434/api/embeddings"
+# model = "qwen3-embedding:0.6b"
+
+# Optional headless Chrome DevTools Protocol health check (`tau doctor`) & MCP setup (`tau browser setup`):
+# [browser]
+# cdp_url = "http://127.0.0.1:9333"
+
 # Scoped per-source trigger tokens (constant-time compared; body profile/target must be within scope)
+# Supported targets: "active_chat", "isolated", "delegate", "board", "board_write", "board_read"
 [[http.tokens]]
 name = "local-timers"
 token_env = "TAU_TRIGGER_TOKEN_TIMERS"
 profiles = ["antigravity", "advisor"]
 targets = ["active_chat", "isolated", "delegate"]
 allow_quiet_hours_override = false
+
+# Optional scoped A2A peer ingress token (over Tailscale/LAN; add your Tailscale IP:port to `http.allowed_hosts`)
+# [[http.tokens]]
+# name = "peer-alpha"
+# token_env = "TAU_PEER_ALPHA_INBOUND_TOKEN"
+# profiles = ["antigravity"]
+# targets = ["board", "delegate"]
+# allow_quiet_hours_override = false
+
+# Optional A2A peer hub registry (`tau peer list|ping|card|comment|status|delegate`)
+# Store peer tokens in `security.gateway_secrets_file` (NEVER inline plaintext secrets here!)
+# [peers.example_hub]
+# url = "http://100.64.0.2:7780"
+# token_env = "TAU_PEER_ALPHA_TOKEN"
+# default_profile = "worker"
+# timeout_secs = 15
 
 # --- Backends ---
 
@@ -123,6 +154,7 @@ workspace = "~/tau-workspaces/antigravity"
 allowed_workspace_roots = ["~/tau-workspaces", "~/Projects"]
 primary_backend = "agy_neon_high"
 # worker_backend = "agy_neon_high"         # optional separate backend for /bg & `tau delegate` workers
+# solveit_backend = "agy_claude_sonnet"   # optional backend for `tau solveit` / `/solveit` (default: first "*sonnet*" backend)
 fallback_backends = ["agy_claude_sonnet", "claude_pro"]
 idle_reset_minutes = 0
 turn_timeout_secs = 1800
@@ -136,11 +168,29 @@ env_passthrough = ["HOME", "USER", "TMPDIR"]
 cli_dir_name = "tau-antigravity"
 mode = "managed" # switch to "trusted" to opt into --dangerously-skip-permissions for local dev
 
+[profiles.antigravity.self_review]
+enabled = true
+# backend = "agy_neon_high"              # falls back to worker_backend -> primary_backend
+memory_turn_interval = 10
+skill_tool_interval = 15
+review_on_complex_job = true
+complex_job_min_tools = 8
+idle_settle_secs = 30
+cooldown_secs = 600
+max_review_timeout_secs = 180
+notifications = "concise"                # off | concise | verbose
+notify_on_normal_turns = true
+protect_agents_md = true
+keep_snapshots = 20
+
 [profiles.antigravity.telegram]
 token_env = "TELEGRAM_BOT_TOKEN"
 stream_edits = true
 edit_interval_ms = 1800
 default_chat_id = 123456789
+ack_reaction = "👀"
+use_draft_streaming = false
+# allowed_group_chat_ids = []            # optional supergroup forum chat IDs for :topic:<id> isolation
 
 [profiles.advisor]
 enabled = false
@@ -148,6 +198,7 @@ workspace = "~/tau-workspaces/advisor"
 allowed_workspace_roots = ["~/tau-workspaces/advisor"]
 primary_backend = "agy_neon_high"
 # worker_backend = "agy_neon_high"         # optional separate backend for /bg & `tau delegate` workers
+# solveit_backend = "agy_claude_sonnet"   # optional backend for `tau solveit` / `/solveit` (default: first "*sonnet*" backend)
 fallback_backends = ["agy_claude_sonnet", "claude_pro"]
 idle_reset_minutes = 60
 turn_timeout_secs = 1800
@@ -161,6 +212,11 @@ env_passthrough = ["HOME", "USER", "TMPDIR"]
 [profiles.advisor.permissions]
 cli_dir_name = "tau-advisor"
 mode = "managed"
+
+[profiles.advisor.memory]
+# Save durable facts before idle_reset_minutes rotates a warm session
+flush_on_idle_reset = true
+flush_min_turns = 4
 
 [profiles.advisor.telegram]
 token_env = "ADVISOR_TELEGRAM_BOT_TOKEN"

@@ -300,7 +300,11 @@ async fn probe_agy_usage(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .env_clear();
+        .env_clear()
+        .env(
+            crate::update::SERVICE_PID_ENV,
+            std::process::id().to_string(),
+        );
 
     for key in ["HOME", "USER", "PATH"] {
         if let Some(val) = backend_cfg.env.get(key) {
@@ -866,6 +870,7 @@ Single Space Provider Weekly Limit Remaining 100% 2026-12-24 00:00 UTC\n";
                 process_idle_ttl_secs: 1800,
                 max_background_workers: 2,
                 update_repo: None,
+                update_source: None,
                 service_name: None,
                 codesign_identity: None,
             },
@@ -878,6 +883,9 @@ Single Space Provider Weekly Limit Remaining 100% 2026-12-24 00:00 UTC\n";
             backends,
             profiles: BTreeMap::new(),
             kanban: None,
+            memory: Default::default(),
+            browser: None,
+            peers: BTreeMap::new(),
         };
         let cfg = ResolvedConfig::from_raw(raw_cfg).unwrap();
 
@@ -912,6 +920,7 @@ Single Space Provider Weekly Limit Remaining 100% 2026-12-24 00:00 UTC\n";
                 process_idle_ttl_secs: 1800,
                 max_background_workers: 2,
                 update_repo: None,
+                update_source: None,
                 service_name: None,
                 codesign_identity: None,
             },
@@ -924,6 +933,9 @@ Single Space Provider Weekly Limit Remaining 100% 2026-12-24 00:00 UTC\n";
             backends: BTreeMap::new(),
             profiles: BTreeMap::new(),
             kanban: None,
+            memory: Default::default(),
+            browser: None,
+            peers: BTreeMap::new(),
         };
         let cfg = ResolvedConfig::from_raw(raw_cfg).unwrap();
 

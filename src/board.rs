@@ -71,6 +71,32 @@ pub struct BoardStats {
     pub by_status: BTreeMap<String, usize>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BoardHealthBucket {
+    pub count: usize,
+    pub card_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BoardHealthReport {
+    pub checked_at: i64,
+    pub blocked_no_wake: BoardHealthBucket,
+    pub ready_unclaimed_gt_2h: BoardHealthBucket,
+    pub done_without_proof: BoardHealthBucket,
+    pub scheduled_past_due: BoardHealthBucket,
+    pub needs_human_gt_24h: BoardHealthBucket,
+    pub total_issues: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_cooldowns: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerEscalationOutcome {
+    pub streak: u32,
+    pub filed_card_id: Option<String>,
+    pub existing_open_card_id: Option<String>,
+}
+
 impl BoardStats {
     pub fn count(&self, status: &str) -> usize {
         self.by_status.get(status).copied().unwrap_or(0)
@@ -388,6 +414,112 @@ impl BoardStore {
     pub fn show(&self, id: &str) -> Result<BoardCard> {
         let conn = self.lock_conn()?;
         load_card(&conn, id)
+    }
+
+    /// Return the first open (non-`done`, non-`archived`) card bearing `label`, if any.
+    pub fn find_open_card_with_label(&self, label: &str) -> Result<Option<BoardCard>> {
+        let conn = self.lock_conn()?;
+        let id: Option<String> = conn
+            .query_row(
+                "SELECT t.id
+                 FROM tasks t
+                 JOIN task_labels tl ON tl.task_id = t.id
+                 WHERE tl.label = ?1
+                   AND t.status NOT IN ('done', 'archived')
+                 ORDER BY t.created_at DESC
+                 LIMIT 1",
+                params![label],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match id {
+            Some(cid) => Ok(Some(load_card(&conn, &cid)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Deterministic 0-LLM health audit of `board.sqlite` at timestamp `now`.
+    /// Optionally inspects `tau_state_db` (read-only) to attach active backend cooldown count.
+    pub fn health_audit(&self, now: i64, tau_state_db: Option<&Path>) -> Result<BoardHealthReport> {
+        let conn = self.lock_conn()?;
+
+        let blocked_no_wake = query_health_bucket(
+            &conn,
+            "SELECT id FROM tasks
+             WHERE status = 'blocked'
+               AND scheduled_at IS NULL
+             ORDER BY updated_at ASC, id ASC",
+            &[],
+        )?;
+
+        let ready_cutoff = now - 2 * 3600;
+        let ready_unclaimed_gt_2h = query_health_bucket(
+            &conn,
+            "SELECT id FROM tasks
+             WHERE status = 'ready'
+               AND (claim_worker IS NULL OR claim_worker = '')
+               AND updated_at <= ?1
+             ORDER BY updated_at ASC, id ASC",
+            &[&ready_cutoff],
+        )?;
+
+        let done_without_proof = query_health_bucket(
+            &conn,
+            "SELECT t.id FROM tasks t
+             WHERE t.status = 'done'
+               AND NOT EXISTS (
+                   SELECT 1 FROM task_proofs p WHERE p.task_id = t.id
+               )
+             ORDER BY COALESCE(t.completed_at, t.updated_at) ASC, t.id ASC",
+            &[],
+        )?;
+
+        let scheduled_past_due = query_health_bucket(
+            &conn,
+            "SELECT id FROM tasks
+             WHERE status = 'scheduled'
+               AND scheduled_at IS NOT NULL
+               AND scheduled_at <= ?1
+             ORDER BY scheduled_at ASC, id ASC",
+            &[&now],
+        )?;
+
+        let human_cutoff = now - 24 * 3600;
+        let needs_human_gt_24h = query_health_bucket(
+            &conn,
+            "SELECT t.id FROM tasks t
+             WHERE t.status NOT IN ('done', 'archived')
+               AND (
+                   t.status = 'triage'
+                   OR EXISTS (
+                       SELECT 1 FROM task_labels tl
+                       WHERE tl.task_id = t.id
+                         AND lower(tl.label) IN ('needs-human', 'needs_human', 'needs-approval', 'needs_approval')
+                   )
+               )
+               AND t.updated_at <= ?1
+             ORDER BY t.updated_at ASC, t.id ASC",
+            &[&human_cutoff],
+        )?;
+
+        let total_issues = blocked_no_wake.count
+            + ready_unclaimed_gt_2h.count
+            + done_without_proof.count
+            + scheduled_past_due.count
+            + needs_human_gt_24h.count;
+
+        let active_cooldowns = tau_state_db.and_then(|p| count_active_cooldowns_readonly(p, now));
+
+        Ok(BoardHealthReport {
+            checked_at: now,
+            blocked_no_wake,
+            ready_unclaimed_gt_2h,
+            done_without_proof,
+            scheduled_past_due,
+            needs_human_gt_24h,
+            total_issues,
+            active_cooldowns,
+        })
     }
 
     /// Atomically claim a `ready` card (`BEGIN IMMEDIATE` + `changes() == 1`).
@@ -1258,6 +1390,245 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
 fn generate_card_id() -> String {
     let raw = uuid::Uuid::new_v4().simple().to_string();
     format!("card-{}", &raw[..8])
+}
+
+fn query_health_bucket(
+    conn: &Connection,
+    sql: &str,
+    bind: &[&dyn rusqlite::ToSql],
+) -> Result<BoardHealthBucket> {
+    let mut stmt = conn.prepare(sql)?;
+    let card_ids: Vec<String> = stmt
+        .query_map(bind, |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(BoardHealthBucket {
+        count: card_ids.len(),
+        card_ids,
+    })
+}
+
+fn count_active_cooldowns_readonly(tau_state_db: &Path, now: i64) -> Option<usize> {
+    if !tau_state_db.is_file() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(
+        tau_state_db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let cnt: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM backend_cooldowns WHERE cooldown_until > ?1",
+            params![now],
+            |r| r.get(0),
+        )
+        .ok()?;
+    Some(cnt.max(0) as usize)
+}
+
+/// Format a `BoardHealthReport` into concise human-readable text.
+pub fn format_board_health_text(report: &BoardHealthReport) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!("total_issues={}", report.total_issues));
+    for (name, b) in [
+        ("blocked_no_wake", &report.blocked_no_wake),
+        ("ready_unclaimed_gt_2h", &report.ready_unclaimed_gt_2h),
+        ("done_without_proof", &report.done_without_proof),
+        ("scheduled_past_due", &report.scheduled_past_due),
+        ("needs_human_gt_24h", &report.needs_human_gt_24h),
+    ] {
+        if b.card_ids.is_empty() {
+            lines.push(format!("  {name}: 0"));
+        } else {
+            lines.push(format!("  {name}: {} [{}]", b.count, b.card_ids.join(", ")));
+        }
+    }
+    if let Some(cd) = report.active_cooldowns {
+        lines.push(format!("  active_cooldowns: {cd}"));
+    }
+    lines.join("\n")
+}
+
+/// Zero-LLM mobile-friendly Telegram `/board` summary of open cards grouped by
+/// `ready`, `in_progress` (`running`), `blocked`, and `needs_human`.
+pub fn format_board_telegram(cards: &[BoardCard]) -> String {
+    let mut ready = Vec::new();
+    let mut in_progress = Vec::new();
+    let mut blocked = Vec::new();
+    let mut needs_human = Vec::new();
+
+    for c in cards {
+        if matches!(c.status.as_str(), "done" | "archived") {
+            continue;
+        }
+        let is_human = c.status == "triage"
+            || c.labels.iter().any(|l| {
+                matches!(
+                    l.trim().to_ascii_lowercase().as_str(),
+                    "needs-human" | "needs_human" | "needs-approval" | "needs_approval"
+                )
+            });
+        if is_human {
+            needs_human.push(c);
+        } else {
+            match c.status.as_str() {
+                "ready" => ready.push(c),
+                "running" | "in_progress" | "review" => in_progress.push(c),
+                "blocked" => blocked.push(c),
+                _ => {}
+            }
+        }
+    }
+
+    let total_open = ready.len() + in_progress.len() + blocked.len() + needs_human.len();
+    if total_open == 0 {
+        return "📋 **Board Summary**\nNo open `ready`, `in_progress`, `blocked`, or `needs_human` cards.".to_string();
+    }
+
+    let mut lines = vec![format!(
+        "📋 **Board Summary** — ready: `{}` · in_progress: `{}` · blocked: `{}` · needs_human: `{}`",
+        ready.len(),
+        in_progress.len(),
+        blocked.len(),
+        needs_human.len()
+    )];
+
+    for (icon, heading, group) in [
+        ("🙋", "Needs Human", &needs_human),
+        ("🔄", "In Progress", &in_progress),
+        ("🟢", "Ready", &ready),
+        ("⛔", "Blocked", &blocked),
+    ] {
+        if group.is_empty() {
+            continue;
+        }
+        lines.push(String::new());
+        lines.push(format!("{icon} **{heading} ({})**", group.len()));
+        for card in group.iter().take(5) {
+            let prio = if card.priority == "normal" {
+                String::new()
+            } else {
+                format!(" [{}]", card.priority)
+            };
+            let title: String = if card.title.chars().count() > 72 {
+                format!("{}…", card.title.chars().take(71).collect::<String>())
+            } else {
+                card.title.clone()
+            };
+            lines.push(format!("• `{}`{prio} — {title}", card.id));
+        }
+        if group.len() > 5 {
+            lines.push(format!("  _… and {} more_", group.len() - 5));
+        }
+    }
+
+    lines.join("\n")
+}
+
+/// Deterministic fault-to-card escalation for `tau trigger --on-consecutive-errors <N> --file-card`.
+/// Tracks consecutive error streak per `job_key` in `hub_kv` (resets to `0` on success),
+/// and files ONE deduplicated `ready` card on `board.sqlite` once streak >= `threshold`
+/// (with zero LLM tokens!).
+#[allow(clippy::too_many_arguments)]
+pub async fn record_trigger_outcome_and_escalate(
+    db: &crate::db::Db,
+    board_db_path: &Path,
+    job_key: &str,
+    profile: &str,
+    source: &str,
+    succeeded: bool,
+    error_detail: Option<&str>,
+    threshold: u32,
+    file_card: bool,
+) -> Result<TriggerEscalationOutcome> {
+    let kv_key = format!("trigger_err_streak:{job_key}");
+    if succeeded {
+        db.set_kv(kv_key, "0".to_string()).await?;
+        return Ok(TriggerEscalationOutcome {
+            streak: 0,
+            filed_card_id: None,
+            existing_open_card_id: None,
+        });
+    }
+
+    let prev = db
+        .get_kv(kv_key.clone())
+        .await?
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let streak = prev.saturating_add(1);
+    db.set_kv(kv_key, streak.to_string()).await?;
+
+    if !file_card || threshold == 0 || streak < threshold {
+        return Ok(TriggerEscalationOutcome {
+            streak,
+            filed_card_id: None,
+            existing_open_card_id: None,
+        });
+    }
+
+    let dedup_label = format!("trigger-fault:{}", sanitize_trigger_label_key(job_key));
+    let board_path = board_db_path.to_path_buf();
+    let title = format!("Trigger failure ({job_key}): {streak} consecutive errors");
+    let notes = format!(
+        "Automated 0-LLM fault escalation.\n- Profile: {profile}\n- Source: {source}\n- Job key: {job_key}\n- Consecutive errors: {streak} (threshold: {threshold})\n- Last error: {}",
+        error_detail.unwrap_or("unknown error")
+    );
+    let assignee = profile.to_string();
+    let dedup_clone = dedup_label.clone();
+
+    let (filed_card_id, existing_open_card_id) =
+        tokio::task::spawn_blocking(move || -> Result<(Option<String>, Option<String>)> {
+            let store = BoardStore::open(&board_path)?;
+            if let Some(existing) = store.find_open_card_with_label(&dedup_clone)? {
+                return Ok((None, Some(existing.id)));
+            }
+            let card = store.create(CreateTaskInput {
+                id: None,
+                title,
+                notes,
+                status: Some("ready".to_string()),
+                assignee,
+                priority: Some("high".to_string()),
+                origin: Some("trigger-escalation".to_string()),
+                idempotency_key: None,
+                scheduled_at: None,
+                deadline_at: None,
+                max_retries: None,
+                created_by_card_id: None,
+                labels: vec!["trigger-fault".to_string(), dedup_clone],
+                parent_ids: Vec::new(),
+                actor: Some("tau-trigger".to_string()),
+            })?;
+            Ok((Some(card.id), None))
+        })
+        .await
+        .context("board escalation task panicked")??;
+
+    Ok(TriggerEscalationOutcome {
+        streak,
+        filed_card_id,
+        existing_open_card_id,
+    })
+}
+
+fn sanitize_trigger_label_key(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(80)
+        .collect();
+    if cleaned.is_empty() {
+        "default".to_string()
+    } else {
+        cleaned
+    }
 }
 
 fn validate_status(s: &str) -> Result<&'static str> {

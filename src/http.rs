@@ -19,11 +19,12 @@ use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
 use tracing::{info, warn};
 
+use crate::board::{BoardStore, CreateTaskInput};
 use crate::config::{
     check_workspace_not_forbidden, expand_tilde_str, HttpTokenConfig, ResolvedConfig,
 };
 use crate::db::{unix_now, Db};
-use crate::jobs::DelegateRequest;
+use crate::jobs::{DelegateRequest, SteerError};
 use crate::session::{ProfileRunner, TriggerRequest};
 use crate::telegram::MAX_ATTACHMENT_BYTES;
 
@@ -135,6 +136,52 @@ pub struct JobsQuery {
     pub limit: Option<usize>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SteerJobPayload {
+    pub prompt: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReviewPayload {
+    pub profile: String,
+    #[serde(default)]
+    pub focus: Option<String>,
+    #[serde(default)]
+    pub consolidate: bool,
+    #[serde(default)]
+    pub chat_id: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateBoardCardPayload {
+    pub title: String,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub priority: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub reply_to_peer: Option<String>,
+    #[serde(default)]
+    pub reply_to_card_id: Option<String>,
+    #[serde(default)]
+    pub wake_at: Option<Value>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateBoardCommentPayload {
+    pub body: String,
+    #[serde(default)]
+    pub author: Option<String>,
+}
+
 fn default_target() -> String {
     "active_chat".to_string()
 }
@@ -154,6 +201,12 @@ pub fn build_router(state: HttpState, max_body_bytes: usize) -> Router {
         .route("/delegate", post(handle_delegate))
         .route("/jobs", get(handle_list_jobs))
         .route("/jobs/{job_id}", get(handle_get_job))
+        .route("/jobs/{job_id}/steer", post(handle_steer_job))
+        .route("/jobs/{job_id}/cancel", post(handle_cancel_job))
+        .route("/review", post(handle_review))
+        .route("/board/cards", post(handle_create_board_card))
+        .route("/board/cards/{id}", get(handle_get_board_card))
+        .route("/board/cards/{id}/comments", post(handle_comment_board_card))
         .route("/send-message", post(handle_send_message))
         .route("/send-media", post(handle_send_media))
         .layer(DefaultBodyLimit::max(max_body_bytes))
@@ -714,6 +767,203 @@ async fn handle_get_job(
     }
 }
 
+async fn handle_steer_job(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    AxumPath(job_id): AxumPath<String>,
+    Json(payload): Json<SteerJobPayload>,
+) -> (StatusCode, Json<Value>) {
+    if !check_host_header(&headers, &state.allowed_hosts) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "invalid Host header" })),
+        );
+    }
+    let Some(token_cfg) = authenticate_bearer(&headers, &state.scoped_tokens) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "missing or invalid Bearer token" })),
+        );
+    };
+    if !token_cfg
+        .targets
+        .iter()
+        .any(|t| t == "delegate" || t == "isolated")
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": format!(
+                    "token '{}' not scoped for target 'delegate' or 'isolated'",
+                    token_cfg.name
+                )
+            })),
+        );
+    }
+    if payload.prompt.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "prompt must not be empty" })),
+        );
+    }
+
+    let job = match state.db.get_background_job(job_id.clone()).await {
+        Ok(Some(j)) => j,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("job '{job_id}' not found") })),
+            );
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            );
+        }
+    };
+
+    if !token_cfg.profiles.iter().any(|p| p == &job.profile_name) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": format!(
+                    "token '{}' not scoped for profile '{}'",
+                    token_cfg.name, job.profile_name
+                )
+            })),
+        );
+    }
+
+    let Some(runner) = state.runners.get(&job.profile_name).cloned() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("profile '{}' is not active", job.profile_name) })),
+        );
+    };
+
+    match runner.jobs.steer_job(&job_id, &payload.prompt).await {
+        Ok(accepted) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "job_id": accepted.job_id,
+                "status": accepted.status,
+            })),
+        ),
+        Err(SteerError::NotFound(id)) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("job '{id}' not found") })),
+        ),
+        Err(SteerError::NotActive { job_id, status }) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!("job '{job_id}' is not active (status: '{status}')"),
+                "status": status,
+            })),
+        ),
+        Err(SteerError::EmptyPrompt) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "prompt must not be empty" })),
+        ),
+        Err(SteerError::Internal(msg)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": msg })),
+        ),
+    }
+}
+
+async fn handle_cancel_job(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    AxumPath(job_id): AxumPath<String>,
+) -> (StatusCode, Json<Value>) {
+    if !check_host_header(&headers, &state.allowed_hosts) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "invalid Host header" })),
+        );
+    }
+    let Some(token_cfg) = authenticate_bearer(&headers, &state.scoped_tokens) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "missing or invalid Bearer token" })),
+        );
+    };
+    if !token_cfg
+        .targets
+        .iter()
+        .any(|t| t == "delegate" || t == "isolated")
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": format!(
+                    "token '{}' not scoped for target 'delegate' or 'isolated'",
+                    token_cfg.name
+                )
+            })),
+        );
+    }
+
+    let job = match state.db.get_background_job(job_id.clone()).await {
+        Ok(Some(j)) => j,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("job '{job_id}' not found") })),
+            );
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            );
+        }
+    };
+
+    if !token_cfg.profiles.iter().any(|p| p == &job.profile_name) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": format!(
+                    "token '{}' not scoped for profile '{}'",
+                    token_cfg.name, job.profile_name
+                )
+            })),
+        );
+    }
+
+    let Some(runner) = state.runners.get(&job.profile_name).cloned() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("profile '{}' is not active", job.profile_name) })),
+        );
+    };
+
+    match runner.jobs.cancel_job(&job_id).await {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "job_id": job_id,
+                "status": "cancelled",
+            })),
+        ),
+        Ok(false) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!("job '{job_id}' is not active (status: '{}')", job.status),
+                "status": job.status,
+            })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
 async fn handle_list_jobs(
     State(state): State<Arc<HttpState>>,
     headers: HeaderMap,
@@ -762,6 +1012,441 @@ async fn handle_list_jobs(
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+async fn handle_review(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(payload): Json<ReviewPayload>,
+) -> (StatusCode, Json<Value>) {
+    if !check_host_header(&headers, &state.allowed_hosts) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "invalid Host header" })),
+        );
+    }
+
+    let Some(token_cfg) = authenticate_bearer(&headers, &state.scoped_tokens) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "missing or invalid Bearer token" })),
+        );
+    };
+
+    if !token_cfg.profiles.iter().any(|p| p == &payload.profile) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": format!("token '{}' not scoped for profile '{}'", token_cfg.name, payload.profile)
+            })),
+        );
+    }
+
+    let Some(runner) = state.runners.get(&payload.profile).cloned() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("profile '{}' not active", payload.profile) })),
+        );
+    };
+
+    let chat_id = payload
+        .chat_id
+        .or_else(|| {
+            runner
+                .profile_cfg
+                .telegram
+                .as_ref()
+                .and_then(|t| t.default_chat_id)
+        })
+        .unwrap_or(0);
+
+    match runner
+        .run_self_review_now(
+            chat_id,
+            None,
+            if payload.consolidate {
+                "manual_consolidate"
+            } else {
+                "manual"
+            },
+            payload.focus,
+            payload.consolidate,
+            false,
+        )
+        .await
+    {
+        Ok(summary) => (StatusCode::OK, Json(serde_json::to_value(summary).unwrap_or_else(|_| json!({})))),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+fn parse_wake_at_value(val: &Value) -> Result<Option<i64>> {
+    match val {
+        Value::Null => Ok(None),
+        Value::Number(n) => {
+            let ts = n
+                .as_i64()
+                .context("wake_at number must be a valid Unix timestamp integer")?;
+            Ok(Some(ts))
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if let Ok(ts) = trimmed.parse::<i64>() {
+                return Ok(Some(ts));
+            }
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+                return Ok(Some(dt.timestamp()));
+            }
+            if let Ok(date) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+                let dt = date
+                    .and_hms_opt(0, 0, 0)
+                    .context("invalid wake_at calendar date")?;
+                return Ok(Some(dt.and_utc().timestamp()));
+            }
+            anyhow::bail!(
+                "invalid wake_at '{trimmed}' (expected Unix seconds, RFC3339, or YYYY-MM-DD)"
+            );
+        }
+        _ => anyhow::bail!("wake_at must be an integer Unix timestamp or RFC3339/YYYY-MM-DD string"),
+    }
+}
+
+fn format_peer_comment_author(token_name: &str, requested_author: Option<&str>) -> String {
+    let prefix = format!("peer:{token_name}");
+    match requested_author.map(str::trim).filter(|s| !s.is_empty()) {
+        None => prefix,
+        Some(a) => {
+            if a == prefix || a.starts_with(&format!("{prefix}:")) || a.starts_with(&format!("{prefix}/")) {
+                a.to_string()
+            } else {
+                format!("{prefix}:{a}")
+            }
+        }
+    }
+}
+
+fn extract_prefixed_label(labels: &[String], prefix: &str) -> Option<String> {
+    labels
+        .iter()
+        .find_map(|l| l.strip_prefix(prefix).map(str::trim).filter(|s| !s.is_empty()))
+        .map(str::to_string)
+}
+
+async fn handle_create_board_card(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateBoardCardPayload>,
+) -> (StatusCode, Json<Value>) {
+    if !check_host_header(&headers, &state.allowed_hosts) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "invalid Host header" })),
+        );
+    }
+    let Some(token_cfg) = authenticate_bearer(&headers, &state.scoped_tokens) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "missing or invalid Bearer token" })),
+        );
+    };
+    if !token_cfg.allows_board_write() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": format!(
+                    "token '{}' not scoped for target 'board' or 'board_write'",
+                    token_cfg.name
+                )
+            })),
+        );
+    }
+
+    let title = payload.title.trim().to_string();
+    if title.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "title must not be empty" })),
+        );
+    }
+
+    let scheduled_at = match payload.wake_at.as_ref() {
+        Some(val) => match parse_wake_at_value(val) {
+            Ok(ts) => ts,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": err.to_string() })),
+                );
+            }
+        },
+        None => None,
+    };
+
+    let board_db_path = match state.config.resolve_board_db_path() {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("failed to resolve board db path: {err}") })),
+            );
+        }
+    };
+
+    let peer_origin = format!("peer:{}", token_cfg.name);
+    let mut labels = payload.labels;
+    if let Some(rp) = payload
+        .reply_to_peer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let lbl = format!("reply-to-peer:{rp}");
+        if !labels.contains(&lbl) {
+            labels.push(lbl);
+        }
+    }
+    if let Some(rc) = payload
+        .reply_to_card_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let lbl = format!("reply-to-card:{rc}");
+        if !labels.contains(&lbl) {
+            labels.push(lbl);
+        }
+    }
+
+    let input = CreateTaskInput {
+        id: None,
+        title,
+        notes: payload.body.unwrap_or_default(),
+        status: payload.status,
+        assignee: payload.owner.unwrap_or_default(),
+        priority: payload.priority,
+        origin: Some(peer_origin.clone()),
+        idempotency_key: payload.idempotency_key,
+        scheduled_at,
+        deadline_at: None,
+        max_retries: None,
+        created_by_card_id: None,
+        labels,
+        parent_ids: Vec::new(),
+        actor: Some(peer_origin),
+    };
+
+    let res = tokio::task::spawn_blocking(move || -> Result<_> {
+        let store = BoardStore::open(&board_db_path)?;
+        store.create(input)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(card)) => (
+            StatusCode::CREATED,
+            Json(json!({
+                "card_id": card.id,
+                "status": card.status,
+                "origin": card.origin,
+            })),
+        ),
+        Ok(Err(err)) => {
+            let msg = err.to_string();
+            let code = if msg.contains("invalid task") || msg.contains("must not be empty") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (code, Json(json!({ "error": msg })))
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("board create task panicked: {err}") })),
+        ),
+    }
+}
+
+async fn handle_comment_board_card(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    AxumPath(card_id): AxumPath<String>,
+    Json(payload): Json<CreateBoardCommentPayload>,
+) -> (StatusCode, Json<Value>) {
+    if !check_host_header(&headers, &state.allowed_hosts) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "invalid Host header" })),
+        );
+    }
+    let Some(token_cfg) = authenticate_bearer(&headers, &state.scoped_tokens) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "missing or invalid Bearer token" })),
+        );
+    };
+    if !token_cfg.allows_board_write() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": format!(
+                    "token '{}' not scoped for target 'board' or 'board_write'",
+                    token_cfg.name
+                )
+            })),
+        );
+    }
+
+    let body = payload.body.trim().to_string();
+    if body.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "comment body must not be empty" })),
+        );
+    }
+
+    let board_db_path = match state.config.resolve_board_db_path() {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("failed to resolve board db path: {err}") })),
+            );
+        }
+    };
+
+    let effective_author = format_peer_comment_author(&token_cfg.name, payload.author.as_deref());
+    let cid_for_task = card_id.clone();
+    let author_for_task = effective_author.clone();
+
+    let res = tokio::task::spawn_blocking(move || -> Result<()> {
+        let store = BoardStore::open(&board_db_path)?;
+        store.comment(&cid_for_task, &author_for_task, &body)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(())) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "card_id": card_id,
+                "author": effective_author,
+            })),
+        ),
+        Ok(Err(err)) => {
+            let msg = err.to_string();
+            let code = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (code, Json(json!({ "error": msg })))
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("board comment task panicked: {err}") })),
+        ),
+    }
+}
+
+async fn handle_get_board_card(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    AxumPath(card_id): AxumPath<String>,
+) -> (StatusCode, Json<Value>) {
+    if !check_host_header(&headers, &state.allowed_hosts) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "invalid Host header" })),
+        );
+    }
+    let Some(token_cfg) = authenticate_bearer(&headers, &state.scoped_tokens) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "missing or invalid Bearer token" })),
+        );
+    };
+    if !token_cfg.allows_board_read() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": format!(
+                    "token '{}' not scoped for target 'board', 'board_write', or 'board_read'",
+                    token_cfg.name
+                )
+            })),
+        );
+    }
+
+    let board_db_path = match state.config.resolve_board_db_path() {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("failed to resolve board db path: {err}") })),
+            );
+        }
+    };
+
+    let cid_for_task = card_id.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<_> {
+        let store = BoardStore::open(&board_db_path)?;
+        store.show(&cid_for_task)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(card)) => {
+            let recent_comments: Vec<String> = if card.comments.len() > 50 {
+                card.comments[card.comments.len() - 50..].to_vec()
+            } else {
+                card.comments
+            };
+            let reply_to_peer = extract_prefixed_label(&card.labels, "reply-to-peer:");
+            let reply_to_card_id = extract_prefixed_label(&card.labels, "reply-to-card:");
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "card_id": card.id,
+                    "id": card.id,
+                    "title": card.title,
+                    "body": card.notes,
+                    "notes": card.notes,
+                    "status": card.status,
+                    "owner": card.assignee,
+                    "assignee": card.assignee,
+                    "priority": card.priority,
+                    "origin": card.origin,
+                    "labels": card.labels,
+                    "comments": recent_comments,
+                    "proofs": card.proofs,
+                    "scheduled_at": card.scheduled_at,
+                    "deadline_at": card.deadline_at,
+                    "reply_to_peer": reply_to_peer,
+                    "reply_to_card_id": reply_to_card_id,
+                })),
+            )
+        }
+        Ok(Err(err)) => {
+            let msg = err.to_string();
+            let code = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (code, Json(json!({ "error": msg })))
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("board show task panicked: {err}") })),
         ),
     }
 }

@@ -20,7 +20,22 @@ use crate::config::{
     BackendKind, ProfileConfig, ResolvedConfig,
 };
 
-const TAU_SEED_SUBCOMMANDS: [&str; 5] = ["board", "usage", "send-media", "status", "delegate"];
+const TAU_SEED_SUBCOMMANDS: [&str; 14] = [
+    "board",
+    "usage",
+    "send-media",
+    "status",
+    "delegate",
+    "job",
+    "memory",
+    "search",
+    "doctor",
+    "insights",
+    "review",
+    "kv",
+    "skills",
+    "peer",
+];
 
 /// Fully resolved managed `agy` permission plan for one `(profile, backend)` pair.
 #[derive(Debug, Clone, PartialEq, Eq)]

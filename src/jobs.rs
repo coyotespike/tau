@@ -2,10 +2,12 @@
 //!
 //! Spawns isolated worker turns (`process_key = "<profile>::job:<job_id>"`), persists lifecycle
 //! rows in `tau.sqlite` (`background_jobs`), writes full output to `<workspace>/.tau-jobs/<job_id>.md`,
-//! notifies Telegram concisely on completion, and supplies strictly factual user-voice context-bridge
-//! notes for the next interactive main-chat turn.
+//! delivers the full clean Markdown report directly in Telegram on completion (splitting cleanly across
+//! messages when long), and supplies strictly factual user-voice context-bridge notes for the next
+//! interactive main-chat turn.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, Weak};
@@ -16,8 +18,9 @@ use tokio::sync::{Mutex, Notify, Semaphore};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::backend::PromptInput;
+use crate::backend::{PromptInput, SessionHandle};
 use crate::db::{unix_now, BackgroundJobRow, Db};
+use crate::self_review::WorkspaceLearningSnapshot;
 use crate::session::{BackgroundJobRunResult, ProfileRunner, TurnKey};
 
 #[derive(Debug, Clone)]
@@ -40,11 +43,70 @@ pub struct DelegateAccepted {
     pub status: String, // "queued" | "running"
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct SteerAccepted {
+    pub job_id: String,
+    pub status: String, // "steering"
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SteerError {
+    NotFound(String),
+    NotActive { job_id: String, status: String },
+    EmptyPrompt,
+    Internal(String),
+}
+
+impl fmt::Display for SteerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(id) => write!(f, "job '{id}' not found"),
+            Self::NotActive { job_id, status } => {
+                write!(f, "job '{job_id}' is not active (status: '{status}')")
+            }
+            Self::EmptyPrompt => write!(f, "steering prompt must not be empty"),
+            Self::Internal(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for SteerError {}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActiveJobSummary {
+    pub job_id: String,
+    pub profile_name: String,
+    pub chat_id: i64,
+    pub status: String, // "queued" | "running"
+    pub prompt_preview: String,
+    pub created_at: i64,
+    pub started_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelReason {
+    None,
+    Steer,
+    UserCancel,
+}
+
+struct ActiveJobState {
+    status: String, // "queued" | "running" | "finishing"
+    queued_prompt: Option<String>,
+    prompt_preview: String,
+    pending_steer: Option<String>,
+    cancel_reason: CancelReason,
+    created_at: i64,
+    started_at: Option<i64>,
+}
+
 struct ActiveJobControl {
     profile_name: String,
     chat_id: i64,
-    cancelled: Arc<AtomicBool>,
+    state: Arc<Mutex<ActiveJobState>>,
+    interrupt_flag: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
+    steer_notify: Arc<Notify>,
 }
 
 pub struct JobManager {
@@ -132,25 +194,33 @@ impl JobManager {
             })
             .await?;
 
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new(ActiveJobState {
+            status: "queued".to_string(),
+            queued_prompt: Some(req.prompt),
+            prompt_preview: prompt_preview.clone(),
+            pending_steer: None,
+            cancel_reason: CancelReason::None,
+            created_at,
+            started_at: None,
+        }));
+        let interrupt_flag = Arc::new(AtomicBool::new(false));
         let cancel_notify = Arc::new(Notify::new());
+        let steer_notify = Arc::new(Notify::new());
         self.active_jobs.lock().await.insert(
             job_id.clone(),
             ActiveJobControl {
                 profile_name: req.profile_name.clone(),
                 chat_id: req.chat_id,
-                cancelled: Arc::clone(&cancelled),
+                state: Arc::clone(&state),
+                interrupt_flag: Arc::clone(&interrupt_flag),
                 cancel_notify: Arc::clone(&cancel_notify),
+                steer_notify: Arc::clone(&steer_notify),
             },
         );
 
         let manager = Arc::clone(self);
         let job_id_bg = job_id.clone();
-        let prompt_preview_bg = prompt_preview.clone();
-        let prompt_input = PromptInput {
-            text: req.prompt,
-            attachments: req.attachments,
-        };
+        let initial_attachments = req.attachments;
         let chat_id = req.chat_id;
         let notify = req.notify;
         let origin = req.origin;
@@ -159,7 +229,11 @@ impl JobManager {
         tokio::spawn(async move {
             let permit = tokio::select! {
                 _ = cancel_notify.notified() => {
-                    if cancelled.load(Ordering::SeqCst) {
+                    let is_user_cancel = {
+                        let st = state.lock().await;
+                        st.cancel_reason == CancelReason::UserCancel
+                    };
+                    if is_user_cancel {
                         let _ = manager.db.finish_background_job(
                             job_id_bg.clone(),
                             "cancelled".to_string(),
@@ -190,24 +264,41 @@ impl JobManager {
                 }
             };
 
-            if cancelled.load(Ordering::SeqCst) {
-                drop(permit);
-                let _ = manager
-                    .db
-                    .finish_background_job(
-                        job_id_bg.clone(),
-                        "cancelled".to_string(),
-                        None,
-                        Some("Cancelled before start.".to_string()),
-                        false,
-                        unix_now(),
-                    )
-                    .await;
-                manager.active_jobs.lock().await.remove(&job_id_bg);
-                return;
-            }
-
             let started_at = unix_now();
+            let (initial_text, mut current_preview) = {
+                let mut st = state.lock().await;
+                if st.cancel_reason == CancelReason::UserCancel {
+                    drop(st);
+                    drop(permit);
+                    let _ = manager
+                        .db
+                        .finish_background_job(
+                            job_id_bg.clone(),
+                            "cancelled".to_string(),
+                            None,
+                            Some("Cancelled before start.".to_string()),
+                            false,
+                            unix_now(),
+                        )
+                        .await;
+                    manager.active_jobs.lock().await.remove(&job_id_bg);
+                    return;
+                }
+                st.status = "running".to_string();
+                st.started_at = Some(started_at);
+                let mut text = st.queued_prompt.take().unwrap_or_default();
+                if let Some(extra) = st.pending_steer.take() {
+                    if !text.is_empty() {
+                        text.push_str("\n\n");
+                    }
+                    text.push_str(&extra);
+                    st.prompt_preview = make_prompt_preview(&text, 120);
+                }
+                st.cancel_reason = CancelReason::None;
+                interrupt_flag.store(false, Ordering::SeqCst);
+                (text, st.prompt_preview.clone())
+            };
+
             match manager
                 .db
                 .mark_background_job_running(job_id_bg.clone(), started_at)
@@ -229,51 +320,137 @@ impl JobManager {
                 "starting detached background worker job"
             );
 
-            let run_res = runner
-                .execute_background_job(
-                    &job_id_bg,
-                    chat_id,
-                    &origin,
-                    &backend_id,
-                    &workspace,
-                    prompt_input,
-                )
-                .await;
+            let before_snap = {
+                let ws_snap = workspace.clone();
+                tokio::task::spawn_blocking(move || WorkspaceLearningSnapshot::capture(&ws_snap))
+                    .await
+                    .unwrap_or_default()
+            };
+
+            let mut current_input = PromptInput {
+                text: initial_text,
+                attachments: initial_attachments,
+            };
+            let mut warm_session: Option<SessionHandle> = None;
+            let mut job_tool_calls: u32 = 0;
+            let mut used_backend = backend_id.clone();
+
+            let (final_status, full_body) = loop {
+                let run_res = runner
+                    .execute_background_job_turn(
+                        &job_id_bg,
+                        chat_id,
+                        &origin,
+                        &backend_id,
+                        &workspace,
+                        current_input,
+                        warm_session.clone(),
+                        Arc::clone(&interrupt_flag),
+                        Arc::clone(&steer_notify),
+                    )
+                    .await;
+
+                match run_res {
+                    Ok(BackgroundJobRunResult {
+                        output,
+                        timed_out,
+                        cancelled: turn_cancelled,
+                        failed,
+                        backend_id: used_b,
+                        tool_calls,
+                        session,
+                    }) => {
+                        job_tool_calls = job_tool_calls.saturating_add(tool_calls);
+                        used_backend = used_b;
+                        if let Some(sess) = session {
+                            warm_session = Some(sess);
+                        }
+
+                        // Atomically inspect cancel/steer state and either pivot on the warm
+                        // session or latch `status = "finishing"` so no late steer is lost.
+                        let next_steer: Option<(String, String)> = {
+                            let mut st = state.lock().await;
+                            if st.cancel_reason == CancelReason::UserCancel || timed_out || failed {
+                                st.pending_steer = None;
+                                st.status = "finishing".to_string();
+                                None
+                            } else if let Some(steer_msg) = st.pending_steer.take() {
+                                st.cancel_reason = CancelReason::None;
+                                interrupt_flag.store(false, Ordering::SeqCst);
+                                let updated_preview = make_prompt_preview(
+                                    &format!("{} [steered: {}]", st.prompt_preview, steer_msg),
+                                    120,
+                                );
+                                st.prompt_preview = updated_preview.clone();
+                                Some((steer_msg, updated_preview))
+                            } else {
+                                st.status = "finishing".to_string();
+                                None
+                            }
+                        };
+
+                        if let Some((steer_msg, updated_preview)) = next_steer {
+                            current_preview = updated_preview.clone();
+                            let _ = manager
+                                .db
+                                .update_background_job_prompt_preview(
+                                    job_id_bg.clone(),
+                                    updated_preview,
+                                )
+                                .await;
+                            info!(
+                                profile = %profile_name,
+                                job_id = %job_id_bg,
+                                vendor_session_id = ?warm_session.as_ref().map(|s| s.vendor_session_id.as_str()),
+                                "continuing background job on warm session with steered prompt"
+                            );
+                            current_input = PromptInput {
+                                text: steer_msg,
+                                attachments: Vec::new(),
+                            };
+                            continue;
+                        }
+
+                        let user_cancelled = {
+                            state.lock().await.cancel_reason == CancelReason::UserCancel
+                        };
+                        let st = if user_cancelled || turn_cancelled {
+                            "cancelled"
+                        } else if timed_out {
+                            "timed_out"
+                        } else if failed {
+                            "failed"
+                        } else {
+                            "completed"
+                        };
+                        let body = output.unwrap_or_else(|| "(no output)".to_string());
+                        break (st.to_string(), body);
+                    }
+                    Err(err) => {
+                        let user_cancelled = {
+                            let mut st = state.lock().await;
+                            st.pending_steer = None;
+                            st.status = "finishing".to_string();
+                            st.cancel_reason == CancelReason::UserCancel
+                        };
+                        let st = if user_cancelled {
+                            "cancelled"
+                        } else {
+                            "failed"
+                        };
+                        break (st.to_string(), format!("Error: {err}"));
+                    }
+                }
+            };
+
+            if let Some(ref sess) = warm_session {
+                runner.close_background_job_session(sess).await;
+            }
 
             drop(permit);
 
             let finished_at = unix_now();
             let elapsed_secs = (finished_at - started_at).max(0);
-
-            let (final_status, full_body, used_backend) = match run_res {
-                Ok(BackgroundJobRunResult {
-                    output,
-                    timed_out,
-                    cancelled: turn_cancelled,
-                    failed,
-                    backend_id: used_b,
-                }) => {
-                    let st = if cancelled.load(Ordering::SeqCst) || turn_cancelled {
-                        "cancelled"
-                    } else if timed_out {
-                        "timed_out"
-                    } else if failed {
-                        "failed"
-                    } else {
-                        "completed"
-                    };
-                    let body = output.unwrap_or_else(|| "(no output)".to_string());
-                    (st.to_string(), body, used_b)
-                }
-                Err(err) => {
-                    let st = if cancelled.load(Ordering::SeqCst) {
-                        "cancelled"
-                    } else {
-                        "failed"
-                    };
-                    (st.to_string(), format!("Error: {err}"), backend_id.clone())
-                }
-            };
 
             let result_path = match write_job_result_file(
                 &workspace,
@@ -281,7 +458,7 @@ impl JobManager {
                 &profile_name,
                 &used_backend,
                 &final_status,
-                &prompt_preview_bg,
+                &current_preview,
                 &full_body,
             )
             .await
@@ -298,18 +475,13 @@ impl JobManager {
             let mut delivered_to_chat = false;
             if notify && chat_id != 0 {
                 if let Some(ref tg) = runner.tg {
-                    let icon = match final_status.as_str() {
-                        "completed" => "✅",
-                        "cancelled" => "🚫",
-                        "timed_out" => "⏱",
-                        _ => "❌",
-                    };
-                    let mut msg = format!(
-                        "{icon} **Background job `{job_id_bg}` {final_status}** ({elapsed_secs}s)\n**Task:** {prompt_preview_bg}\n\n{result_preview}"
+                    let msg = format_job_completion_telegram(
+                        &job_id_bg,
+                        &final_status,
+                        elapsed_secs,
+                        &current_preview,
+                        &full_body,
                     );
-                    if let Some(ref rp) = result_path {
-                        msg.push_str(&format!("\n\n**Output:** `{rp}`"));
-                    }
                     if tg.send_long_message(chat_id, &msg, None, None).await.is_ok() {
                         delivered_to_chat = true;
                     }
@@ -325,6 +497,18 @@ impl JobManager {
                     Some(result_preview),
                     delivered_to_chat,
                     finished_at,
+                )
+                .await;
+
+            // Post-process learning snapshot, emoji badges (strictly AFTER job delivery!),
+            // and ComplexJob / SkillInterval self-review scheduling.
+            runner
+                .post_process_background_job_learning(
+                    chat_id,
+                    &workspace,
+                    &before_snap,
+                    job_tool_calls,
+                    final_status == "completed",
                 )
                 .await;
 
@@ -344,23 +528,190 @@ impl JobManager {
         })
     }
 
+    /// Steer a running or queued background job mid-flight.
+    ///
+    /// - If the job is `queued` (waiting for a worker permit), appends the steering instruction
+    ///   directly onto its queued prompt before it starts.
+    /// - If the job is `running`, coalesces the steering instruction into `pending_steer`, marks
+    ///   `CancelReason::Steer` (NOT `UserCancel`), and triggers ACP `session/cancel` so the worker
+    ///   pivots immediately on the exact same warm `SessionHandle`.
+    /// - If the job does not exist or is already terminal/finishing, returns a typed `SteerError`.
+    pub async fn steer_job(
+        &self,
+        job_id: &str,
+        steer_msg: &str,
+    ) -> std::result::Result<SteerAccepted, SteerError> {
+        let trimmed = steer_msg.trim();
+        if trimmed.is_empty() {
+            return Err(SteerError::EmptyPrompt);
+        }
+
+        let maybe_ctrl = {
+            let guard = self.active_jobs.lock().await;
+            guard.get(job_id).map(|c| {
+                (
+                    Arc::clone(&c.state),
+                    Arc::clone(&c.interrupt_flag),
+                    Arc::clone(&c.steer_notify),
+                )
+            })
+        };
+
+        let Some((state, interrupt_flag, steer_notify)) = maybe_ctrl else {
+            return match self.db.get_background_job(job_id.to_string()).await {
+                Ok(Some(row)) => Err(SteerError::NotActive {
+                    job_id: job_id.to_string(),
+                    status: row.status,
+                }),
+                Ok(None) => Err(SteerError::NotFound(job_id.to_string())),
+                Err(err) => Err(SteerError::Internal(err.to_string())),
+            };
+        };
+
+        let mut db_preview_update: Option<String> = None;
+        let mut should_notify_running = false;
+
+        {
+            let mut st = state.lock().await;
+            if st.cancel_reason == CancelReason::UserCancel {
+                return Err(SteerError::NotActive {
+                    job_id: job_id.to_string(),
+                    status: "cancelled".to_string(),
+                });
+            }
+            match st.status.as_str() {
+                "queued" => {
+                    if let Some(ref mut queued) = st.queued_prompt {
+                        if !queued.is_empty() {
+                            queued.push_str("\n\n");
+                        }
+                        queued.push_str(trimmed);
+                    } else {
+                        st.queued_prompt = Some(trimmed.to_string());
+                    }
+                    let updated_preview = make_prompt_preview(
+                        &format!("{} [steered: {}]", st.prompt_preview, trimmed),
+                        120,
+                    );
+                    st.prompt_preview = updated_preview.clone();
+                    db_preview_update = Some(updated_preview);
+                }
+                "running" => {
+                    match st.pending_steer {
+                        Some(ref mut existing) => {
+                            existing.push_str("\n\n");
+                            existing.push_str(trimmed);
+                        }
+                        None => {
+                            st.pending_steer = Some(trimmed.to_string());
+                        }
+                    }
+                    st.cancel_reason = CancelReason::Steer;
+                    interrupt_flag.store(true, Ordering::SeqCst);
+                    should_notify_running = true;
+                }
+                other => {
+                    return Err(SteerError::NotActive {
+                        job_id: job_id.to_string(),
+                        status: other.to_string(),
+                    });
+                }
+            }
+        }
+
+        if let Some(preview) = db_preview_update {
+            let _ = self
+                .db
+                .update_background_job_prompt_preview(job_id.to_string(), preview)
+                .await;
+        }
+        if should_notify_running {
+            steer_notify.notify_waiters();
+        }
+
+        Ok(SteerAccepted {
+            job_id: job_id.to_string(),
+            status: "steering".to_string(),
+        })
+    }
+
+    /// Return all active (`running` or `queued`) background jobs for a given `(profile_name, chat_id)`.
+    pub async fn running_jobs_for_chat(
+        &self,
+        profile_name: &str,
+        chat_id: i64,
+    ) -> Vec<ActiveJobSummary> {
+        let entries: Vec<(String, String, i64, Arc<Mutex<ActiveJobState>>)> = {
+            let guard = self.active_jobs.lock().await;
+            guard
+                .iter()
+                .filter(|(_, c)| c.profile_name == profile_name && c.chat_id == chat_id)
+                .map(|(id, c)| {
+                    (
+                        id.clone(),
+                        c.profile_name.clone(),
+                        c.chat_id,
+                        Arc::clone(&c.state),
+                    )
+                })
+                .collect()
+        };
+
+        let mut out = Vec::new();
+        for (job_id, prof, cid, state) in entries {
+            let st = state.lock().await;
+            if st.cancel_reason == CancelReason::UserCancel {
+                continue;
+            }
+            if matches!(st.status.as_str(), "running" | "queued") {
+                out.push(ActiveJobSummary {
+                    job_id,
+                    profile_name: prof,
+                    chat_id: cid,
+                    status: st.status.clone(),
+                    prompt_preview: st.prompt_preview.clone(),
+                    created_at: st.created_at,
+                    started_at: st.started_at,
+                });
+            }
+        }
+        out.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.job_id.cmp(&b.job_id))
+        });
+        out
+    }
+
     pub async fn cancel_job(&self, job_id: &str) -> Result<bool> {
         let maybe_ctrl = {
             let guard = self.active_jobs.lock().await;
             guard.get(job_id).map(|c| {
                 (
                     c.profile_name.clone(),
-                    Arc::clone(&c.cancelled),
+                    Arc::clone(&c.state),
+                    Arc::clone(&c.interrupt_flag),
                     Arc::clone(&c.cancel_notify),
+                    Arc::clone(&c.steer_notify),
                 )
             })
         };
-        let Some((profile_name, cancelled, notify)) = maybe_ctrl else {
+        let Some((profile_name, state, interrupt_flag, cancel_notify, steer_notify)) = maybe_ctrl
+        else {
             return Ok(false);
         };
 
-        cancelled.store(true, Ordering::SeqCst);
-        notify.notify_waiters();
+        {
+            let mut st = state.lock().await;
+            if st.status == "finishing" {
+                return Ok(false);
+            }
+            st.cancel_reason = CancelReason::UserCancel;
+            st.pending_steer = None;
+        }
+        interrupt_flag.store(true, Ordering::SeqCst);
+        cancel_notify.notify_waiters();
+        steer_notify.notify_waiters();
 
         if let Ok(runner) = self.resolve_runner(&profile_name) {
             let _ = runner
@@ -400,6 +751,103 @@ impl JobManager {
     pub async fn get_job(&self, job_id: &str) -> Result<Option<BackgroundJobRow>> {
         self.db.get_background_job(job_id.to_string()).await
     }
+}
+
+/// Maximum body characters delivered in full to Telegram (~3 Telegram chunks).
+/// Reports up to this limit are sent verbatim; massive outputs above it are cleanly
+/// truncated at a paragraph/newline boundary so mobile users still receive ~3 readable
+/// chunks directly in chat without pointing to unusable local file paths.
+pub const MAX_TELEGRAM_JOB_BODY_CHARS: usize = 12_000;
+const TRUNCATED_TELEGRAM_JOB_BODY_CHARS: usize = 11_400;
+
+/// Format a completed/failed/cancelled/timed-out background job notification for Telegram.
+///
+/// Delivers the full clean Markdown report directly in chat (for `TelegramClient::send_long_message`
+/// to split cleanly with Markdown->HTML rendering) and never tells mobile users to open local
+/// `.tau-jobs/<id>.md` file paths.
+pub fn format_job_completion_telegram(
+    job_id: &str,
+    status: &str,
+    elapsed_secs: i64,
+    prompt_preview: &str,
+    full_body: &str,
+) -> String {
+    let icon = match status {
+        "completed" => "✅",
+        "cancelled" => "🚫",
+        "timed_out" => "⏱",
+        _ => "❌",
+    };
+    let body = prepare_job_body_for_telegram(full_body, MAX_TELEGRAM_JOB_BODY_CHARS);
+    format!(
+        "{icon} **Background job `{job_id}` {status}** ({elapsed_secs}s)\n**Task:** {prompt_preview}\n\n{body}"
+    )
+}
+
+fn prepare_job_body_for_telegram(full_body: &str, max_full_chars: usize) -> String {
+    let trimmed = full_body.trim();
+    if trimmed.is_empty() {
+        return "(no output)".to_string();
+    }
+
+    let total_chars = trimmed.chars().count();
+    if total_chars <= max_full_chars {
+        return trimmed.to_string();
+    }
+
+    let target_chars = max_full_chars.clamp(1, TRUNCATED_TELEGRAM_JOB_BODY_CHARS);
+    let byte_end = trimmed
+        .char_indices()
+        .nth(target_chars)
+        .map(|(idx, _)| idx)
+        .unwrap_or(trimmed.len());
+    let candidate = &trimmed[..byte_end];
+
+    let min_keep = candidate.len() / 2;
+    let cut = candidate
+        .rfind("\n\n")
+        .filter(|&i| i >= min_keep)
+        .or_else(|| candidate.rfind('\n').filter(|&i| i >= min_keep))
+        .or_else(|| candidate.rfind(char::is_whitespace).filter(|&i| i >= min_keep))
+        .map(|i| &candidate[..i])
+        .unwrap_or(candidate)
+        .trim_end();
+
+    let mut out = cut.to_string();
+    if let Some((fence_ch, fence_len)) = find_unclosed_code_fence(cut) {
+        out.push('\n');
+        for _ in 0..fence_len {
+            out.push(fence_ch);
+        }
+    }
+
+    let shown_chars = cut.chars().count();
+    let omitted_chars = total_chars.saturating_sub(shown_chars);
+    out.push_str(&format!(
+        "\n\n… *(output truncated after ~{shown_chars} chars; {omitted_chars} more chars omitted — reply if you want specific remaining sections)*"
+    ));
+    out
+}
+
+fn find_unclosed_code_fence(md: &str) -> Option<(char, usize)> {
+    let mut open: Option<(char, usize)> = None;
+    for line in md.lines() {
+        let trimmed = line.trim_start();
+        if let Some((fence_ch, fence_len)) = open {
+            let run = trimmed.chars().take_while(|&c| c == fence_ch).count();
+            if run >= fence_len && trimmed[run * fence_ch.len_utf8()..].trim().is_empty() {
+                open = None;
+            }
+        } else if let Some(first) = trimmed.chars().next() {
+            if first == '`' || first == '~' {
+                let run = trimmed.chars().take_while(|&c| c == first).count();
+                if run >= 3 {
+                    open = Some((first, run));
+                }
+            }
+        }
+    }
+    open
 }
 
 pub fn make_prompt_preview(text: &str, max_chars: usize) -> String {
@@ -581,5 +1029,132 @@ mod tests {
         assert!(formatted.contains("job-run1"));
         assert!(formatted.contains("job-done4"));
         assert!(!formatted.contains("job-done5"));
+    }
+
+    #[test]
+    fn format_job_completion_telegram_delivers_full_markdown_without_local_path() {
+        let body = "## Summary\n\n\
+            - Verified all modules cleanly\n\
+            - Checked **formatting** and `code_spans`\n\n\
+            ```rust\n\
+            fn answer() -> u32 { 42 }\n\
+            ```\n\n"
+            .to_string()
+            + &"Detailed finding paragraph with concrete numbers and status.\n".repeat(40)
+            + "\nFINAL_REPORT_SENTINEL";
+        assert!(body.chars().count() > 2_000);
+
+        let rendered = format_job_completion_telegram(
+            "job-12345678",
+            "completed",
+            14,
+            "Audit repository health",
+            &body,
+        );
+
+        assert!(rendered.starts_with("✅ **Background job `job-12345678` completed** (14s)\n**Task:** Audit repository health\n\n"));
+        assert!(rendered.contains("## Summary"));
+        assert!(rendered.contains("```rust\nfn answer() -> u32 { 42 }\n```"));
+        assert!(rendered.contains("FINAL_REPORT_SENTINEL"));
+        assert!(!rendered.contains(".tau-jobs"));
+        assert!(!rendered.contains("**Output:**"));
+        assert!(!rendered.contains("output truncated"));
+    }
+
+    #[test]
+    fn format_job_completion_telegram_delivers_reports_up_to_limit_in_full() {
+        let body = format!(
+            "{}\n\nTAIL_UNDER_LIMIT_MARKER",
+            "A".repeat(MAX_TELEGRAM_JOB_BODY_CHARS - 30)
+        );
+        assert!(body.chars().count() <= MAX_TELEGRAM_JOB_BODY_CHARS);
+
+        let rendered = format_job_completion_telegram(
+            "job-abcdef12",
+            "completed",
+            9,
+            "Long analysis",
+            &body,
+        );
+
+        assert!(rendered.contains("TAIL_UNDER_LIMIT_MARKER"));
+        assert!(!rendered.contains("output truncated"));
+        assert!(!rendered.contains(".tau-jobs"));
+    }
+
+    #[test]
+    fn format_job_completion_telegram_caps_massive_output_into_clean_chunks() {
+        let paragraph = "Finding item with details and metrics for mobile readers.\n\n";
+        let body = paragraph.repeat(400); // ~23,600 chars
+        assert!(body.chars().count() > 20_000);
+
+        let rendered = format_job_completion_telegram(
+            "job-massive1",
+            "completed",
+            42,
+            "Massive log dump",
+            &body,
+        );
+
+        assert!(rendered.contains("output truncated"));
+        assert!(!rendered.contains(".tau-jobs"));
+        assert!(!rendered.contains("**Output:**"));
+        assert!(
+            rendered.chars().count() <= MAX_TELEGRAM_JOB_BODY_CHARS + 300,
+            "capped Telegram notification should stay near 3 chunks; got {} chars",
+            rendered.chars().count()
+        );
+
+        let chunks = crate::markdown::split_markdown_for_telegram_html(
+            &rendered,
+            crate::telegram::TELEGRAM_MAX_MESSAGE_CHARS,
+        );
+        assert!(
+            chunks.len() <= 3,
+            "massive capped output should split into <= 3 Telegram chunks; got {}",
+            chunks.len()
+        );
+        assert!(chunks.last().unwrap().contains("output truncated"));
+    }
+
+    #[test]
+    fn format_job_completion_telegram_closes_open_code_fence_on_truncation() {
+        let mut body = String::from("## Logs\n\n```rust\n");
+        for i in 0..500 {
+            body.push_str(&format!("let line_{i} = \"some log output line value\";\n"));
+        }
+        body.push_str("```\n");
+        assert!(body.chars().count() > MAX_TELEGRAM_JOB_BODY_CHARS);
+
+        let rendered = format_job_completion_telegram(
+            "job-fence001",
+            "completed",
+            11,
+            "Dump Rust logs",
+            &body,
+        );
+
+        assert!(rendered.contains("\n```\n\n… *(output truncated"));
+        let html = crate::markdown::markdown_to_telegram_html(&rendered);
+        assert!(
+            html.contains("</pre>\n\n… <i>(output truncated"),
+            "truncation notice must render outside closed <pre> block; got tail:\n{}",
+            &html[html.len().saturating_sub(300)..]
+        );
+    }
+
+    #[test]
+    fn format_job_completion_telegram_handles_empty_body_and_status_icons() {
+        let empty = format_job_completion_telegram("job-e1", "completed", 1, "Task", "   \n  ");
+        assert!(empty.ends_with("(no output)"));
+
+        let cancelled = format_job_completion_telegram("job-c1", "cancelled", 2, "Task", "Stopped");
+        assert!(cancelled.starts_with("🚫 "));
+
+        let timed_out = format_job_completion_telegram("job-t1", "timed_out", 30, "Task", "Late");
+        assert!(timed_out.starts_with("⏱ "));
+
+        let failed = format_job_completion_telegram("job-f1", "failed", 3, "Task", "Boom");
+        assert!(failed.starts_with("❌ "));
     }
 }

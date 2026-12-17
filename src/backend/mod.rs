@@ -127,6 +127,12 @@ pub enum ControlEvent {
     },
     /// Latched on first tool activity: once seen, automatic cross-backend failover is forbidden.
     ToolActivitySeen,
+    /// Emitted once per unique tool call observed during a turn (used for self-review tool counters).
+    ToolCallCounted,
+    /// Emitted with the tool's human-readable label on each new tool call (used by loop watchdog).
+    ToolLabelObserved {
+        label: String,
+    },
     TurnComplete {
         final_text: String,
         stop_reason: StopReason,
@@ -169,6 +175,20 @@ pub enum AsyncSessionEvent {
         request_id: RequestId,
         req: IdlePermissionRequest,
     },
+}
+
+/// One selectable option value advertised by a backend (e.g. an ACP model or thought level).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigOptionChoice {
+    pub value: String,
+    pub label: String,
+}
+
+/// Dynamic model and thought-level choices advertised by a live backend session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackendConfigCatalog {
+    pub models: Vec<ConfigOptionChoice>,
+    pub thought_levels: Vec<ConfigOptionChoice>,
 }
 
 /// Non-blocking per-turn output sink: streaming text goes into a `watch` state cell
@@ -219,6 +239,11 @@ pub trait AgentBackend: Send + Sync {
         config_id: &str,
         value: &str,
     ) -> Result<()>;
+
+    /// Return cached dynamic model / thought-level choices advertised by a live session (if any).
+    async fn cached_config_catalog(&self, _profile_name: &str) -> BackendConfigCatalog {
+        BackendConfigCatalog::default()
+    }
 
     /// Close a session (best-effort ACP `session/close`) and tear down ephemeral `::job:` workers.
     async fn close_session(&self, _session: &SessionHandle) -> Result<()> {

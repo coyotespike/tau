@@ -206,6 +206,7 @@ process_idle_ttl_secs = 1800
 max_background_workers = 2
 # Optional self-update settings (`tau update`):
 # update_repo = "owner/tau"
+# update_source = "~/src/tau"        # local checkout for Telegram `/update` (from-source build; wins over update_repo)
 # service_name = "tau.service"       # macOS LaunchAgent label or Linux systemd --user unit
 # codesign_identity = "tau-local"    # macOS only: preserves TCC/Local Network grants across updates
 
@@ -228,12 +229,30 @@ bind = "127.0.0.1:7780"
 max_body_bytes = 65536
 allowed_hosts = ["127.0.0.1:7780", "localhost:7780"]
 
+[memory]
+# Native SQLite WAL + dual-FTS5 (`unicode61` + `trigram`) search index (defaults to sibling memory.sqlite)
+enabled = true
+decay_half_life_days = 30.0
+[memory.embeddings]
+# Optional local OpenAI/Ollama-compatible embeddings sidecar ("none" = zero-dependency FTS5-only)
+provider = "none" # none | ollama | openai_compatible
+# endpoint = "http://127.0.0.1:11434/api/embeddings"
+# model = "qwen3-embedding:0.6b"
+
 [[http.tokens]]
 name = "local-timers"
 token_env = "TAU_TRIGGER_TOKEN_LOCAL"
 profiles = ["default"]
 targets = ["active_chat", "isolated", "delegate"]
 allow_quiet_hours_override = false
+
+# Optional A2A peer hub registry (`tau peer list|ping|card|comment|status|delegate`)
+# Store peer tokens in secrets.env (NEVER inline plaintext secrets in config.toml!)
+# [peers.example_hub]
+# url = "http://100.64.0.2:7780"
+# token_env = "TAU_PEER_ALPHA_TOKEN"
+# default_profile = "default"
+# timeout_secs = 15
 
 # --- Backends ---
 
@@ -245,6 +264,7 @@ workspace = {workspace_str:?}
 allowed_workspace_roots = [{workspace_root_str:?}]
 primary_backend = {primary_backend:?}
 # worker_backend = "agy_default"          # optional separate backend for /bg & `tau delegate` workers
+# solveit_backend = "agy_default"         # optional backend for `tau solveit` / `/solveit` (default: first "*sonnet*" backend)
 fallback_backends = [{fallback_toml}]
 idle_reset_minutes = 0
 turn_timeout_secs = 1800
@@ -254,11 +274,29 @@ approval_timeout_secs = 300
 policy_locked = false
 env_passthrough = ["HOME", "USER", "TMPDIR"]
 
+[profiles.default.self_review]
+enabled = true
+# backend = "agy_default"                # falls back to worker_backend -> primary_backend
+memory_turn_interval = 10
+skill_tool_interval = 15
+review_on_complex_job = true
+complex_job_min_tools = 8
+idle_settle_secs = 30
+cooldown_secs = 600
+max_review_timeout_secs = 180
+notifications = "concise"                # off | concise | verbose
+notify_on_normal_turns = true
+protect_agents_md = true
+keep_snapshots = 20
+
 [profiles.default.telegram]
 token_env = "TELEGRAM_BOT_TOKEN"
 stream_edits = true
 edit_interval_ms = 1800
 default_chat_id = {user_id}
+ack_reaction = "👀"
+use_draft_streaming = false
+# allowed_group_chat_ids = []            # optional supergroup forum IDs for topic-isolated sessions
 "#,
         config_display = config_path.display().to_string(),
     );
@@ -297,10 +335,11 @@ default_chat_id = {user_id}
     // Create starter canonical workspace instructions and vendor symlinks (GEMINI.md / CLAUDE.md -> AGENTS.md)
     let starter_agents = "# Workspace Instructions (AGENTS.md)\n\n\
         This is your default `tau` agent workspace.\n\n\
+        - **Keep main chat responsive — orchestrate via `tau delegate`:** Main chat is the orchestrator. Offload multi-step research, coding, builds, tests, and slow commands via `tau delegate --profile <profile> --prompt \"...\"` (e.g. `--profile default`) — NOT in-process subagent calls that hold ACP `session/prompt` open and lock main chat; use `tau job steer <id> --prompt \"...\"` to redirect a running worker mid-flight without losing context.\n\
+        - **Mobile-first reporting:** Always report complete, scannable results directly in chat — the user may be on mobile and cannot open local file paths; treat saved files as backup only.\n\
         - Keep replies concise and mobile-friendly when responding on Telegram.\n\
         - Before running destructive or external commands, explain the impact clearly.\n\
-        - Store working notes and persistent state inside this workspace directory.\n\
-        - For slow or multi-step tasks, offload work with `tau delegate --profile default --prompt \"<task>\"` to keep chat responsive.\n";
+        - Store working notes and persistent state inside this workspace directory.\n";
 
     let agents_path = workspace_dir.join("AGENTS.md");
     if !agents_path.exists() || opts.force {
@@ -309,6 +348,35 @@ default_chat_id = {user_id}
         created_files.push(agents_path);
     } else {
         kept_files.push(agents_path);
+    }
+
+    // Drop a self-deleting first-run `BOOTSTRAP.md` only on fresh workspaces (when `USER.md` does not exist).
+    // Never overwrites an existing `BOOTSTRAP.md` or `USER.md`.
+    let user_md_path = workspace_dir.join("USER.md");
+    let bootstrap_path = workspace_dir.join("BOOTSTRAP.md");
+    if !user_md_path.exists() {
+        if !bootstrap_path.exists() {
+            let starter_bootstrap = "\
+# First-Run Onboarding (BOOTSTRAP.md)
+
+Welcome! This workspace has not been personalized yet (`USER.md` does not exist).
+
+On the user's first Telegram message, warmly ask three quick questions:
+1. Preferred name (how they would like to be addressed).
+2. Primary timezone (e.g., `America/Chicago`, `Europe/London`, `UTC`).
+3. Communication style (e.g., concise bullets vs. detailed explanations, formatting preferences).
+
+Once the user replies:
+- Save their answers cleanly into `USER.md` in this workspace.
+- Delete this `BOOTSTRAP.md` file so onboarding runs only once.
+- Confirm setup is complete and ask what they would like to tackle first.
+";
+            std::fs::write(&bootstrap_path, starter_bootstrap)
+                .with_context(|| format!("failed to write {}", bootstrap_path.display()))?;
+            created_files.push(bootstrap_path);
+        } else {
+            kept_files.push(bootstrap_path);
+        }
     }
 
     let created_links = ensure_agent_doc_symlinks(&workspace_dir)?;
@@ -367,4 +435,53 @@ fn build_child_path(binaries: &[Option<&Path>]) -> String {
         push_dir(std_dir.to_string());
     }
     dirs.join(":")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn starter_agents_includes_tau_delegate_orchestrator_rule() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config/tau/config.toml");
+        let ws_path = tmp.path().join("tau-workspaces/default");
+        let gemini_dir = tmp.path().join(".gemini");
+
+        run_init(&InitOptions {
+            config_path: cfg_path,
+            workspace_dir: ws_path.clone(),
+            telegram_user_id: Some(123_456_789),
+            force: false,
+            gemini_dir: Some(gemini_dir),
+        })
+        .expect("tau init must succeed");
+
+        let agents_md =
+            std::fs::read_to_string(ws_path.join("AGENTS.md")).expect("AGENTS.md must exist");
+
+        assert!(
+            agents_md.contains("tau delegate --profile <profile> --prompt"),
+            "starter AGENTS.md must include tau delegate command pattern; got:\n{agents_md}"
+        );
+        assert!(
+            agents_md.contains("orchestrator"),
+            "starter AGENTS.md must state that main chat is the orchestrator; got:\n{agents_md}"
+        );
+        assert!(
+            agents_md.contains("in-process subagent") && agents_md.contains("session/prompt"),
+            "starter AGENTS.md must warn against in-process subagent calls holding ACP session/prompt open; got:\n{agents_md}"
+        );
+        assert!(
+            agents_md.contains("tau job steer <id> --prompt"),
+            "starter AGENTS.md must mention tau job steer for mid-flight steering; got:\n{agents_md}"
+        );
+        assert!(
+            agents_md.contains("Always report complete, scannable results directly in chat")
+                && agents_md.contains("cannot open local file paths")
+                && agents_md.contains("treat saved files as backup only"),
+            "starter AGENTS.md must include mobile-first reporting rule; got:\n{agents_md}"
+        );
+    }
 }

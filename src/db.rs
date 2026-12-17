@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -13,6 +13,34 @@ pub fn unix_now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
+}
+
+/// Validate a user KV namespace (`[A-Za-z0-9._-]+`, never containing `:`).
+pub fn validate_kv_namespace(ns: &str) -> Result<()> {
+    let trimmed = ns.trim();
+    if trimmed.is_empty()
+        || trimmed != ns
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    {
+        bail!(
+            "invalid kv namespace '{ns}' (must match [A-Za-z0-9._-]+ with no colons or whitespace)"
+        );
+    }
+    Ok(())
+}
+
+/// Format a namespaced `hub_kv` key (`kv:{ns}:{key}`) that can never collide with internal hub keys.
+pub fn format_kv_key(ns: &str, key: &str) -> Result<String> {
+    validate_kv_namespace(ns)?;
+    if key.is_empty()
+        || key.trim() != key
+        || key.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        bail!("invalid kv key '{key}' (must be non-empty without whitespace or control chars)");
+    }
+    Ok(format!("kv:{ns}:{key}"))
 }
 
 #[derive(Debug, Clone)]
@@ -25,6 +53,19 @@ pub struct SessionRow {
     pub effort_override: Option<String>,
     pub approval_policy_override: Option<String>,
     pub last_activity_at: i64,
+    pub turn_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TurnMetricRow {
+    pub id: i64,
+    pub ts: i64,
+    pub profile: String,
+    pub backend: String,
+    pub origin: String,
+    pub duration_ms: u64,
+    pub outcome: String, // ok | error | timeout | cancelled | rate_limited
+    pub cooldown_hit: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +125,42 @@ pub struct BackgroundJobRow {
     pub created_at: i64,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewCountersRow {
+    pub profile_name: String,
+    pub chat_id: i64,
+    pub turns_since_memory: u32,
+    pub tools_since_skill: u32,
+    pub last_reviewed_turn_id: i64,
+    pub last_review_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SelfReviewLedgerRow {
+    pub id: String,
+    pub profile_name: String,
+    pub chat_id: i64,
+    pub trigger_kind: String,
+    pub summary: String,
+    pub changed_files_json: String,
+    pub snapshot_dir: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingRuleProposalRow {
+    pub token: String,
+    pub profile_name: String,
+    pub chat_id: i64,
+    pub target_file: String,
+    pub proposal_path: String,
+    pub rationale: String,
+    pub diff_preview: String,
+    pub status: String, // pending | applied | dismissed
+    pub created_at: i64,
+    pub expires_at: i64,
 }
 
 type DbJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
@@ -166,7 +243,7 @@ impl Db {
             let row = conn
                 .query_row(
                     "SELECT profile_name, chat_id, active_backend_id, workspace, model_override,
-                            effort_override, approval_policy_override, last_activity_at
+                            effort_override, approval_policy_override, last_activity_at, turn_count
                      FROM sessions WHERE profile_name = ?1 AND chat_id = ?2",
                     params![profile, chat_id],
                     |r| {
@@ -179,6 +256,7 @@ impl Db {
                             effort_override: r.get(5)?,
                             approval_policy_override: r.get(6)?,
                             last_activity_at: r.get(7)?,
+                            turn_count: r.get::<_, i64>(8)?.max(0) as u32,
                         })
                     },
                 )
@@ -192,15 +270,16 @@ impl Db {
         self.exec(move |conn| {
             conn.execute(
                 "INSERT INTO sessions (profile_name, chat_id, active_backend_id, workspace, model_override,
-                                       effort_override, approval_policy_override, last_activity_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                                       effort_override, approval_policy_override, last_activity_at, turn_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(profile_name, chat_id) DO UPDATE SET
                    active_backend_id = excluded.active_backend_id,
                    workspace = excluded.workspace,
                    model_override = excluded.model_override,
                    effort_override = excluded.effort_override,
                    approval_policy_override = excluded.approval_policy_override,
-                   last_activity_at = excluded.last_activity_at",
+                   last_activity_at = excluded.last_activity_at,
+                   turn_count = excluded.turn_count",
                 params![
                     row.profile_name,
                     row.chat_id,
@@ -210,9 +289,86 @@ impl Db {
                     row.effort_override,
                     row.approval_policy_override,
                     row.last_activity_at,
+                    row.turn_count as i64,
                 ],
             )?;
             Ok(())
+        })
+        .await
+    }
+
+    pub async fn increment_session_turn_count(&self, profile: String, chat_id: i64) -> Result<u32> {
+        self.exec(move |conn| {
+            conn.execute(
+                "UPDATE sessions SET turn_count = turn_count + 1 WHERE profile_name = ?1 AND chat_id = ?2",
+                params![profile, chat_id],
+            )?;
+            let count: Option<i64> = conn
+                .query_row(
+                    "SELECT turn_count FROM sessions WHERE profile_name = ?1 AND chat_id = ?2",
+                    params![profile, chat_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(count.unwrap_or(0).max(0) as u32)
+        })
+        .await
+    }
+
+    pub async fn reset_session_turn_count(&self, profile: String, chat_id: i64) -> Result<()> {
+        self.exec(move |conn| {
+            conn.execute(
+                "UPDATE sessions SET turn_count = 0 WHERE profile_name = ?1 AND chat_id = ?2",
+                params![profile, chat_id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn record_turn_metric(&self, row: TurnMetricRow) -> Result<()> {
+        self.exec(move |conn| {
+            conn.execute(
+                "INSERT INTO turn_metrics (ts, profile, backend, origin, duration_ms, outcome, cooldown_hit)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    row.ts,
+                    row.profile,
+                    row.backend,
+                    row.origin,
+                    row.duration_ms as i64,
+                    row.outcome,
+                    if row.cooldown_hit { 1 } else { 0 },
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn query_turn_metrics_since(&self, since_ts: i64) -> Result<Vec<TurnMetricRow>> {
+        self.exec(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, ts, profile, backend, origin, duration_ms, outcome, cooldown_hit
+                 FROM turn_metrics
+                 WHERE ts >= ?1
+                 ORDER BY ts ASC, id ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![since_ts], |r| {
+                    Ok(TurnMetricRow {
+                        id: r.get(0)?,
+                        ts: r.get(1)?,
+                        profile: r.get(2)?,
+                        backend: r.get(3)?,
+                        origin: r.get(4)?,
+                        duration_ms: r.get::<_, i64>(5)?.max(0) as u64,
+                        outcome: r.get(6)?,
+                        cooldown_hit: r.get::<_, i64>(7)? != 0,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
         })
         .await
     }
@@ -498,6 +654,53 @@ impl Db {
         .await
     }
 
+    pub async fn delete_kv(&self, key: String) -> Result<bool> {
+        self.exec(move |conn| {
+            let changed = conn.execute("DELETE FROM hub_kv WHERE key = ?1", params![key])?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    pub async fn kv_get(&self, ns: &str, key: &str) -> Result<Option<String>> {
+        let full_key = format_kv_key(ns, key)?;
+        self.get_kv(full_key).await
+    }
+
+    pub async fn kv_set(&self, ns: &str, key: &str, value: String) -> Result<()> {
+        let full_key = format_kv_key(ns, key)?;
+        self.set_kv(full_key, value).await
+    }
+
+    pub async fn kv_del(&self, ns: &str, key: &str) -> Result<bool> {
+        let full_key = format_kv_key(ns, key)?;
+        self.delete_kv(full_key).await
+    }
+
+    pub async fn kv_list(&self, ns: &str) -> Result<Vec<(String, String)>> {
+        validate_kv_namespace(ns)?;
+        let prefix = format!("kv:{ns}:");
+        // ASCII ';' (0x3B) immediately follows ':' (0x3A), giving an exact B-tree prefix range.
+        let prefix_end = format!("kv:{ns};");
+        self.exec(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT key, value FROM hub_kv
+                 WHERE key >= ?1 AND key < ?2
+                 ORDER BY key ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![prefix, prefix_end], |r| {
+                    let full_k: String = r.get(0)?;
+                    let val: String = r.get(1)?;
+                    let stripped = full_k.strip_prefix(&prefix).unwrap_or(&full_k).to_string();
+                    Ok((stripped, val))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
     pub async fn get_gate_state(&self, gate_name: String) -> Result<Option<String>> {
         self.exec(move |conn| {
             let val: Option<String> = conn
@@ -692,6 +895,23 @@ impl Db {
         .await
     }
 
+    pub async fn update_background_job_prompt_preview(
+        &self,
+        job_id: String,
+        prompt_preview: String,
+    ) -> Result<()> {
+        self.exec(move |conn| {
+            conn.execute(
+                "UPDATE background_jobs
+                 SET prompt_preview = ?2
+                 WHERE job_id = ?1",
+                params![job_id, prompt_preview],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn finish_background_job(
         &self,
@@ -821,6 +1041,47 @@ impl Db {
         .await
     }
 
+    /// Return `(running_or_queued_count, recent_count_since)` for background jobs (optionally scoped to a profile).
+    pub async fn count_background_jobs_summary(
+        &self,
+        profile_name: Option<String>,
+        since_ts: i64,
+    ) -> Result<(usize, usize)> {
+        self.exec(move |conn| {
+            let (running, recent): (i64, i64) = if let Some(p) = profile_name {
+                let running: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM background_jobs
+                     WHERE profile_name = ?1 AND status IN ('running', 'queued')",
+                    params![p],
+                    |r| r.get(0),
+                )?;
+                let recent: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM background_jobs
+                     WHERE profile_name = ?1 AND created_at >= ?2",
+                    params![p, since_ts],
+                    |r| r.get(0),
+                )?;
+                (running, recent)
+            } else {
+                let running: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM background_jobs
+                     WHERE status IN ('running', 'queued')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let recent: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM background_jobs
+                     WHERE created_at >= ?1",
+                    params![since_ts],
+                    |r| r.get(0),
+                )?;
+                (running, recent)
+            };
+            Ok((running.max(0) as usize, recent.max(0) as usize))
+        })
+        .await
+    }
+
     /// Atomically returns all finished background jobs for `(profile_name, chat_id)` not yet
     /// bridged into interactive context, marking `injected_to_context = 1` in the same transaction.
     pub async fn take_uninjected_completed_jobs(
@@ -882,7 +1143,379 @@ impl Db {
                 "DELETE FROM background_jobs WHERE finished_at IS NOT NULL AND finished_at < ?1 AND injected_to_context = 1",
                 params![cutoff_7d],
             )?;
+            total += conn.execute(
+                "DELETE FROM pending_rule_proposals WHERE status != 'pending' AND created_at < ?1",
+                params![cutoff_7d],
+            )?;
             Ok(total)
+        })
+        .await
+    }
+
+    pub async fn get_review_counters(
+        &self,
+        profile_name: String,
+        chat_id: i64,
+    ) -> Result<ReviewCountersRow> {
+        self.exec(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT profile_name, chat_id, turns_since_memory, tools_since_skill,
+                            last_reviewed_turn_id, last_review_at
+                     FROM review_counters
+                     WHERE profile_name = ?1 AND chat_id = ?2",
+                    params![profile_name, chat_id],
+                    map_review_counters_row,
+                )
+                .optional()?;
+            Ok(row.unwrap_or(ReviewCountersRow {
+                profile_name,
+                chat_id,
+                turns_since_memory: 0,
+                tools_since_skill: 0,
+                last_reviewed_turn_id: 0,
+                last_review_at: 0,
+            }))
+        })
+        .await
+    }
+
+    pub async fn increment_review_counters(
+        &self,
+        profile_name: String,
+        chat_id: i64,
+        turns_delta: u32,
+        tools_delta: u32,
+    ) -> Result<ReviewCountersRow> {
+        self.exec(move |conn| {
+            conn.execute(
+                "INSERT INTO review_counters
+                 (profile_name, chat_id, turns_since_memory, tools_since_skill, last_reviewed_turn_id, last_review_at)
+                 VALUES (?1, ?2, ?3, ?4, 0, 0)
+                 ON CONFLICT(profile_name, chat_id) DO UPDATE SET
+                   turns_since_memory = review_counters.turns_since_memory + excluded.turns_since_memory,
+                   tools_since_skill = review_counters.tools_since_skill + excluded.tools_since_skill",
+                params![profile_name, chat_id, turns_delta as i64, tools_delta as i64],
+            )?;
+            let row = conn.query_row(
+                "SELECT profile_name, chat_id, turns_since_memory, tools_since_skill,
+                        last_reviewed_turn_id, last_review_at
+                 FROM review_counters
+                 WHERE profile_name = ?1 AND chat_id = ?2",
+                params![profile_name, chat_id],
+                map_review_counters_row,
+            )?;
+            Ok(row)
+        })
+        .await
+    }
+
+    pub async fn reset_review_counters(
+        &self,
+        profile_name: String,
+        chat_id: i64,
+        reset_memory: bool,
+        reset_skill: bool,
+        last_reviewed_turn_id: Option<i64>,
+        last_review_at: Option<i64>,
+    ) -> Result<ReviewCountersRow> {
+        self.exec(move |conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO review_counters
+                 (profile_name, chat_id, turns_since_memory, tools_since_skill, last_reviewed_turn_id, last_review_at)
+                 VALUES (?1, ?2, 0, 0, 0, 0)",
+                params![profile_name, chat_id],
+            )?;
+            if reset_memory {
+                conn.execute(
+                    "UPDATE review_counters SET turns_since_memory = 0 WHERE profile_name = ?1 AND chat_id = ?2",
+                    params![profile_name, chat_id],
+                )?;
+            }
+            if reset_skill {
+                conn.execute(
+                    "UPDATE review_counters SET tools_since_skill = 0 WHERE profile_name = ?1 AND chat_id = ?2",
+                    params![profile_name, chat_id],
+                )?;
+            }
+            if let Some(tid) = last_reviewed_turn_id {
+                conn.execute(
+                    "UPDATE review_counters SET last_reviewed_turn_id = ?3 WHERE profile_name = ?1 AND chat_id = ?2",
+                    params![profile_name, chat_id, tid],
+                )?;
+            }
+            if let Some(ts) = last_review_at {
+                conn.execute(
+                    "UPDATE review_counters SET last_review_at = ?3 WHERE profile_name = ?1 AND chat_id = ?2",
+                    params![profile_name, chat_id, ts],
+                )?;
+            }
+            let row = conn.query_row(
+                "SELECT profile_name, chat_id, turns_since_memory, tools_since_skill,
+                        last_reviewed_turn_id, last_review_at
+                 FROM review_counters
+                 WHERE profile_name = ?1 AND chat_id = ?2",
+                params![profile_name, chat_id],
+                map_review_counters_row,
+            )?;
+            Ok(row)
+        })
+        .await
+    }
+
+    pub async fn list_review_counters(
+        &self,
+        profile_name: Option<String>,
+    ) -> Result<Vec<ReviewCountersRow>> {
+        self.exec(move |conn| {
+            let mut rows = Vec::new();
+            match profile_name {
+                Some(p) => {
+                    let prefix = format!("{p}:topic:%");
+                    let mut stmt = conn.prepare(
+                        "SELECT profile_name, chat_id, turns_since_memory, tools_since_skill,
+                                last_reviewed_turn_id, last_review_at
+                         FROM review_counters
+                         WHERE profile_name = ?1 OR profile_name LIKE ?2
+                         ORDER BY profile_name ASC, chat_id ASC",
+                    )?;
+                    for item in stmt.query_map(params![p, prefix], map_review_counters_row)? {
+                        rows.push(item?);
+                    }
+                }
+                None => {
+                    let mut stmt = conn.prepare(
+                        "SELECT profile_name, chat_id, turns_since_memory, tools_since_skill,
+                                last_reviewed_turn_id, last_review_at
+                         FROM review_counters
+                         ORDER BY profile_name ASC, chat_id ASC",
+                    )?;
+                    for item in stmt.query_map([], map_review_counters_row)? {
+                        rows.push(item?);
+                    }
+                }
+            }
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn insert_self_review_ledger(&self, row: SelfReviewLedgerRow) -> Result<()> {
+        self.exec(move |conn| {
+            conn.execute(
+                "INSERT INTO self_review_ledger
+                 (id, profile_name, chat_id, trigger_kind, summary, changed_files_json, snapshot_dir, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    row.id,
+                    row.profile_name,
+                    row.chat_id,
+                    row.trigger_kind,
+                    row.summary,
+                    row.changed_files_json,
+                    row.snapshot_dir,
+                    row.created_at,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_self_review_ledger(&self, id: String) -> Result<Option<SelfReviewLedgerRow>> {
+        self.exec(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT id, profile_name, chat_id, trigger_kind, summary,
+                            changed_files_json, snapshot_dir, created_at
+                     FROM self_review_ledger
+                     WHERE id = ?1",
+                    params![id],
+                    map_self_review_ledger_row,
+                )
+                .optional()?;
+            Ok(row)
+        })
+        .await
+    }
+
+    pub async fn list_self_review_ledger(
+        &self,
+        profile_name: Option<String>,
+        limit: usize,
+    ) -> Result<Vec<SelfReviewLedgerRow>> {
+        let cap = limit.clamp(1, 200) as i64;
+        self.exec(move |conn| {
+            let mut rows = Vec::new();
+            match profile_name {
+                Some(p) => {
+                    let prefix = format!("{p}:topic:%");
+                    let mut stmt = conn.prepare(
+                        "SELECT id, profile_name, chat_id, trigger_kind, summary,
+                                changed_files_json, snapshot_dir, created_at
+                         FROM self_review_ledger
+                         WHERE profile_name = ?1 OR profile_name LIKE ?2
+                         ORDER BY created_at DESC, id DESC
+                         LIMIT ?3",
+                    )?;
+                    for item in stmt.query_map(params![p, prefix, cap], map_self_review_ledger_row)? {
+                        rows.push(item?);
+                    }
+                }
+                None => {
+                    let mut stmt = conn.prepare(
+                        "SELECT id, profile_name, chat_id, trigger_kind, summary,
+                                changed_files_json, snapshot_dir, created_at
+                         FROM self_review_ledger
+                         ORDER BY created_at DESC, id DESC
+                         LIMIT ?1",
+                    )?;
+                    for item in stmt.query_map(params![cap], map_self_review_ledger_row)? {
+                        rows.push(item?);
+                    }
+                }
+            }
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn insert_pending_rule_proposal(&self, row: PendingRuleProposalRow) -> Result<()> {
+        self.exec(move |conn| {
+            conn.execute(
+                "INSERT INTO pending_rule_proposals
+                 (token, profile_name, chat_id, target_file, proposal_path, rationale, diff_preview, status, created_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    row.token,
+                    row.profile_name,
+                    row.chat_id,
+                    row.target_file,
+                    row.proposal_path,
+                    row.rationale,
+                    row.diff_preview,
+                    row.status,
+                    row.created_at,
+                    row.expires_at,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_pending_rule_proposal(
+        &self,
+        token: String,
+    ) -> Result<Option<PendingRuleProposalRow>> {
+        self.exec(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT token, profile_name, chat_id, target_file, proposal_path,
+                            rationale, diff_preview, status, created_at, expires_at
+                     FROM pending_rule_proposals
+                     WHERE token = ?1",
+                    params![token],
+                    map_pending_rule_proposal_row,
+                )
+                .optional()?;
+            Ok(row)
+        })
+        .await
+    }
+
+    pub async fn list_pending_rule_proposals(
+        &self,
+        profile_name: Option<String>,
+        only_pending: bool,
+    ) -> Result<Vec<PendingRuleProposalRow>> {
+        self.exec(move |conn| {
+            let mut rows = Vec::new();
+            match (profile_name, only_pending) {
+                (Some(p), true) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT token, profile_name, chat_id, target_file, proposal_path,
+                                rationale, diff_preview, status, created_at, expires_at
+                         FROM pending_rule_proposals
+                         WHERE profile_name = ?1 AND status = 'pending'
+                         ORDER BY created_at DESC",
+                    )?;
+                    for item in stmt.query_map(params![p], map_pending_rule_proposal_row)? {
+                        rows.push(item?);
+                    }
+                }
+                (Some(p), false) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT token, profile_name, chat_id, target_file, proposal_path,
+                                rationale, diff_preview, status, created_at, expires_at
+                         FROM pending_rule_proposals
+                         WHERE profile_name = ?1
+                         ORDER BY created_at DESC",
+                    )?;
+                    for item in stmt.query_map(params![p], map_pending_rule_proposal_row)? {
+                        rows.push(item?);
+                    }
+                }
+                (None, true) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT token, profile_name, chat_id, target_file, proposal_path,
+                                rationale, diff_preview, status, created_at, expires_at
+                         FROM pending_rule_proposals
+                         WHERE status = 'pending'
+                         ORDER BY created_at DESC",
+                    )?;
+                    for item in stmt.query_map([], map_pending_rule_proposal_row)? {
+                        rows.push(item?);
+                    }
+                }
+                (None, false) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT token, profile_name, chat_id, target_file, proposal_path,
+                                rationale, diff_preview, status, created_at, expires_at
+                         FROM pending_rule_proposals
+                         ORDER BY created_at DESC",
+                    )?;
+                    for item in stmt.query_map([], map_pending_rule_proposal_row)? {
+                        rows.push(item?);
+                    }
+                }
+            }
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// Atomic compare-and-set transition for rule proposals (`pending -> applied | dismissed`).
+    /// Returns `Some(row)` iff this call won the CAS (`changes() == 1`).
+    pub async fn resolve_rule_proposal_cas(
+        &self,
+        token: String,
+        chat_id: i64,
+        new_status: String,
+    ) -> Result<Option<PendingRuleProposalRow>> {
+        let now = unix_now();
+        self.exec(move |conn| {
+            let tx = conn.transaction()?;
+            let changed = tx.execute(
+                "UPDATE pending_rule_proposals
+                 SET status = ?1
+                 WHERE token = ?2 AND chat_id = ?3 AND status = 'pending' AND expires_at > ?4",
+                params![new_status, token, chat_id, now],
+            )?;
+            if changed != 1 {
+                tx.rollback()?;
+                return Ok(None);
+            }
+            let row = tx.query_row(
+                "SELECT token, profile_name, chat_id, target_file, proposal_path,
+                        rationale, diff_preview, status, created_at, expires_at
+                 FROM pending_rule_proposals
+                 WHERE token = ?1",
+                params![token],
+                map_pending_rule_proposal_row,
+            )?;
+            tx.commit()?;
+            Ok(Some(row))
         })
         .await
     }
@@ -1027,7 +1660,128 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
             ",
         )?;
     }
+    if version < 4 {
+        let has_turn_count: bool = conn
+            .prepare("PRAGMA table_info(sessions)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .any(|col| col == "turn_count");
+        if !has_turn_count {
+            conn.execute(
+                "ALTER TABLE sessions ADD COLUMN turn_count INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS turn_metrics (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts INTEGER NOT NULL,
+                profile TEXT NOT NULL,
+                backend TEXT NOT NULL,
+                origin TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                outcome TEXT NOT NULL,
+                cooldown_hit INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_turn_metrics_ts
+                ON turn_metrics (ts);
+
+            CREATE INDEX IF NOT EXISTS idx_turn_metrics_profile_ts
+                ON turn_metrics (profile, ts);
+
+            PRAGMA user_version = 4;
+            ",
+        )?;
+    }
+    if version < 5 {
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS review_counters (
+                profile_name TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                turns_since_memory INTEGER NOT NULL DEFAULT 0,
+                tools_since_skill INTEGER NOT NULL DEFAULT 0,
+                last_reviewed_turn_id INTEGER NOT NULL DEFAULT 0,
+                last_review_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (profile_name, chat_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS self_review_ledger (
+                id TEXT PRIMARY KEY,
+                profile_name TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                trigger_kind TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                changed_files_json TEXT NOT NULL,
+                snapshot_dir TEXT,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_self_review_ledger_profile_created
+                ON self_review_ledger (profile_name, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS pending_rule_proposals (
+                token TEXT PRIMARY KEY,
+                profile_name TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                target_file TEXT NOT NULL,
+                proposal_path TEXT NOT NULL,
+                rationale TEXT NOT NULL,
+                diff_preview TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_pending_rule_proposals_profile_status
+                ON pending_rule_proposals (profile_name, status, created_at DESC);
+
+            PRAGMA user_version = 5;
+            ",
+        )?;
+    }
     Ok(())
+}
+
+fn map_review_counters_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewCountersRow> {
+    Ok(ReviewCountersRow {
+        profile_name: r.get(0)?,
+        chat_id: r.get(1)?,
+        turns_since_memory: r.get::<_, i64>(2)?.max(0) as u32,
+        tools_since_skill: r.get::<_, i64>(3)?.max(0) as u32,
+        last_reviewed_turn_id: r.get(4)?,
+        last_review_at: r.get(5)?,
+    })
+}
+
+fn map_self_review_ledger_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SelfReviewLedgerRow> {
+    Ok(SelfReviewLedgerRow {
+        id: r.get(0)?,
+        profile_name: r.get(1)?,
+        chat_id: r.get(2)?,
+        trigger_kind: r.get(3)?,
+        summary: r.get(4)?,
+        changed_files_json: r.get(5)?,
+        snapshot_dir: r.get(6)?,
+        created_at: r.get(7)?,
+    })
+}
+
+fn map_pending_rule_proposal_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingRuleProposalRow> {
+    Ok(PendingRuleProposalRow {
+        token: r.get(0)?,
+        profile_name: r.get(1)?,
+        chat_id: r.get(2)?,
+        target_file: r.get(3)?,
+        proposal_path: r.get(4)?,
+        rationale: r.get(5)?,
+        diff_preview: r.get(6)?,
+        status: r.get(7)?,
+        created_at: r.get(8)?,
+        expires_at: r.get(9)?,
+    })
 }
 
 fn map_background_job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BackgroundJobRow> {

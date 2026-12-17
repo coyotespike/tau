@@ -97,7 +97,19 @@ Every claim above maps to an automated test in [`tests/integration_tests.rs`](./
 - **`tau usage` / `/usage` / `GET /usage`** — Live quota usage and active backend cooldown report (`--json` for scripts, `/usage` in Telegram, or authenticated localhost `GET /usage`).
 - **`tau send` & `tau send-media`** — Direct Telegram text (`POST /send-message`) and photo/document (`POST /send-media`) delivery with quiet-hours support, idempotency keys, and workspace path/size guards.
 - **`tau watch`** — Lightweight log-file tailer with regex matching, rotation handling, and fenced prompt dispatch to localhost `POST /trigger`.
+- **`tau solveit` / `/solveit`** — `tau delegate` with a built-in captcha-authorization preamble and a Sonnet backend default (see below).
 - **`tau trigger`** — OS-timer-friendly trigger client with `--wait`, `--until`, period-scoped `--idempotency-prefix` / `--idempotency-period`, and deterministic pre-dispatch gates via `--gate` + `--gate-mode` (`exit-code`, `json-key-change`, `int-gt-zero`).
+
+### `tau solveit`
+A thin wrapper over `tau delegate`: same `POST /delegate` call, same scoped token (`delegate`/`isolated` target), same origin policy. It prepends the fixed SOLVEIT preamble (`src/solveit.rs`: the operator's standing authorization to click "I'm not a robot" / solve captchas for his own accounts, scope limits, visible-Chrome-over-CDP method, report format) to the task fields and submits it as a background job.
+
+```bash
+tau solveit --profile <p> --task "<what to get done>" [--url <url>] [--done "<done condition>"] \
+  [--backend <b>] [--workspace <dir>] [--wait] [--chat-id <id>] [--notify true|false] \
+  [--token-name <name> | --token-env <ENV>]
+```
+
+Backend default (when `--backend` is omitted): the profile's `solveit_backend`, else the first configured backend (alphabetical config key order) whose name contains `sonnet` (e.g. `agy_claude_sonnet`), else the profile's `worker_backend`, else the daemon's normal delegate default (primary backend). The chosen backend's `allowed_origins` must still admit `delegate`/`trigger` (CLI) or `telegram` (`/solveit`). Telegram: `/solveit <task>` works like `/bg` with the preamble and the same backend default.
 
 ---
 
@@ -123,5 +135,24 @@ tau send --profile default --text "Build succeeded"
 tau send-media --profile default --kind photo --path ./chart.png --caption "Daily chart"
 tau watch --file ./app.log --pattern "ERROR|FATAL" --profile default
 tau pause && tau resume
+tau update --check
+tau update --from-binary ./target/release/tau   # restart is auto-detached when run by an agent inside the tau service
 cargo test
 ```
+
+`tau update` restarts the LaunchAgent / systemd user service after an atomic swap. When it detects it was invoked from inside the running service (the daemon sets `TAU_SERVICE_PID` on every backend child, and the service's main PID is checked against the caller's process ancestry), it automatically uses the 2-second detached restart (same as `--detach-restart`) so the calling agent is not killed mid-turn. `--no-restart` still takes precedence; pass `--no-auto-detach` to force a synchronous restart with health verification.
+
+### Updating from Telegram (`/update`)
+Allowlisted users can update the hub straight from chat:
+
+- `/update` — install from the configured source
+- `/update check` — report whether an update is available (never installs)
+- `/update force` — reinstall even if already up to date
+
+The source always comes from config, never from chat (arbitrary paths are rejected):
+
+1. `hub.update_source = "~/src/tau"` — build from a local checkout (`cargo build --release --locked`). `tau check-config` verifies the directory exists and contains `Cargo.toml`.
+2. Otherwise `TAU_UPDATE_REPO` / `hub.update_repo = "owner/tau"` — GitHub Releases with fail-closed SHA-256 verification.
+3. Otherwise tau replies that no update source is configured.
+
+The update runs in a background task, so chat stays responsive. tau replies `Updating tau from <source>…` immediately, and a second `/update` while one is running gets a busy notice. It reuses the `tau update` engine: staged binary, `--version` + `check-config` checks, `.tau.prev` backup, and atomic swap. Before restarting, tau posts the result (old → new version, short sha256, backup path), writes `update-restart-marker.json` to the state dir, and schedules a detached service restart. When the restarted daemon comes up it posts `✅ tau back online: <version> (<sha>)` in the same chat and deletes the marker. Markers older than 15 minutes are ignored. If the update fails, tau posts the last ~20 lines of the error with secrets scrubbed, and the running binary stays as it was.

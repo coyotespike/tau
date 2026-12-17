@@ -134,6 +134,7 @@ fn telegram_security_and_formatting() {
     // Private chat from owner -> allowed
     let ok_msg = TgMessage {
         message_id: 1,
+        message_thread_id: None,
         from: Some(TgUser { id: 123456789, username: None }),
         chat: TgChat { id: 123456789, chat_type: "private".to_string() },
         text: Some("hi".to_string()),
@@ -375,6 +376,7 @@ async fn acp_backend_end_to_end_streaming_permissions_cancel_and_resume() {
     while let Some(ev) = ctrl_rx.recv().await {
         match ev {
             ControlEvent::ToolActivitySeen => saw_tool_latch = true,
+            ControlEvent::ToolCallCounted | ControlEvent::ToolLabelObserved { .. } => {}
             ControlEvent::PermissionRequest { process_epoch, request_id, .. } => {
                 assert_eq!(request_id, RequestId::Str("1".into()));
                 backend
@@ -998,6 +1000,7 @@ turn_timeout_secs = 30
     // tau sends Selected { option_id: "deny" }, mock ACP completes immediately with PERM_OUTCOME=deny!
     let msg1 = TgMessage {
         message_id: 1,
+        message_thread_id: None,
         from: Some(TgUser { id: 123456789, username: None }),
         chat: TgChat { id: 123456789, chat_type: "private".to_string() },
         text: Some("TRIGGER_PERM".to_string()),
@@ -1029,6 +1032,7 @@ turn_timeout_secs = 30
     edited_texts.lock().unwrap().clear();
     let msg2 = TgMessage {
         message_id: 2,
+        message_thread_id: None,
         from: Some(TgUser { id: 123456789, username: None }),
         chat: TgChat { id: 123456789, chat_type: "private".to_string() },
         text: Some("TRIGGER_PERM_NO_REJECT".to_string()),

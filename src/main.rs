@@ -19,14 +19,29 @@ use tau::agy_perms::{collect_managed_plans, sync_all_managed_permissions};
 use tau::backend::acp::AcpBackend;
 use tau::backend::headless::HeadlessCliBackend;
 use tau::backend::AgentBackend;
-use tau::board::{BoardCard, BoardStore, CreateTaskInput};
+use tau::board::{
+    format_board_health_text, record_trigger_outcome_and_escalate, BoardCard, BoardStore,
+    CreateTaskInput,
+};
+use tau::chat_update::{set_daemon_config_path, validate_update_source_dir};
 use tau::config::{expand_tilde, expand_tilde_str, BackendKind, KanbanMode, ResolvedConfig};
-use tau::db::Db;
+use tau::db::{unix_now, Db};
+use tau::doctor::{collect_insights, format_doctor_report, format_insights_report, run_doctor};
 use tau::http::{resolve_http_tokens, run_deferred_delivery_loop, serve_http, HttpState};
 use tau::init::{run_init, InitOptions};
 use tau::jobs::JobManager;
 use tau::kanban::KanbanDispatcher;
+use tau::memory::{
+    memory_expire, memory_get, memory_supersede, parse_duration_spec, MemoryStore, SearchRequest,
+};
+use tau::peer::{
+    format_peer_card_status, format_peer_delegate, format_peer_list, format_peer_ping, list_peers,
+    PeerCardRequest, PeerClient, PeerDelegateRequest,
+};
+use tau::self_review::{rollback_review_snapshot, state_dir_from_db_path};
 use tau::session::ProfileRunner;
+use tau::skills_audit::{audit_skill_roots, format_skills_audit_report};
+use tau::solveit::{build_solveit_prompt, default_solveit_backend};
 use tau::telegram::TelegramClient;
 use tau::update::{run_update, UpdateOptions, UpdateStatus};
 use tau::usage::{collect_usage_report, format_usage_telegram};
@@ -127,6 +142,15 @@ enum Commands {
         suppress_no_reply: bool,
         #[arg(long, default_value_t = false)]
         allow_fresh: bool,
+        /// Escalate after N consecutive trigger errors (tracks streak in tau.sqlite hub_kv)
+        #[arg(long)]
+        on_consecutive_errors: Option<u32>,
+        /// File ONE deduplicated `ready` card on board.sqlite when consecutive errors reach threshold
+        #[arg(long, default_value_t = false)]
+        file_card: bool,
+        /// Optional override path to board.sqlite for `--file-card`
+        #[arg(long)]
+        board_db: Option<PathBuf>,
     },
     /// Delegate a task to a detached background worker via localhost HTTP `/delegate`
     Delegate {
@@ -156,6 +180,50 @@ enum Commands {
         /// Optional env var name holding the Bearer token directly
         #[arg(long)]
         token_env: Option<String>,
+    },
+    /// Delegate a browser/captcha-gated task to a background worker (Sonnet backend by default)
+    /// with the built-in SOLVEIT authorization preamble. Same `/delegate` path and token
+    /// scoping as `tau delegate`. Backend default: profile `solveit_backend`, else the first
+    /// configured backend whose name contains "sonnet", else the profile's `worker_backend`.
+    Solveit {
+        #[arg(long)]
+        profile: String,
+        /// What to get done
+        #[arg(long)]
+        task: String,
+        /// Target page URL
+        #[arg(long)]
+        url: Option<String>,
+        /// Done condition (e.g. "g-recaptcha-response length > 0 and page advanced")
+        #[arg(long)]
+        done: Option<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        backend: Option<String>,
+        #[arg(long)]
+        chat_id: Option<i64>,
+        #[arg(
+            long,
+            default_value_t = true,
+            default_missing_value = "true",
+            num_args = 0..=1,
+            action = ArgAction::Set
+        )]
+        notify: bool,
+        /// Poll `/jobs/{job_id}` until the background job finishes
+        #[arg(long, default_value_t = false)]
+        wait: bool,
+        #[arg(long)]
+        token_name: Option<String>,
+        /// Optional env var name holding the Bearer token directly
+        #[arg(long)]
+        token_env: Option<String>,
+    },
+    /// Inspect, steer, or cancel detached background jobs via localhost HTTP
+    Job {
+        #[command(subcommand)]
+        action: JobAction,
     },
     /// Send a direct Telegram text notification via localhost HTTP `/send-message`
     Send {
@@ -228,6 +296,73 @@ enum Commands {
         #[command(subcommand)]
         action: BoardAction,
     },
+    /// Native SQLite FTS5 memory index and deterministic workspace hygiene primitives
+    Memory {
+        /// Override path to memory.sqlite database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        #[command(subcommand)]
+        action: MemoryAction,
+    },
+    /// Alias for `tau memory search <query>`
+    Search {
+        /// Search query text
+        query: String,
+        /// Override path to memory.sqlite database
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Filter by profile name
+        #[arg(long)]
+        profile: Option<String>,
+        /// Filter by source: all | turn | workspace | board
+        #[arg(long, default_value = "all")]
+        source: String,
+        /// Only include records updated within duration (e.g. 30d, 12h)
+        #[arg(long)]
+        since: Option<String>,
+        /// Maximum number of hits to return
+        #[arg(long, default_value_t = 8)]
+        limit: usize,
+        /// Emit machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Read-only operator health audit (config, perms, symlinks, binaries, SQLite, budgets, HTTP)
+    Doctor {
+        /// Emit machine-readable JSON report
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Summarize turn volume, success/error/timeout rates, latency percentiles, and cooldowns
+    Insights {
+        /// Lookback window in days
+        #[arg(long, default_value_t = 30)]
+        days: u32,
+        /// Emit machine-readable JSON report
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Trigger manual self-review, inspect learning status, or roll back a review snapshot
+    Review {
+        #[command(subcommand)]
+        action: Option<ReviewAction>,
+        /// Profile name to review (required when no subcommand is given)
+        #[arg(long)]
+        profile: Option<String>,
+        /// Optional focus topic for the review
+        #[arg(long)]
+        focus: Option<String>,
+        /// Consolidate durable notes across MEMORY.md and recent daily logs
+        #[arg(long, default_value_t = false)]
+        consolidate: bool,
+        /// Optional scoped HTTP token name
+        #[arg(long)]
+        token_name: Option<String>,
+        /// Emit machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
     /// Self-update tau from GitHub Releases, local source, or a prebuilt binary (with atomic swap & rollback)
     Update {
         /// GitHub repository (owner/repo) for Releases
@@ -260,9 +395,13 @@ enum Commands {
         /// Skip restarting the background LaunchAgent / systemd user service
         #[arg(long, default_value_t = false)]
         no_restart: bool,
-        /// Spawn a detached background restart after a 2s delay (safe when invoked by an agent inside tau)
+        /// Spawn a detached background restart after a 2s delay (safe when invoked by an agent inside tau).
+        /// Enabled automatically when tau update detects it is running inside the tau service.
         #[arg(long, default_value_t = false)]
         detach_restart: bool,
+        /// Never auto-switch to a detached restart, even when invoked from inside the tau service
+        #[arg(long, default_value_t = false)]
+        no_auto_detach: bool,
         /// Override service name (macOS LaunchAgent label or Linux systemd --user unit)
         #[arg(long)]
         service: Option<String>,
@@ -273,12 +412,230 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         skip_config_check: bool,
     },
+    /// Stateful trigger key-value store backed by tau.sqlite `hub_kv` (namespaced `kv:<ns>:<key>`)
+    Kv {
+        /// Override path to tau.sqlite state database
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Namespace isolating keys as `kv:<ns>:<key>`
+        #[arg(long)]
+        ns: String,
+        #[command(subcommand)]
+        action: KvAction,
+    },
+    /// Local workspace skill auditor (`tau skills audit`)
+    Skills {
+        #[command(subcommand)]
+        action: SkillsAction,
+    },
+    /// Optional headless browser MCP setup helper (`agy mcp add` for Chrome DevTools CDP)
+    Browser {
+        #[command(subcommand)]
+        action: BrowserAction,
+    },
+    /// A2A peer comms over Tailscale/HTTP (`list`, `ping`, `card`, `comment`, `status`, `delegate`)
+    Peer {
+        #[command(subcommand)]
+        action: PeerAction,
+    },
     /// Pause background dispatch in tau.sqlite
     Pause,
     /// Resume background dispatch in tau.sqlite
     Resume,
     /// Print hub status from tau.sqlite
     Status,
+}
+
+#[derive(Debug, Subcommand)]
+enum SkillsAction {
+    /// Static read-only audit over workspace `.agents/skills/*/SKILL.md` (or `--dir <path>`)
+    Audit {
+        /// Optional explicit workspace or skills directory to scan
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Optional profile name filter (when scanning workspaces from config.toml)
+        #[arg(long)]
+        profile: Option<String>,
+        /// Emit machine-readable JSON report
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BrowserAction {
+    /// Register Chrome DevTools MCP server with `agy mcp add` pointing at a CDP endpoint
+    Setup {
+        /// Chrome DevTools Protocol HTTP endpoint (e.g. http://127.0.0.1:9333; falls back to [browser].cdp_url)
+        #[arg(long)]
+        cdp_url: Option<String>,
+        /// MCP server name in `agy`
+        #[arg(long, default_value = "chrome-devtools")]
+        name: String,
+        /// Pass `--background-new-pages` to chrome-devtools-mcp
+        #[arg(long, default_value_t = false)]
+        background_new_pages: bool,
+        /// Print the exact `agy mcp add` command without executing it
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum JobAction {
+    /// Steer a running or queued background job mid-flight (`POST /jobs/{job_id}/steer`)
+    Steer {
+        /// Background job ID (e.g. `job-1a2b3c4d`)
+        job_id: String,
+        /// Steering instruction to inject into the worker's warm session
+        #[arg(long)]
+        prompt: String,
+        #[arg(long)]
+        token_name: Option<String>,
+        /// Optional env var name holding the Bearer token directly
+        #[arg(long)]
+        token_env: Option<String>,
+    },
+    /// List active and recent background jobs (`GET /jobs`)
+    List {
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        #[arg(long)]
+        token_name: Option<String>,
+        /// Optional env var name holding the Bearer token directly
+        #[arg(long)]
+        token_env: Option<String>,
+    },
+    /// Cancel a running or queued background job (`POST /jobs/{job_id}/cancel`)
+    Cancel {
+        /// Background job ID (e.g. `job-1a2b3c4d`)
+        job_id: String,
+        #[arg(long)]
+        token_name: Option<String>,
+        /// Optional env var name holding the Bearer token directly
+        #[arg(long)]
+        token_env: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PeerAction {
+    /// List configured A2A peer hubs (URL, default profile, token load status — never prints secrets)
+    List {
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Check liveness & round-trip latency against a peer hub's `/health` endpoint
+    Ping {
+        peer: String,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// File a durable Stigmergy board card on a remote peer hub (`POST /board/cards`)
+    Card {
+        peer: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        body: Option<String>,
+        /// Priority: low | normal | high | urgent
+        #[arg(long)]
+        priority: Option<String>,
+        /// Optional initial board status (defaults to ready, or scheduled if --wake-at is set)
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        #[arg(long)]
+        reply_to_peer: Option<String>,
+        #[arg(long)]
+        reply_to_card_id: Option<String>,
+        /// Optional wake/schedule timestamp (Unix seconds, RFC3339, or YYYY-MM-DD)
+        #[arg(long)]
+        wake_at: Option<String>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Append a durable peer-tagged comment to a remote board card (`POST /board/cards/{id}/comments`)
+    Comment {
+        peer: String,
+        card_id: String,
+        #[arg(long)]
+        body: String,
+        #[arg(long)]
+        author: Option<String>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Fetch remote board card status, metadata, and latest comments (`GET /board/cards/{id}`)
+    Status {
+        peer: String,
+        card_id: String,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Delegate a background job to a remote peer hub (`POST /delegate`, optional `--wait`)
+    Delegate {
+        peer: String,
+        #[arg(long)]
+        prompt: String,
+        /// Target profile on the remote peer hub (defaults to peer's `default_profile`)
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        backend: Option<String>,
+        #[arg(
+            long,
+            default_value_t = true,
+            default_missing_value = "true",
+            num_args = 0..=1,
+            action = ArgAction::Set
+        )]
+        notify: bool,
+        /// Poll `GET /jobs/{job_id}` on the remote peer until the job finishes
+        #[arg(long, default_value_t = false)]
+        wait: bool,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum KvAction {
+    /// Get a value from the namespace (exits non-zero if missing)
+    Get {
+        key: String,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Set a key/value in the namespace
+    Set {
+        key: String,
+        value: String,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Delete a key from the namespace
+    Del {
+        key: String,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// List all keys and values in the namespace
+    List {
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -435,12 +792,104 @@ enum BoardAction {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// 0-LLM deterministic board health audit (anomalies & total_issues)
+    Health {
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        /// Print only the integer `total_issues` count (convenient for `--gate-mode int-gt-zero`)
+        #[arg(long, default_value_t = false)]
+        count: bool,
+    },
     /// Idempotently import cards from a legacy SQLite kanban DB
     ImportHermes {
         #[arg(long)]
         kanban_db: PathBuf,
         #[arg(long)]
         meta_db: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ReviewAction {
+    /// Show self-review counters, recent review ledger entries, and pending rule proposals
+    Status {
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Roll back a workspace to its pre-review snapshot for a given review ID
+    Rollback {
+        id: String,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MemoryAction {
+    /// Full-text search across workspace notes, turns, and board cards (dual FTS5 + decay + MMR)
+    Search {
+        query: String,
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long, default_value = "all")]
+        source: String,
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long, default_value_t = 8)]
+        limit: usize,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Incrementally reindex workspace Markdown files and optional board.sqlite
+    Reindex {
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Safe bounded line-range reader for workspace Markdown files
+    Get {
+        path: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        from: usize,
+        #[arg(long, default_value_t = 80)]
+        lines: usize,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Atomically replace an outdated fact and archive the old version to memory-archive/superseded.md
+    Supersede {
+        file: PathBuf,
+        #[arg(long)]
+        old: String,
+        #[arg(long)]
+        new: String,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Sweep expired `<!-- expires: YYYY-MM-DD -->` lines into memory-archive/expired.md
+    Expire {
+        workspace: PathBuf,
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Show memory index doc counts and workspace file byte/word budgets
+    Stats {
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Prune non-evergreen turn records older than a duration (e.g. 180d)
+    Prune {
+        #[arg(long)]
+        older_than: String,
         #[arg(long, default_value_t = false)]
         json: bool,
     },
@@ -529,7 +978,66 @@ async fn main() -> Result<()> {
     // Handle `tau board` before loading config so `--db <PATH>` works standalone.
     if let Commands::Board { db, action } = cli.command {
         let board_db_path = resolve_board_db_path(db, &cli.config)?;
-        return run_board_command(&board_db_path, action);
+        return run_board_command(&board_db_path, &cli.config, action);
+    }
+
+    // Handle `tau kv` before strict config loading so `--db <PATH>` works standalone.
+    if let Commands::Kv { db, ns, action } = cli.command {
+        let state_db_path = resolve_state_db_path(db, &cli.config)?;
+        return run_kv_command(&state_db_path, &ns, action).await;
+    }
+
+    // Handle `tau browser` before strict config loading so `--cdp-url` works standalone.
+    if let Commands::Browser { action } = cli.command {
+        return run_browser_command(&cli.config, action);
+    }
+
+    // Handle `tau skills` before strict config loading so `--dir <PATH>` works standalone.
+    if let Commands::Skills { action } = cli.command {
+        return run_skills_command(&cli.config, action);
+    }
+
+    // Handle `tau doctor` with best-effort config load so broken configs produce a clean FAIL audit.
+    if let Commands::Doctor { json: as_json } = cli.command {
+        let report = run_doctor(&cli.config).await;
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            println!("{}", format_doctor_report(&report));
+        }
+        if !report.ok {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    // Handle `tau memory` & `tau search` before strict config loading so standalone workspace
+    // hygiene commands (`get`, `supersede`, `expire`) and `--db <PATH>` work everywhere.
+    if let Commands::Memory { db, action } = cli.command {
+        return run_memory_command(db, &cli.config, action);
+    }
+    if let Commands::Search {
+        query,
+        db,
+        profile,
+        source,
+        since,
+        limit,
+        json,
+    } = cli.command
+    {
+        return run_memory_command(
+            db,
+            &cli.config,
+            MemoryAction::Search {
+                query,
+                profile,
+                source,
+                since,
+                limit,
+                json,
+            },
+        );
     }
 
     // Handle `tau update` before strict config loading so updates work before `tau init` or during config migrations.
@@ -545,6 +1053,7 @@ async fn main() -> Result<()> {
         force,
         no_restart,
         detach_restart,
+        no_auto_detach,
         service,
         codesign_identity,
         skip_config_check,
@@ -563,6 +1072,7 @@ async fn main() -> Result<()> {
             force,
             no_restart,
             detach_restart,
+            no_auto_detach,
             service,
             codesign_identity,
             skip_config_check,
@@ -623,8 +1133,16 @@ async fn main() -> Result<()> {
         )
         .init();
 
+    // Remember the daemon's config path so Telegram `/update` can run the staged binary's
+    // pre-swap `check-config` against the same file.
+    set_daemon_config_path(cli.config.clone());
+
     match cli.command {
         Commands::CheckConfig => {
+            let update_source = match cfg.raw.hub.update_source.as_deref().map(str::trim) {
+                Some(raw) if !raw.is_empty() => Some(validate_update_source_dir(raw)?),
+                _ => None,
+            };
             let enabled_profiles: Vec<&String> = cfg
                 .raw
                 .profiles
@@ -657,6 +1175,9 @@ async fn main() -> Result<()> {
                 kanban_mode,
                 cfg.state_db_path.display()
             );
+            if let Some(dir) = update_source {
+                println!("OK: hub.update_source={}", dir.display());
+            }
             Ok(())
         }
         Commands::Usage { json: as_json, png } => {
@@ -709,6 +1230,9 @@ async fn main() -> Result<()> {
             respect_quiet_hours,
             suppress_no_reply,
             allow_fresh,
+            on_consecutive_errors,
+            file_card,
+            board_db,
         } => {
             let tz = parse_hub_tz(&cfg.raw.hub.timezone)?;
             let now_utc = Utc::now();
@@ -719,6 +1243,15 @@ async fn main() -> Result<()> {
                     return Ok(());
                 }
             }
+
+            let streak_job_key = idempotency_prefix
+                .as_deref()
+                .or(idempotency_key.as_deref())
+                .or(gate_state.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{profile}:{source}"));
 
             let effective_idempotency_key = match idempotency_key {
                 Some(explicit) => Some(explicit),
@@ -763,7 +1296,10 @@ async fn main() -> Result<()> {
                                 );
                                 return Ok(());
                             }
-                            let parsed = gate_stdout.parse::<i64>().unwrap_or(0);
+                            let parsed = parse_int_gt_zero_gate_value(
+                                &gate_stdout,
+                                gate_json_key.as_deref(),
+                            );
                             if parsed <= 0 {
                                 info!(
                                     gate = %gate_cmd,
@@ -828,45 +1364,106 @@ async fn main() -> Result<()> {
                 }
             }
 
-            let (bind, secret) = resolve_scoped_token(
-                &cfg,
-                token_name.as_deref(),
-                &profile,
-                Some(&target),
-                !respect_quiet_hours,
-            )?;
+            let dispatch_result: Result<String> = async {
+                let (bind, secret) = resolve_scoped_token(
+                    &cfg,
+                    token_name.as_deref(),
+                    &profile,
+                    Some(&target),
+                    !respect_quiet_hours,
+                )?;
 
-            let url = format!("http://{bind}/trigger");
-            let body = json!({
-                "profile": profile,
-                "target": target,
-                "prompt": prompt,
-                "source": source,
-                "idempotency_key": effective_idempotency_key,
-                "respect_quiet_hours": respect_quiet_hours,
-                "suppress_no_reply": suppress_no_reply,
-                "allow_fresh": allow_fresh,
-                "wait": wait,
-            });
-            let resp = reqwest::Client::new()
-                .post(&url)
-                .header("Authorization", format!("Bearer {secret}"))
-                .json(&body)
-                .send()
-                .await
-                .with_context(|| format!("failed POST to {url}"))?;
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            if !status.is_success() {
-                bail!("trigger failed ({status}): {text}");
+                let url = format!("http://{bind}/trigger");
+                let body = json!({
+                    "profile": profile,
+                    "target": target,
+                    "prompt": prompt,
+                    "source": source,
+                    "idempotency_key": effective_idempotency_key,
+                    "respect_quiet_hours": respect_quiet_hours,
+                    "suppress_no_reply": suppress_no_reply,
+                    "allow_fresh": allow_fresh,
+                    "wait": wait,
+                });
+                let resp = reqwest::Client::new()
+                    .post(&url)
+                    .header("Authorization", format!("Bearer {secret}"))
+                    .json(&body)
+                    .send()
+                    .await
+                    .with_context(|| format!("failed POST to {url}"))?;
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    bail!("trigger failed ({status}): {text}");
+                }
+                Ok(text)
             }
+            .await;
 
-            if let Some((db, state_name, val)) = pending_gate_update {
-                db.set_gate_state(state_name, val).await?;
+            match dispatch_result {
+                Ok(text) => {
+                    if let Some((db, state_name, val)) = pending_gate_update {
+                        db.set_gate_state(state_name, val).await?;
+                    }
+                    if let Some(threshold) = on_consecutive_errors {
+                        if let Ok(db) = Db::open(&cfg.state_db_path) {
+                            let board_path = resolve_board_db_path(board_db, &cli.config)?;
+                            let _ = record_trigger_outcome_and_escalate(
+                                &db,
+                                &board_path,
+                                &streak_job_key,
+                                &profile,
+                                &source,
+                                true,
+                                None,
+                                threshold,
+                                file_card,
+                            )
+                            .await;
+                        }
+                    }
+                    println!("{text}");
+                    Ok(())
+                }
+                Err(err) => {
+                    if let Some(threshold) = on_consecutive_errors {
+                        if let Ok(db) = Db::open(&cfg.state_db_path) {
+                            if let Ok(board_path) = resolve_board_db_path(board_db, &cli.config) {
+                                let err_msg = err.to_string();
+                                match record_trigger_outcome_and_escalate(
+                                    &db,
+                                    &board_path,
+                                    &streak_job_key,
+                                    &profile,
+                                    &source,
+                                    false,
+                                    Some(&err_msg),
+                                    threshold,
+                                    file_card,
+                                )
+                                .await
+                                {
+                                    Ok(outcome) => {
+                                        if let Some(cid) = outcome.filed_card_id {
+                                            warn!(
+                                                job_key = %streak_job_key,
+                                                streak = outcome.streak,
+                                                card_id = %cid,
+                                                "filed fault-escalation board card"
+                                            );
+                                        }
+                                    }
+                                    Err(esc_err) => {
+                                        warn!(error = %esc_err, "fault-escalation tracking failed");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(err)
+                }
             }
-
-            println!("{text}");
-            Ok(())
         }
         Commands::Delegate {
             profile,
@@ -879,102 +1476,178 @@ async fn main() -> Result<()> {
             token_name,
             token_env,
         } => {
-            let (bind, secret) = if let Some(ref env_key) = token_env {
-                let http_cfg = cfg
-                    .raw
-                    .http
-                    .as_ref()
-                    .filter(|h| h.enabled)
-                    .context("http.enabled is false in config")?;
-                let tok = cfg
-                    .gateway_secrets
-                    .get(env_key)
-                    .cloned()
-                    .or_else(|| std::env::var(env_key).ok())
-                    .filter(|v| !v.is_empty())
-                    .with_context(|| format!("missing token in env/secrets '{env_key}'"))?;
-                (http_cfg.bind.clone(), tok)
-            } else {
-                resolve_delegate_token(&cfg, token_name.as_deref(), &profile)?
-            };
-
-            let workspace_str = match workspace {
-                Some(ref p) if p.to_string_lossy().starts_with('~') => {
-                    Some(expand_tilde(p)?.display().to_string())
+            run_delegate(
+                &cfg,
+                DelegateCall {
+                    profile,
+                    prompt,
+                    workspace,
+                    backend,
+                    chat_id,
+                    notify,
+                    wait,
+                    token_name,
+                    token_env,
+                },
+            )
+            .await
+        }
+        Commands::Solveit {
+            profile,
+            task,
+            url,
+            done,
+            workspace,
+            backend,
+            chat_id,
+            notify,
+            wait,
+            token_name,
+            token_env,
+        } => {
+            let prompt = build_solveit_prompt(&task, url.as_deref(), done.as_deref());
+            let backend = backend.or_else(|| default_solveit_backend(&cfg.raw, &profile));
+            run_delegate(
+                &cfg,
+                DelegateCall {
+                    profile,
+                    prompt,
+                    workspace,
+                    backend,
+                    chat_id,
+                    notify,
+                    wait,
+                    token_name,
+                    token_env,
+                },
+            )
+            .await
+        }
+        Commands::Job { action } => match action {
+            JobAction::Steer {
+                job_id,
+                prompt,
+                token_name,
+                token_env,
+            } => {
+                let clean_id = job_id.trim();
+                if clean_id.is_empty() || clean_id.contains('/') || clean_id.contains("..") {
+                    bail!("invalid job_id '{job_id}'");
                 }
-                Some(ref p) if p.is_relative() => Some(
-                    std::env::current_dir()
-                        .context("failed to read current working directory")?
-                        .join(p)
-                        .display()
-                        .to_string(),
-                ),
-                Some(ref p) => Some(p.display().to_string()),
-                None => None,
-            };
-
-            let client = reqwest::Client::new();
-            let url = format!("http://{bind}/delegate");
-            let body = json!({
-                "profile": profile,
-                "prompt": prompt,
-                "workspace": workspace_str,
-                "backend": backend,
-                "chat_id": chat_id,
-                "notify": notify,
-            });
-            let resp = client
-                .post(&url)
-                .header("Authorization", format!("Bearer {secret}"))
-                .json(&body)
-                .send()
-                .await
-                .with_context(|| format!("failed POST to {url}"))?;
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            if !status.is_success() {
-                bail!("delegate failed ({status}): {text}");
-            }
-
-            if !wait {
+                let (bind, secret) = resolve_job_http_token(
+                    &cfg,
+                    token_name.as_deref(),
+                    token_env.as_deref(),
+                    None,
+                    true,
+                )?;
+                let url = format!("http://{bind}/jobs/{clean_id}/steer");
+                let resp = reqwest::Client::new()
+                    .post(&url)
+                    .header("Authorization", format!("Bearer {secret}"))
+                    .json(&json!({ "prompt": prompt }))
+                    .send()
+                    .await
+                    .with_context(|| format!("failed POST to {url}"))?;
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    bail!("job steer failed ({status}): {text}");
+                }
                 println!("{text}");
-                return Ok(());
+                Ok(())
             }
-
-            let parsed: serde_json::Value = serde_json::from_str(&text)
-                .with_context(|| format!("invalid JSON from /delegate: {text}"))?;
-            let job_id = parsed
-                .get("job_id")
-                .and_then(|v| v.as_str())
-                .context("missing job_id in /delegate response")?
-                .to_string();
-
-            let poll_url = format!("http://{bind}/jobs/{job_id}");
-            loop {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                let poll_resp = client
-                    .get(&poll_url)
+            JobAction::List {
+                profile,
+                limit,
+                json: as_json,
+                token_name,
+                token_env,
+            } => {
+                let (bind, secret) = resolve_job_http_token(
+                    &cfg,
+                    token_name.as_deref(),
+                    token_env.as_deref(),
+                    profile.as_deref(),
+                    false,
+                )?;
+                let mut url = format!("http://{bind}/jobs?limit={}", limit.clamp(1, 100));
+                if let Some(ref prof) = profile {
+                    url.push_str(&format!("&profile={prof}"));
+                }
+                let resp = reqwest::Client::new()
+                    .get(&url)
                     .header("Authorization", format!("Bearer {secret}"))
                     .send()
                     .await
-                    .with_context(|| format!("failed GET to {poll_url}"))?;
-                let poll_status = poll_resp.status();
-                let poll_text = poll_resp.text().await.unwrap_or_default();
-                if !poll_status.is_success() {
-                    bail!("job poll failed ({poll_status}): {poll_text}");
+                    .with_context(|| format!("failed GET to {url}"))?;
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    bail!("job list failed ({status}): {text}");
                 }
-                let job_val: serde_json::Value = serde_json::from_str(&poll_text)
-                    .with_context(|| format!("invalid JSON from /jobs/{job_id}: {poll_text}"))?;
-                let st = job_val
-                    .get("status")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if matches!(st, "completed" | "failed" | "cancelled" | "timed_out") {
-                    println!("{poll_text}");
+                if as_json {
+                    println!("{text}");
                     return Ok(());
                 }
+                let val: serde_json::Value = serde_json::from_str(&text)
+                    .with_context(|| format!("invalid JSON from /jobs: {text}"))?;
+                let jobs = val
+                    .get("jobs")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if jobs.is_empty() {
+                    println!("No background jobs found.");
+                } else {
+                    for j in jobs {
+                        let jid = j.get("job_id").and_then(|v| v.as_str()).unwrap_or("-");
+                        let st = j.get("status").and_then(|v| v.as_str()).unwrap_or("-");
+                        let prof = j
+                            .get("profile_name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("-");
+                        let preview = j
+                            .get("prompt_preview")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        println!("{jid}\t[{st}]\t{prof}\t{preview}");
+                    }
+                }
+                Ok(())
             }
-        }
+            JobAction::Cancel {
+                job_id,
+                token_name,
+                token_env,
+            } => {
+                let clean_id = job_id.trim();
+                if clean_id.is_empty() || clean_id.contains('/') || clean_id.contains("..") {
+                    bail!("invalid job_id '{job_id}'");
+                }
+                let (bind, secret) = resolve_job_http_token(
+                    &cfg,
+                    token_name.as_deref(),
+                    token_env.as_deref(),
+                    None,
+                    true,
+                )?;
+                let url = format!("http://{bind}/jobs/{clean_id}/cancel");
+                let resp = reqwest::Client::new()
+                    .post(&url)
+                    .header("Authorization", format!("Bearer {secret}"))
+                    .send()
+                    .await
+                    .with_context(|| format!("failed POST to {url}"))?;
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    bail!("job cancel failed ({status}): {text}");
+                }
+                println!("{text}");
+                Ok(())
+            }
+        },
         Commands::Send {
             profile,
             text,
@@ -1173,8 +1846,289 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
-        Commands::Init { .. } | Commands::Board { .. } | Commands::Update { .. } => unreachable!(),
+        Commands::Insights {
+            days,
+            json: as_json,
+        } => {
+            let db = Db::open(&cfg.state_db_path)?;
+            let report = collect_insights(&db, days).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", format_insights_report(&report));
+            }
+            Ok(())
+        }
+        Commands::Review {
+            action,
+            profile,
+            focus,
+            consolidate,
+            token_name,
+            json: as_json,
+        } => {
+            match action {
+                Some(ReviewAction::Status {
+                    profile: filter_profile,
+                    json: sub_json,
+                }) => {
+                    let emit_json = as_json || sub_json;
+                    let db = Db::open(&cfg.state_db_path)?;
+                    let counters = db.list_review_counters(filter_profile.clone()).await?;
+                    let ledger = db.list_self_review_ledger(filter_profile.clone(), 15).await?;
+                    let proposals = db.list_pending_rule_proposals(filter_profile, true).await?;
+                    if emit_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "counters": counters,
+                                "recent_reviews": ledger,
+                                "pending_rule_proposals": proposals,
+                            }))?
+                        );
+                    } else {
+                        println!("Self-review counters ({}):", counters.len());
+                        for c in &counters {
+                            println!(
+                                "  {} chat={}: turns_since_memory={} tools_since_skill={} last_review_at={}",
+                                c.profile_name,
+                                c.chat_id,
+                                c.turns_since_memory,
+                                c.tools_since_skill,
+                                c.last_review_at
+                            );
+                        }
+                        println!("Recent reviews ({}):", ledger.len());
+                        for r in &ledger {
+                            println!(
+                                "  {} [{}] ({}) {}",
+                                r.id, r.profile_name, r.trigger_kind, r.summary
+                            );
+                        }
+                        println!("Pending rule proposals: {}", proposals.len());
+                        for p in &proposals {
+                            println!(
+                                "  token={} profile={} target={} rationale={}",
+                                p.token, p.profile_name, p.target_file, p.rationale
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+                Some(ReviewAction::Rollback { id, json: sub_json }) => {
+                    let emit_json = as_json || sub_json;
+                    let db = Db::open(&cfg.state_db_path)?;
+                    let ledger = db.get_self_review_ledger(id.clone()).await?;
+                    let changed_files: Vec<String> = ledger
+                        .as_ref()
+                        .and_then(|r| serde_json::from_str(&r.changed_files_json).ok())
+                        .unwrap_or_default();
+                    let state_dir = state_dir_from_db_path(&cfg.state_db_path)?;
+                    let report = rollback_review_snapshot(&state_dir, &id, None, &changed_files)?;
+                    if emit_json {
+                        println!("{}", serde_json::to_string_pretty(&report)?);
+                    } else {
+                        println!(
+                            "Rolled back review {} in {} (restored={}, removed_created={})",
+                            report.review_id,
+                            report.workspace,
+                            report.restored_files.len(),
+                            report.removed_created_files.len()
+                        );
+                    }
+                    Ok(())
+                }
+                None => {
+                    let target_profile = profile.context(
+                        "--profile <name> is required (or use `tau review status` / `tau review rollback <id>`)",
+                    )?;
+                    let (bind, secret) = resolve_scoped_token(
+                        &cfg,
+                        token_name.as_deref(),
+                        &target_profile,
+                        None,
+                        false,
+                    )?;
+                    let url = format!("http://{bind}/review");
+                    let body = json!({
+                        "profile": target_profile,
+                        "focus": focus,
+                        "consolidate": consolidate,
+                    });
+                    let resp = reqwest::Client::new()
+                        .post(&url)
+                        .header("Authorization", format!("Bearer {secret}"))
+                        .json(&body)
+                        .send()
+                        .await
+                        .with_context(|| format!("failed POST to {url}"))?;
+                    let status = resp.status();
+                    let text = resp.text().await.unwrap_or_default();
+                    if !status.is_success() {
+                        bail!("review failed ({status}): {text}");
+                    }
+                    if as_json {
+                        println!("{text}");
+                    } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                        println!(
+                            "review={} changed={} summary={}",
+                            v.get("review_id").and_then(|s| s.as_str()).unwrap_or("-"),
+                            v.get("changed").and_then(|b| b.as_bool()).unwrap_or(false),
+                            v.get("summary").and_then(|s| s.as_str()).unwrap_or("-")
+                        );
+                    } else {
+                        println!("{text}");
+                    }
+                    Ok(())
+                }
+            }
+        }
+        Commands::Peer { action } => run_peer_command(&cfg, action).await,
+        Commands::Init { .. }
+        | Commands::Board { .. }
+        | Commands::Kv { .. }
+        | Commands::Skills { .. }
+        | Commands::Browser { .. }
+        | Commands::Memory { .. }
+        | Commands::Search { .. }
+        | Commands::Doctor { .. }
+        | Commands::Update { .. } => unreachable!(),
         Commands::Run => run_daemon(Arc::new(cfg)).await,
+    }
+}
+
+async fn run_peer_command(cfg: &ResolvedConfig, action: PeerAction) -> Result<()> {
+    match action {
+        PeerAction::List { json: as_json } => {
+            let peers = list_peers(cfg);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&peers)?);
+            } else {
+                println!("{}", format_peer_list(&peers));
+            }
+            Ok(())
+        }
+        PeerAction::Ping {
+            peer,
+            json: as_json,
+        } => {
+            let client = PeerClient::from_config(cfg, &peer)?;
+            let res = client.ping().await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!("{}", format_peer_ping(&res));
+            }
+            if !res.ok {
+                bail!("peer '{}' reported unhealthy status", peer);
+            }
+            Ok(())
+        }
+        PeerAction::Card {
+            peer,
+            title,
+            body,
+            priority,
+            status,
+            owner,
+            labels,
+            reply_to_peer,
+            reply_to_card_id,
+            wake_at,
+            idempotency_key,
+            json: as_json,
+        } => {
+            let client = PeerClient::from_config(cfg, &peer)?;
+            let created = client
+                .create_card(&PeerCardRequest {
+                    title,
+                    body,
+                    priority,
+                    status,
+                    owner,
+                    labels,
+                    reply_to_peer,
+                    reply_to_card_id,
+                    wake_at,
+                    idempotency_key,
+                })
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&created)?);
+            } else {
+                println!(
+                    "created {} [{}] origin={}",
+                    created.card_id,
+                    created.status,
+                    created.origin.as_deref().unwrap_or("-")
+                );
+            }
+            Ok(())
+        }
+        PeerAction::Comment {
+            peer,
+            card_id,
+            body,
+            author,
+            json: as_json,
+        } => {
+            let client = PeerClient::from_config(cfg, &peer)?;
+            let res = client
+                .comment_card(&card_id, &body, author.as_deref())
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "commented on {} (author={})",
+                    res.card_id,
+                    res.author.as_deref().unwrap_or("-")
+                );
+            }
+            Ok(())
+        }
+        PeerAction::Status {
+            peer,
+            card_id,
+            json: as_json,
+        } => {
+            let client = PeerClient::from_config(cfg, &peer)?;
+            let card = client.get_card_status(&card_id).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&card)?);
+            } else {
+                println!("{}", format_peer_card_status(&card));
+            }
+            Ok(())
+        }
+        PeerAction::Delegate {
+            peer,
+            prompt,
+            profile,
+            workspace,
+            backend,
+            notify,
+            wait,
+            json: as_json,
+        } => {
+            let client = PeerClient::from_config(cfg, &peer)?;
+            let res = client
+                .delegate(&PeerDelegateRequest {
+                    prompt,
+                    profile,
+                    workspace,
+                    backend,
+                    notify,
+                    wait,
+                })
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!("{}", format_peer_delegate(&res));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1217,6 +2171,125 @@ fn resolve_scoped_token(
     Ok((http_cfg.bind.clone(), secret.clone()))
 }
 
+/// Arguments shared by `tau delegate` and `tau solveit`; both submit through `POST /delegate`.
+struct DelegateCall {
+    profile: String,
+    prompt: String,
+    workspace: Option<PathBuf>,
+    backend: Option<String>,
+    chat_id: Option<i64>,
+    notify: bool,
+    wait: bool,
+    token_name: Option<String>,
+    token_env: Option<String>,
+}
+
+async fn run_delegate(cfg: &ResolvedConfig, call: DelegateCall) -> Result<()> {
+    let DelegateCall {
+        profile,
+        prompt,
+        workspace,
+        backend,
+        chat_id,
+        notify,
+        wait,
+        token_name,
+        token_env,
+    } = call;
+    let (bind, secret) = if let Some(ref env_key) = token_env {
+        let http_cfg = cfg
+            .raw
+            .http
+            .as_ref()
+            .filter(|h| h.enabled)
+            .context("http.enabled is false in config")?;
+        let tok = cfg
+            .gateway_secrets
+            .get(env_key)
+            .cloned()
+            .or_else(|| std::env::var(env_key).ok())
+            .filter(|v| !v.is_empty())
+            .with_context(|| format!("missing token in env/secrets '{env_key}'"))?;
+        (http_cfg.bind.clone(), tok)
+    } else {
+        resolve_delegate_token(cfg, token_name.as_deref(), &profile)?
+    };
+
+    let workspace_str = match workspace {
+        Some(ref p) if p.to_string_lossy().starts_with('~') => {
+            Some(expand_tilde(p)?.display().to_string())
+        }
+        Some(ref p) if p.is_relative() => Some(
+            std::env::current_dir()
+                .context("failed to read current working directory")?
+                .join(p)
+                .display()
+                .to_string(),
+        ),
+        Some(ref p) => Some(p.display().to_string()),
+        None => None,
+    };
+
+    let client = reqwest::Client::new();
+    let url = format!("http://{bind}/delegate");
+    let body = json!({
+        "profile": profile,
+        "prompt": prompt,
+        "workspace": workspace_str,
+        "backend": backend,
+        "chat_id": chat_id,
+        "notify": notify,
+    });
+    let resp = client
+        .post(&url)
+        .header("Authorization", format!("Bearer {secret}"))
+        .json(&body)
+        .send()
+        .await
+        .with_context(|| format!("failed POST to {url}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        bail!("delegate failed ({status}): {text}");
+    }
+
+    if !wait {
+        println!("{text}");
+        return Ok(());
+    }
+
+    let parsed: serde_json::Value = serde_json::from_str(&text)
+        .with_context(|| format!("invalid JSON from /delegate: {text}"))?;
+    let job_id = parsed
+        .get("job_id")
+        .and_then(|v| v.as_str())
+        .context("missing job_id in /delegate response")?
+        .to_string();
+
+    let poll_url = format!("http://{bind}/jobs/{job_id}");
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let poll_resp = client
+            .get(&poll_url)
+            .header("Authorization", format!("Bearer {secret}"))
+            .send()
+            .await
+            .with_context(|| format!("failed GET to {poll_url}"))?;
+        let poll_status = poll_resp.status();
+        let poll_text = poll_resp.text().await.unwrap_or_default();
+        if !poll_status.is_success() {
+            bail!("job poll failed ({poll_status}): {poll_text}");
+        }
+        let job_val: serde_json::Value = serde_json::from_str(&poll_text)
+            .with_context(|| format!("invalid JSON from /jobs/{job_id}: {poll_text}"))?;
+        let st = job_val.get("status").and_then(|v| v.as_str()).unwrap_or("");
+        if matches!(st, "completed" | "failed" | "cancelled" | "timed_out") {
+            println!("{poll_text}");
+            return Ok(());
+        }
+    }
+}
+
 fn resolve_delegate_token(
     cfg: &ResolvedConfig,
     token_name: Option<&str>,
@@ -1241,6 +2314,59 @@ fn resolve_delegate_token(
     };
     let (_, secret) = found.context(
         "no matching scoped HTTP token for delegate/isolated target found in config/secrets.env",
+    )?;
+    Ok((http_cfg.bind.clone(), secret.clone()))
+}
+
+fn resolve_job_http_token(
+    cfg: &ResolvedConfig,
+    token_name: Option<&str>,
+    token_env: Option<&str>,
+    profile: Option<&str>,
+    require_delegate_scope: bool,
+) -> Result<(String, String)> {
+    let http_cfg = cfg
+        .raw
+        .http
+        .as_ref()
+        .filter(|h| h.enabled)
+        .context("http.enabled is false in config")?;
+    if let Some(env_key) = token_env {
+        let tok = cfg
+            .gateway_secrets
+            .get(env_key)
+            .cloned()
+            .or_else(|| std::env::var(env_key).ok())
+            .filter(|v| !v.is_empty())
+            .with_context(|| format!("missing token in env/secrets '{env_key}'"))?;
+        return Ok((http_cfg.bind.clone(), tok));
+    }
+    let tokens = resolve_http_tokens(cfg);
+    let found = if let Some(want) = token_name {
+        tokens.iter().find(|(t, _)| t.name == want)
+    } else {
+        tokens
+            .iter()
+            .find(|(t, _)| {
+                let prof_ok = profile
+                    .map(|p| t.profiles.iter().any(|allowed| allowed == p))
+                    .unwrap_or(true);
+                let target_ok = !require_delegate_scope
+                    || t.targets
+                        .iter()
+                        .any(|allowed| allowed == "delegate" || allowed == "isolated");
+                prof_ok && target_ok
+            })
+            .or_else(|| {
+                if require_delegate_scope {
+                    None
+                } else {
+                    tokens.first()
+                }
+            })
+    };
+    let (_, secret) = found.context(
+        "no matching scoped HTTP token found in config/secrets.env",
     )?;
     Ok((http_cfg.bind.clone(), secret.clone()))
 }
@@ -1273,6 +2399,25 @@ fn compute_period_idempotency_key(
         other => bail!("invalid --idempotency-period '{other}' (expected daily|hourly|weekly)"),
     };
     Ok(format!("{}:{suffix}", prefix.trim()))
+}
+
+fn parse_int_gt_zero_gate_value(gate_stdout: &str, gate_json_key: Option<&str>) -> i64 {
+    if let Ok(n) = gate_stdout.trim().parse::<i64>() {
+        return n;
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(gate_stdout) {
+        if let Some(key_path) = gate_json_key.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(extracted) = extract_json_dot_path(&val, key_path) {
+                if let Ok(n) = extracted.trim().parse::<i64>() {
+                    return n;
+                }
+            }
+        }
+        if let Some(n) = val.get("total_issues").and_then(|v| v.as_i64()) {
+            return n;
+        }
+    }
+    0
 }
 
 fn extract_json_dot_path(val: &serde_json::Value, key_path: &str) -> Result<String> {
@@ -1323,6 +2468,250 @@ fn parse_timestamp_arg(raw: &str) -> Result<i64> {
     bail!("invalid timestamp '{raw}' (expected Unix seconds, RFC3339, or YYYY-MM-DD)")
 }
 
+fn run_skills_command(config_path: &Path, action: SkillsAction) -> Result<()> {
+    match action {
+        SkillsAction::Audit {
+            dir,
+            profile,
+            json: as_json,
+        } => {
+            let roots: Vec<PathBuf> = if let Some(d) = dir {
+                vec![expand_tilde(&d)?]
+            } else {
+                let cfg = ResolvedConfig::load(config_path).with_context(|| {
+                    format!(
+                        "failed to load {} (pass --dir <path> to audit without config.toml)",
+                        config_path.display()
+                    )
+                })?;
+                let mut ws_roots = Vec::new();
+                for (name, pcfg) in &cfg.raw.profiles {
+                    if !pcfg.enabled {
+                        continue;
+                    }
+                    if let Some(ref filter) = profile {
+                        if name != filter {
+                            continue;
+                        }
+                    }
+                    if let Ok(ws) = expand_tilde_str(&pcfg.workspace) {
+                        ws_roots.push(ws);
+                    }
+                }
+                ws_roots
+            };
+
+            let report = audit_skill_roots(&roots)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", format_skills_audit_report(&report));
+            }
+            if !report.ok {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn build_browser_mcp_add_args(
+    name: &str,
+    cdp_url: &str,
+    background_new_pages: bool,
+) -> Result<Vec<String>> {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty()
+        || !trimmed_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    {
+        bail!("invalid MCP server name '{name}' (expected [A-Za-z0-9._-]+)");
+    }
+    let trimmed_url = cdp_url.trim().trim_end_matches('/');
+    if !trimmed_url.starts_with("http://") && !trimmed_url.starts_with("https://") {
+        bail!("--cdp-url must start with http:// or https:// (got '{cdp_url}')");
+    }
+    let mut args = vec![
+        "mcp".to_string(),
+        "add".to_string(),
+        trimmed_name.to_string(),
+        "--".to_string(),
+        "npx".to_string(),
+        "-y".to_string(),
+        "chrome-devtools-mcp@latest".to_string(),
+        format!("--browser-url={trimmed_url}"),
+    ];
+    if background_new_pages {
+        args.push("--background-new-pages".to_string());
+    }
+    Ok(args)
+}
+
+fn run_browser_command(config_path: &Path, action: BrowserAction) -> Result<()> {
+    match action {
+        BrowserAction::Setup {
+            cdp_url,
+            name,
+            background_new_pages,
+            dry_run,
+        } => {
+            let resolved_url = match cdp_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                Some(u) => u,
+                None => ResolvedConfig::load(config_path)
+                    .ok()
+                    .and_then(|c| c.raw.browser)
+                    .and_then(|b| b.cdp_url)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .context(
+                        "--cdp-url is required (or set `[browser] cdp_url = \"http://127.0.0.1:9333\"` in config.toml)",
+                    )?,
+            };
+
+            let args = build_browser_mcp_add_args(&name, &resolved_url, background_new_pages)?;
+            let agy_bin = tau::init::detect_binary("agy")
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "agy".to_string());
+
+            let rendered_cmd = format!("{agy_bin} {}", args.join(" "));
+            if dry_run {
+                println!("{rendered_cmd}");
+                return Ok(());
+            }
+
+            println!("Running: {rendered_cmd}");
+            let status = StdCommand::new(&agy_bin)
+                .args(&args)
+                .status()
+                .with_context(|| format!("failed to execute `{agy_bin}`"))?;
+            if !status.success() {
+                bail!(
+                    "`agy mcp add` exited with status {:?}",
+                    status.code()
+                );
+            }
+            println!(
+                "Registered MCP server '{name}' -> {resolved_url}. Add `[browser]\\ncdp_url = \"{resolved_url}\"` to config.toml to enable `tau doctor` CDP checks."
+            );
+            Ok(())
+        }
+    }
+}
+
+fn resolve_state_db_path(explicit_db: Option<PathBuf>, config_path: &Path) -> Result<PathBuf> {
+    if let Some(p) = explicit_db {
+        return expand_tilde(&p);
+    }
+    if let Ok(cfg) = ResolvedConfig::load(config_path) {
+        return Ok(cfg.state_db_path);
+    }
+    expand_tilde_str("~/.local/state/tau/tau.sqlite")
+}
+
+async fn run_kv_command(state_db_path: &Path, ns: &str, action: KvAction) -> Result<()> {
+    tau::db::validate_kv_namespace(ns)?;
+    let db = Db::open(state_db_path)?;
+    match action {
+        KvAction::Get { key, json: as_json } => {
+            let val = db.kv_get(ns, &key).await?;
+            match val {
+                Some(v) => {
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "namespace": ns,
+                                "key": key,
+                                "found": true,
+                                "value": v,
+                            }))?
+                        );
+                    } else {
+                        println!("{v}");
+                    }
+                    Ok(())
+                }
+                None => {
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "namespace": ns,
+                                "key": key,
+                                "found": false,
+                                "value": null,
+                            }))?
+                        );
+                    }
+                    std::process::exit(1);
+                }
+            }
+        }
+        KvAction::Set {
+            key,
+            value,
+            json: as_json,
+        } => {
+            db.kv_set(ns, &key, value.clone()).await?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "namespace": ns,
+                        "key": key,
+                        "value": value,
+                    }))?
+                );
+            } else {
+                println!("ok");
+            }
+            Ok(())
+        }
+        KvAction::Del { key, json: as_json } => {
+            let deleted = db.kv_del(ns, &key).await?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "namespace": ns,
+                        "key": key,
+                        "deleted": deleted,
+                    }))?
+                );
+            } else if deleted {
+                println!("deleted");
+            } else {
+                println!("not_found");
+            }
+            Ok(())
+        }
+        KvAction::List { json: as_json } => {
+            let rows = db.kv_list(ns).await?;
+            if as_json {
+                let mut entries = std::collections::BTreeMap::new();
+                for (k, v) in rows {
+                    entries.insert(k, v);
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "namespace": ns,
+                        "entries": entries,
+                    }))?
+                );
+            } else if rows.is_empty() {
+                println!("(empty)");
+            } else {
+                for (k, v) in rows {
+                    println!("{k}={v}");
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 fn resolve_board_db_path(explicit_db: Option<PathBuf>, config_path: &Path) -> Result<PathBuf> {
     if let Some(p) = explicit_db {
         return expand_tilde(&p);
@@ -1335,7 +2724,238 @@ fn resolve_board_db_path(explicit_db: Option<PathBuf>, config_path: &Path) -> Re
     expand_tilde_str("~/.local/state/tau/board.sqlite")
 }
 
-fn run_board_command(board_db_path: &Path, action: BoardAction) -> Result<()> {
+fn resolve_memory_db_path(
+    explicit_db: Option<PathBuf>,
+    cfg: Option<&ResolvedConfig>,
+) -> Result<PathBuf> {
+    if let Some(p) = explicit_db {
+        return expand_tilde(&p);
+    }
+    if let Some(c) = cfg {
+        return Ok(c.memory_db_path.clone());
+    }
+    expand_tilde_str("~/.local/state/tau/memory.sqlite")
+}
+
+fn run_memory_command(
+    explicit_db: Option<PathBuf>,
+    config_path: &Path,
+    action: MemoryAction,
+) -> Result<()> {
+    let maybe_cfg = ResolvedConfig::load(config_path).ok();
+
+    match action {
+        MemoryAction::Get {
+            path,
+            from,
+            lines,
+            json: as_json,
+        } => {
+            let expanded = expand_tilde(&path)?;
+            let slice = memory_get(&expanded, from, lines)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&slice)?);
+            } else if slice.content.is_empty() {
+                println!(
+                    "({}: empty range {}-{} of {} lines)",
+                    slice.path, slice.from_line, slice.to_line, slice.total_lines
+                );
+            } else {
+                println!(
+                    "# {} (lines {}-{} of {})",
+                    slice.path, slice.from_line, slice.to_line, slice.total_lines
+                );
+                for (i, line) in slice.content.lines().enumerate() {
+                    println!("{:>5}: {}", slice.from_line + i, line);
+                }
+            }
+            Ok(())
+        }
+        MemoryAction::Supersede {
+            file,
+            old,
+            new,
+            json: as_json,
+        } => {
+            let expanded = expand_tilde(&file)?;
+            let report = memory_supersede(&expanded, &old, &new, None)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "superseded {} occurrence in {} (archived to {})",
+                    report.replacements, report.file, report.archive_path
+                );
+            }
+            Ok(())
+        }
+        MemoryAction::Expire {
+            workspace,
+            dry_run,
+            json: as_json,
+        } => {
+            let expanded = expand_tilde(&workspace)?;
+            let today = if let Some(ref cfg) = maybe_cfg {
+                if let Ok(tz) = parse_hub_tz(&cfg.raw.hub.timezone) {
+                    Utc::now().with_timezone(&tz).date_naive()
+                } else {
+                    Utc::now().date_naive()
+                }
+            } else {
+                Utc::now().date_naive()
+            };
+            let report = memory_expire(&expanded, today, dry_run)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else if report.expired.is_empty() {
+                println!("no expired lines found in {}", report.workspace);
+            } else {
+                let mode = if report.dry_run { "dry-run" } else { "expired" };
+                println!("{} {} line(s):", mode, report.expired.len());
+                for e in &report.expired {
+                    println!("  {}:{} (expired {}): {}", e.file, e.line_number, e.expires_on, e.text);
+                }
+                if let Some(ref arch) = report.archive_path {
+                    println!("archived to {arch}");
+                }
+            }
+            Ok(())
+        }
+        MemoryAction::Search {
+            query,
+            profile,
+            source,
+            since,
+            limit,
+            json: as_json,
+        } => {
+            let db_path = resolve_memory_db_path(explicit_db, maybe_cfg.as_ref())?;
+            let store = MemoryStore::open(&db_path)?;
+            let since_secs = match since.as_deref() {
+                Some(raw) => Some(parse_duration_spec(raw)?),
+                None => None,
+            };
+            let mut req = SearchRequest::new(&query);
+            req.profile = profile;
+            req.source = Some(source);
+            req.since_secs = since_secs;
+            req.limit = limit;
+            if let Some(ref cfg) = maybe_cfg {
+                req.decay_half_life_days = cfg.raw.memory.decay_half_life_days;
+            }
+            let hits = store.search(&req)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&hits)?);
+            } else if hits.is_empty() {
+                println!("(no matches)");
+            } else {
+                for (i, h) in hits.iter().enumerate() {
+                    println!(
+                        "{}. [{}] ({}, score={:.3}) {}\n   {}\n   {}",
+                        i + 1,
+                        h.source,
+                        h.profile,
+                        h.score,
+                        h.title,
+                        h.path_or_id,
+                        h.snippet
+                    );
+                }
+            }
+            Ok(())
+        }
+        MemoryAction::Reindex {
+            profile,
+            json: as_json,
+        } => {
+            let cfg = match maybe_cfg {
+                Some(c) => c,
+                None => ResolvedConfig::load(config_path)?,
+            };
+            let db_path = resolve_memory_db_path(explicit_db, Some(&cfg))?;
+            let store = MemoryStore::open(&db_path)?;
+            let report = store.reindex_from_config(&cfg, profile.as_deref())?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "reindexed {} (indexed={}, skipped={}, removed={}, board={})",
+                    db_path.display(),
+                    report.indexed,
+                    report.skipped,
+                    report.removed,
+                    report.board_indexed
+                );
+            }
+            Ok(())
+        }
+        MemoryAction::Stats {
+            profile,
+            json: as_json,
+        } => {
+            let db_path = resolve_memory_db_path(explicit_db, maybe_cfg.as_ref())?;
+            let store = MemoryStore::open(&db_path)?;
+            let mut workspaces = Vec::new();
+            if let Some(ref cfg) = maybe_cfg {
+                for (name, pcfg) in &cfg.raw.profiles {
+                    if !pcfg.enabled {
+                        continue;
+                    }
+                    if let Ok(ws) = expand_tilde_str(&pcfg.workspace) {
+                        workspaces.push((name.clone(), ws));
+                    }
+                }
+            }
+            let report = store.stats(profile.as_deref(), &workspaces)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "memory_db={} size={}B total_docs={} by_source={:?}",
+                    report.db_path, report.db_bytes, report.total_docs, report.by_source
+                );
+                for ws in &report.workspaces {
+                    println!("workspace={} ({} daily logs):", ws.profile, ws.daily_log_count);
+                    for f in &ws.files {
+                        if !f.exists {
+                            continue;
+                        }
+                        let warn_suffix = f
+                            .warning
+                            .as_deref()
+                            .map(|w| format!(" [WARN: {w}]"))
+                            .unwrap_or_default();
+                        println!("  {:<14} {} bytes, {} words{}", f.name, f.bytes, f.words, warn_suffix);
+                    }
+                }
+            }
+            Ok(())
+        }
+        MemoryAction::Prune {
+            older_than,
+            json: as_json,
+        } => {
+            let db_path = resolve_memory_db_path(explicit_db, maybe_cfg.as_ref())?;
+            let store = MemoryStore::open(&db_path)?;
+            let secs = parse_duration_spec(&older_than)?;
+            let deleted = store.prune(secs, unix_now())?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "deleted": deleted,
+                        "older_than": older_than,
+                    }))?
+                );
+            } else {
+                println!("pruned {deleted} turn record(s) older than {older_than}");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn run_board_command(board_db_path: &Path, config_path: &Path, action: BoardAction) -> Result<()> {
     let store = BoardStore::open(board_db_path)?;
 
     match action {
@@ -1613,6 +3233,27 @@ fn run_board_command(board_db_path: &Path, action: BoardAction) -> Result<()> {
                 for (status, count) in &stats.by_status {
                     println!("  {status}: {count}");
                 }
+            }
+            Ok(())
+        }
+        BoardAction::Health {
+            json: as_json,
+            count: only_count,
+        } => {
+            let tau_state_db = ResolvedConfig::load(config_path)
+                .ok()
+                .map(|c| c.state_db_path)
+                .or_else(|| {
+                    let sibling = board_db_path.with_file_name("tau.sqlite");
+                    sibling.is_file().then_some(sibling)
+                });
+            let report = store.health_audit(unix_now(), tau_state_db.as_deref())?;
+            if only_count {
+                println!("{}", report.total_issues);
+            } else if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", format_board_health_text(&report));
             }
             Ok(())
         }
@@ -1945,6 +3586,7 @@ mod tests {
             "--force",
             "--no-restart",
             "--detach-restart",
+            "--no-auto-detach",
             "--service",
             "com.example.tau",
             "--codesign-identity",
@@ -1964,6 +3606,7 @@ mod tests {
                 force,
                 no_restart,
                 detach_restart,
+                no_auto_detach,
                 service,
                 codesign_identity,
                 skip_config_check,
@@ -1977,9 +3620,28 @@ mod tests {
                 assert!(force);
                 assert!(no_restart);
                 assert!(detach_restart);
+                assert!(no_auto_detach);
                 assert_eq!(service.as_deref(), Some("com.example.tau"));
                 assert_eq!(codesign_identity.as_deref(), Some("tau-local"));
                 assert!(skip_config_check);
+            }
+            other => panic!("expected Update subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_update_auto_detach_flags_default_off() {
+        let cli = Cli::try_parse_from(["tau", "update"]).unwrap();
+        match cli.command {
+            Commands::Update {
+                no_restart,
+                detach_restart,
+                no_auto_detach,
+                ..
+            } => {
+                assert!(!no_restart);
+                assert!(!detach_restart);
+                assert!(!no_auto_detach);
             }
             other => panic!("expected Update subcommand, got {other:?}"),
         }
@@ -2027,5 +3689,533 @@ mod tests {
             }
             other => panic!("expected Delegate subcommand, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cli_parses_job_steer_list_and_cancel_subcommands() {
+        let c1 = Cli::try_parse_from([
+            "tau",
+            "job",
+            "steer",
+            "job-1a2b3c4d",
+            "--prompt",
+            "pivot to unit tests",
+            "--token-name",
+            "local-timers",
+            "--token-env",
+            "TAU_TOK",
+        ])
+        .unwrap();
+        match c1.command {
+            Commands::Job {
+                action:
+                    JobAction::Steer {
+                        job_id,
+                        prompt,
+                        token_name,
+                        token_env,
+                    },
+            } => {
+                assert_eq!(job_id, "job-1a2b3c4d");
+                assert_eq!(prompt, "pivot to unit tests");
+                assert_eq!(token_name.as_deref(), Some("local-timers"));
+                assert_eq!(token_env.as_deref(), Some("TAU_TOK"));
+            }
+            other => panic!("expected Job::Steer, got {other:?}"),
+        }
+
+        let c2 = Cli::try_parse_from([
+            "tau",
+            "job",
+            "list",
+            "--profile",
+            "default",
+            "--limit",
+            "10",
+            "--json",
+        ])
+        .unwrap();
+        match c2.command {
+            Commands::Job {
+                action:
+                    JobAction::List {
+                        profile,
+                        limit,
+                        json,
+                        ..
+                    },
+            } => {
+                assert_eq!(profile.as_deref(), Some("default"));
+                assert_eq!(limit, 10);
+                assert!(json);
+            }
+            other => panic!("expected Job::List, got {other:?}"),
+        }
+
+        let c3 = Cli::try_parse_from(["tau", "job", "cancel", "job-deadbeef"]).unwrap();
+        match c3.command {
+            Commands::Job {
+                action: JobAction::Cancel { job_id, .. },
+            } => {
+                assert_eq!(job_id, "job-deadbeef");
+            }
+            other => panic!("expected Job::Cancel, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_memory_search_doctor_and_insights_subcommands() {
+        let c1 = Cli::try_parse_from([
+            "tau",
+            "memory",
+            "search",
+            "sqlite wal",
+            "--profile",
+            "default",
+            "--source",
+            "workspace",
+            "--since",
+            "30d",
+            "--limit",
+            "5",
+            "--json",
+        ])
+        .unwrap();
+        match c1.command {
+            Commands::Memory {
+                action:
+                    MemoryAction::Search {
+                        query,
+                        profile,
+                        source,
+                        since,
+                        limit,
+                        json,
+                    },
+                ..
+            } => {
+                assert_eq!(query, "sqlite wal");
+                assert_eq!(profile.as_deref(), Some("default"));
+                assert_eq!(source, "workspace");
+                assert_eq!(since.as_deref(), Some("30d"));
+                assert_eq!(limit, 5);
+                assert!(json);
+            }
+            other => panic!("expected Memory Search, got {other:?}"),
+        }
+
+        let c2 = Cli::try_parse_from(["tau", "search", "deployment", "--limit", "4"]).unwrap();
+        match c2.command {
+            Commands::Search { query, limit, .. } => {
+                assert_eq!(query, "deployment");
+                assert_eq!(limit, 4);
+            }
+            other => panic!("expected Search alias, got {other:?}"),
+        }
+
+        let c3 = Cli::try_parse_from(["tau", "doctor", "--json"]).unwrap();
+        assert!(matches!(c3.command, Commands::Doctor { json: true }));
+
+        let c4 = Cli::try_parse_from(["tau", "insights", "--days", "14", "--json"]).unwrap();
+        assert!(matches!(
+            c4.command,
+            Commands::Insights {
+                days: 14,
+                json: true
+            }
+        ));
+    }
+
+    #[test]
+    fn cli_parses_p1_review_board_health_and_trigger_escalation_flags() {
+        let r1 = Cli::try_parse_from([
+            "tau",
+            "review",
+            "--profile",
+            "default",
+            "--focus",
+            "skills",
+            "--consolidate",
+        ])
+        .unwrap();
+        match r1.command {
+            Commands::Review {
+                action: None,
+                profile,
+                focus,
+                consolidate,
+                ..
+            } => {
+                assert_eq!(profile.as_deref(), Some("default"));
+                assert_eq!(focus.as_deref(), Some("skills"));
+                assert!(consolidate);
+            }
+            other => panic!("expected Review command, got {other:?}"),
+        }
+
+        let r2 = Cli::try_parse_from(["tau", "review", "status", "--profile", "default", "--json"])
+            .unwrap();
+        assert!(matches!(
+            r2.command,
+            Commands::Review {
+                action: Some(ReviewAction::Status { json: true, .. }),
+                ..
+            }
+        ));
+
+        let r3 = Cli::try_parse_from(["tau", "review", "rollback", "rev-12345678"]).unwrap();
+        assert!(matches!(
+            r3.command,
+            Commands::Review {
+                action: Some(ReviewAction::Rollback { .. }),
+                ..
+            }
+        ));
+
+        let b1 = Cli::try_parse_from(["tau", "board", "health", "--json"]).unwrap();
+        assert!(matches!(
+            b1.command,
+            Commands::Board {
+                action: BoardAction::Health {
+                    json: true,
+                    count: false
+                },
+                ..
+            }
+        ));
+
+        let t1 = Cli::try_parse_from([
+            "tau",
+            "trigger",
+            "--profile",
+            "default",
+            "--prompt",
+            "check",
+            "--on-consecutive-errors",
+            "3",
+            "--file-card",
+        ])
+        .unwrap();
+        match t1.command {
+            Commands::Trigger {
+                on_consecutive_errors,
+                file_card,
+                ..
+            } => {
+                assert_eq!(on_consecutive_errors, Some(3));
+                assert!(file_card);
+            }
+            other => panic!("expected Trigger command, got {other:?}"),
+        }
+
+        assert_eq!(parse_int_gt_zero_gate_value("4", None), 4);
+        assert_eq!(
+            parse_int_gt_zero_gate_value(r#"{"total_issues": 5}"#, None),
+            5
+        );
+        assert_eq!(
+            parse_int_gt_zero_gate_value(r#"{"blocked_no_wake": {"count": 2}}"#, Some("blocked_no_wake.count")),
+            2
+        );
+    }
+
+    #[test]
+    fn cli_parses_p2_kv_skills_and_browser_commands() {
+        let kv = Cli::try_parse_from([
+            "tau", "kv", "--ns", "daily-job", "set", "cursor", "42", "--json",
+        ])
+        .unwrap();
+        match kv.command {
+            Commands::Kv {
+                ns,
+                action:
+                    KvAction::Set {
+                        key,
+                        value,
+                        json: true,
+                    },
+                ..
+            } => {
+                assert_eq!(ns, "daily-job");
+                assert_eq!(key, "cursor");
+                assert_eq!(value, "42");
+            }
+            other => panic!("expected Kv::Set, got {other:?}"),
+        }
+
+        let sk = Cli::try_parse_from([
+            "tau",
+            "skills",
+            "audit",
+            "--dir",
+            "/tmp/example-ws",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            sk.command,
+            Commands::Skills {
+                action: SkillsAction::Audit {
+                    dir: Some(_),
+                    json: true,
+                    ..
+                }
+            }
+        ));
+
+        let br = Cli::try_parse_from([
+            "tau",
+            "browser",
+            "setup",
+            "--cdp-url",
+            "http://127.0.0.1:9333",
+            "--name",
+            "chrome-devtools",
+            "--background-new-pages",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(matches!(
+            br.command,
+            Commands::Browser {
+                action: BrowserAction::Setup {
+                    cdp_url: Some(_),
+                    background_new_pages: true,
+                    dry_run: true,
+                    ..
+                }
+            }
+        ));
+
+        let args = build_browser_mcp_add_args("chrome-devtools", "http://127.0.0.1:9333/", true)
+            .expect("valid browser mcp args");
+        assert_eq!(
+            args,
+            vec![
+                "mcp",
+                "add",
+                "chrome-devtools",
+                "--",
+                "npx",
+                "-y",
+                "chrome-devtools-mcp@latest",
+                "--browser-url=http://127.0.0.1:9333",
+                "--background-new-pages",
+            ]
+        );
+        assert!(build_browser_mcp_add_args("chrome-devtools", "ftp://invalid", false).is_err());
+    }
+
+    #[test]
+    fn cli_parses_peer_subcommands() {
+        let p_list = Cli::try_parse_from(["tau", "peer", "list", "--json"]).unwrap();
+        assert!(matches!(
+            p_list.command,
+            Commands::Peer {
+                action: PeerAction::List { json: true }
+            }
+        ));
+
+        let p_ping = Cli::try_parse_from(["tau", "peer", "ping", "peer-alpha"]).unwrap();
+        assert!(matches!(
+            p_ping.command,
+            Commands::Peer {
+                action: PeerAction::Ping { .. }
+            }
+        ));
+
+        let p_card = Cli::try_parse_from([
+            "tau",
+            "peer",
+            "card",
+            "peer-alpha",
+            "--title",
+            "Run backup",
+            "--body",
+            "Nightly check",
+            "--priority",
+            "high",
+            "--owner",
+            "worker",
+            "--label",
+            "ops",
+            "--label",
+            "a2a",
+            "--json",
+        ])
+        .unwrap();
+        match p_card.command {
+            Commands::Peer {
+                action:
+                    PeerAction::Card {
+                        peer,
+                        title,
+                        body,
+                        priority,
+                        owner,
+                        labels,
+                        json: true,
+                        ..
+                    },
+            } => {
+                assert_eq!(peer, "peer-alpha");
+                assert_eq!(title, "Run backup");
+                assert_eq!(body.as_deref(), Some("Nightly check"));
+                assert_eq!(priority.as_deref(), Some("high"));
+                assert_eq!(owner.as_deref(), Some("worker"));
+                assert_eq!(labels, vec!["ops", "a2a"]);
+            }
+            other => panic!("expected Peer::Card, got {other:?}"),
+        }
+
+        let p_comment = Cli::try_parse_from([
+            "tau",
+            "peer",
+            "comment",
+            "peer-alpha",
+            "card-12345678",
+            "--body",
+            "All checks green",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            p_comment.command,
+            Commands::Peer {
+                action: PeerAction::Comment { json: true, .. }
+            }
+        ));
+
+        let p_status = Cli::try_parse_from([
+            "tau",
+            "peer",
+            "status",
+            "peer-alpha",
+            "card-12345678",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            p_status.command,
+            Commands::Peer {
+                action: PeerAction::Status { json: true, .. }
+            }
+        ));
+
+        let p_delegate = Cli::try_parse_from([
+            "tau",
+            "peer",
+            "delegate",
+            "peer-alpha",
+            "--prompt",
+            "Run diagnostics",
+            "--profile",
+            "worker",
+            "--notify",
+            "false",
+            "--wait",
+            "--json",
+        ])
+        .unwrap();
+        match p_delegate.command {
+            Commands::Peer {
+                action:
+                    PeerAction::Delegate {
+                        peer,
+                        prompt,
+                        profile,
+                        notify,
+                        wait,
+                        json,
+                        ..
+                    },
+            } => {
+                assert_eq!(peer, "peer-alpha");
+                assert_eq!(prompt, "Run diagnostics");
+                assert_eq!(profile.as_deref(), Some("worker"));
+                assert!(!notify);
+                assert!(wait);
+                assert!(json);
+            }
+            other => panic!("expected Peer::Delegate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_solveit_subcommand_flags() {
+        let cli = Cli::try_parse_from([
+            "tau",
+            "solveit",
+            "--profile",
+            "default",
+            "--task",
+            "register for the example portal",
+            "--url",
+            "https://example.com/register",
+            "--done",
+            "g-recaptcha-response length > 0",
+            "--backend",
+            "agy_claude_sonnet",
+            "--chat-id",
+            "42",
+            "--notify",
+            "false",
+            "--wait",
+            "--token-name",
+            "ops",
+            "--token-env",
+            "TAU_TOKEN",
+        ])
+        .unwrap();
+
+        match cli.command {
+            Commands::Solveit {
+                profile,
+                task,
+                url,
+                done,
+                workspace,
+                backend,
+                chat_id,
+                notify,
+                wait,
+                token_name,
+                token_env,
+            } => {
+                assert_eq!(profile, "default");
+                assert_eq!(task, "register for the example portal");
+                assert_eq!(url.as_deref(), Some("https://example.com/register"));
+                assert_eq!(done.as_deref(), Some("g-recaptcha-response length > 0"));
+                assert_eq!(workspace, None);
+                assert_eq!(backend.as_deref(), Some("agy_claude_sonnet"));
+                assert_eq!(chat_id, Some(42));
+                assert!(!notify);
+                assert!(wait);
+                assert_eq!(token_name.as_deref(), Some("ops"));
+                assert_eq!(token_env.as_deref(), Some("TAU_TOKEN"));
+            }
+            other => panic!("expected Solveit subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_solveit_defaults_and_requires_task() {
+        let cli = Cli::try_parse_from(["tau", "solveit", "--profile", "p", "--task", "t"]).unwrap();
+        match cli.command {
+            Commands::Solveit {
+                url,
+                done,
+                backend,
+                notify,
+                wait,
+                ..
+            } => {
+                assert!(url.is_none() && done.is_none() && backend.is_none());
+                assert!(notify);
+                assert!(!wait);
+            }
+            other => panic!("expected Solveit subcommand, got {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["tau", "solveit", "--profile", "p"]).is_err());
     }
 }

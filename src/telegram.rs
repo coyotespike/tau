@@ -17,6 +17,7 @@ use crate::markdown::{
 
 pub const TELEGRAM_MAX_MESSAGE_CHARS: usize = 4096;
 pub const TELEGRAM_CHUNK_MAX_CHARS: usize = 4000;
+pub const TELEGRAM_MAX_CALLBACK_DATA_BYTES: usize = 64;
 pub const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024; // 20 MiB cap (P1-11)
 pub const INBOX_RETENTION_SECS: u64 = 7 * 86_400;
 
@@ -32,6 +33,8 @@ pub struct TgUpdate {
 #[derive(Debug, Clone, Deserialize)]
 pub struct TgMessage {
     pub message_id: i64,
+    #[serde(default)]
+    pub message_thread_id: Option<i64>,
     #[serde(default)]
     pub from: Option<TgUser>,
     pub chat: TgChat,
@@ -121,6 +124,23 @@ struct TgFileInfo {
     file_size: Option<u64>,
 }
 
+/// Normalize Telegram `message_thread_id`:
+/// In Telegram forum supergroups, the General topic uses `thread_id == 1` (or omitted).
+/// Normalizing `Some(1)` and non-positive values to `None` prevents splitting General topic
+/// sessions and avoids Telegram 400 errors on `message_thread_id=1`.
+pub fn normalize_thread_id(thread_id: Option<i64>) -> Option<i64> {
+    thread_id.filter(|&id| id > 1)
+}
+
+/// Canonical topic-aware session key: `"<chat_id>"` for DMs / General topic,
+/// or `"<chat_id>:topic:<thread_id>"` for isolated forum topics.
+pub fn format_topic_session_key(chat_id: i64, thread_id: Option<i64>) -> String {
+    match normalize_thread_id(thread_id) {
+        Some(tid) => format!("{chat_id}:topic:{tid}"),
+        None => chat_id.to_string(),
+    }
+}
+
 /// Strictly validates private-chat ownership (P1-3):
 /// `chat.type == "private"` AND `from.id ∈ allowed` AND `chat.id ∈ allowed`.
 pub fn is_authorized_private_message(msg: &TgMessage, allowed: &HashSet<i64>) -> bool {
@@ -133,12 +153,52 @@ pub fn is_authorized_private_message(msg: &TgMessage, allowed: &HashSet<i64>) ->
     allowed.contains(&from.id) && allowed.contains(&msg.chat.id)
 }
 
+/// Validates inbound Telegram messages, allowing either authorized private chats OR
+/// explicitly allowlisted forum/supergroup chats when `from.id ∈ allowed_users`.
+pub fn is_authorized_message(
+    msg: &TgMessage,
+    allowed_users: &HashSet<i64>,
+    allowed_group_chats: &[i64],
+) -> bool {
+    if is_authorized_private_message(msg, allowed_users) {
+        return true;
+    }
+    if matches!(msg.chat.chat_type.as_str(), "supergroup" | "group")
+        && allowed_group_chats.contains(&msg.chat.id)
+    {
+        if let Some(ref from) = msg.from {
+            return allowed_users.contains(&from.id);
+        }
+    }
+    false
+}
+
 pub fn is_authorized_callback(cb: &TgCallbackQuery, allowed: &HashSet<i64>) -> bool {
     if !allowed.contains(&cb.from.id) {
         return false;
     }
     match cb.message {
         Some(ref msg) => msg.chat.chat_type == "private" && allowed.contains(&msg.chat.id),
+        None => false,
+    }
+}
+
+pub fn is_authorized_callback_with_groups(
+    cb: &TgCallbackQuery,
+    allowed_users: &HashSet<i64>,
+    allowed_group_chats: &[i64],
+) -> bool {
+    if is_authorized_callback(cb, allowed_users) {
+        return true;
+    }
+    if !allowed_users.contains(&cb.from.id) {
+        return false;
+    }
+    match cb.message {
+        Some(ref msg) => {
+            matches!(msg.chat.chat_type.as_str(), "supergroup" | "group")
+                && allowed_group_chats.contains(&msg.chat.id)
+        }
         None => false,
     }
 }
@@ -296,21 +356,29 @@ impl TelegramClient {
     pub async fn register_commands(&self) -> Result<()> {
         let cmds = json!({
             "commands": [
-                { "command": "new", "description": "Start a fresh agent conversation" },
+                { "command": "new", "description": "Start a fresh conversation (use --flush to save memories)" },
+                { "command": "flush", "description": "Save session memories to workspace notes, then reset" },
                 { "command": "resume", "description": "Attach to an existing session ID" },
+                { "command": "search", "description": "Instant 0-LLM search across notes, turns, and board" },
+                { "command": "memory", "description": "Show memory index stats and file budgets" },
+                { "command": "board", "description": "Instant 0-LLM summary of open Kanban board cards" },
+                { "command": "refine", "description": "Run a manual self-review pass on recent work" },
+                { "command": "learning", "description": "Show self-review status, skills, and recent updates" },
                 { "command": "status", "description": "Show active session, backend, and mode" },
                 { "command": "usage", "description": "Show live quota usage and active cooldowns" },
-                { "command": "model", "description": "View or switch model" },
+                { "command": "model", "description": "Open interactive model, backend & effort picker" },
                 { "command": "effort", "description": "View or switch thinking level" },
                 { "command": "mode", "description": "View or switch approval policy" },
                 { "command": "workspace", "description": "View or switch working directory" },
                 { "command": "bg", "description": "Run a task in a detached background worker" },
                 { "command": "delegate", "description": "Alias for /bg (run task in background)" },
+                { "command": "solveit", "description": "Background Sonnet worker, captcha clicks authorized" },
                 { "command": "jobs", "description": "List active and recent background jobs" },
-                { "command": "steer", "description": "Cancel current turn and send new message" },
+                { "command": "steer", "description": "Steer active turn or background job mid-flight" },
                 { "command": "cancel", "description": "Cancel active turn, job ID, or all" },
                 { "command": "pause", "description": "Pause background dispatch" },
                 { "command": "resume_hub", "description": "Resume background dispatch" },
+                { "command": "update", "description": "Update tau (check | force) with detached restart" },
                 { "command": "help", "description": "Show tau commands" }
             ]
         });
@@ -330,9 +398,102 @@ impl TelegramClient {
     }
 
     pub async fn send_chat_action(&self, chat_id: i64, action: &str) {
-        let _ = self
-            .call::<Value>("sendChatAction", &json!({ "chat_id": chat_id, "action": action }))
-            .await;
+        self.send_chat_action_in_thread(chat_id, action, None).await;
+    }
+
+    pub async fn send_chat_action_in_thread(
+        &self,
+        chat_id: i64,
+        action: &str,
+        thread_id: Option<i64>,
+    ) {
+        let mut body = json!({ "chat_id": chat_id, "action": action });
+        if let Some(tid) = normalize_thread_id(thread_id) {
+            body["message_thread_id"] = json!(tid);
+        }
+        let _ = self.call::<Value>("sendChatAction", &body).await;
+    }
+
+    /// Best-effort non-blocking reaction ack (`setMessageReaction`).
+    /// Uses a short timeout and bypasses `rate_lock` so receipt reactions never delay replies.
+    pub async fn set_message_reaction(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        emoji: &str,
+    ) -> Result<()> {
+        let body = json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "reaction": [{ "type": "emoji", "emoji": emoji }],
+        });
+        let resp = self
+            .http
+            .post(self.endpoint("setMessageReaction"))
+            .timeout(Duration::from_secs(5))
+            .json(&body)
+            .send()
+            .await
+            .context("Telegram HTTP error on setMessageReaction")?;
+        let env: TgEnvelope<Value> = resp
+            .json()
+            .await
+            .context("Telegram invalid JSON on setMessageReaction")?;
+        if env.ok {
+            Ok(())
+        } else {
+            bail!(
+                "Telegram API error on setMessageReaction (code {:?}): {}",
+                env.error_code,
+                env.description.unwrap_or_else(|| "unknown".to_string())
+            )
+        }
+    }
+
+    /// Native DM draft streaming via Bot API 9.3+ `sendMessageDraft`.
+    /// Callers should catch any error (e.g. 400/404 on older servers or non-private chats)
+    /// and automatically fall back to classic `sendMessage` + `editMessageText`.
+    pub async fn send_message_draft(
+        &self,
+        chat_id: i64,
+        draft_id: i64,
+        text: &str,
+        parse_html: bool,
+        thread_id: Option<i64>,
+    ) -> Result<()> {
+        let norm_thread = normalize_thread_id(thread_id);
+        if parse_html {
+            let html = markdown_to_telegram_html(text);
+            if html.chars().count() <= TELEGRAM_MAX_MESSAGE_CHARS {
+                let mut body = json!({
+                    "chat_id": chat_id,
+                    "draft_id": draft_id,
+                    "text": html,
+                    "parse_mode": "HTML",
+                });
+                if let Some(tid) = norm_thread {
+                    body["message_thread_id"] = json!(tid);
+                }
+                match self.call::<Value>("sendMessageDraft", &body).await {
+                    Ok(_) => return Ok(()),
+                    Err(e) if is_telegram_html_fallback_error(&e) => {
+                        warn!(error = %e, "Telegram HTML sendMessageDraft rejected; retrying as plain text");
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        let plain: String = text.chars().take(TELEGRAM_MAX_MESSAGE_CHARS).collect();
+        let mut body = json!({
+            "chat_id": chat_id,
+            "draft_id": draft_id,
+            "text": plain,
+        });
+        if let Some(tid) = norm_thread {
+            body["message_thread_id"] = json!(tid);
+        }
+        let _: Value = self.call("sendMessageDraft", &body).await?;
+        Ok(())
     }
 
     pub async fn send_message(
@@ -342,6 +503,19 @@ impl TelegramClient {
         parse_html: bool,
         reply_to: Option<i64>,
     ) -> Result<TgMessage> {
+        self.send_message_in_thread(chat_id, text, parse_html, reply_to, None)
+            .await
+    }
+
+    pub async fn send_message_in_thread(
+        &self,
+        chat_id: i64,
+        text: &str,
+        parse_html: bool,
+        reply_to: Option<i64>,
+        thread_id: Option<i64>,
+    ) -> Result<TgMessage> {
+        let norm_thread = normalize_thread_id(thread_id);
         if parse_html {
             let html = markdown_to_telegram_html(text);
             if html.chars().count() <= TELEGRAM_MAX_MESSAGE_CHARS {
@@ -353,6 +527,9 @@ impl TelegramClient {
                 });
                 if let Some(r) = reply_to {
                     body["reply_to_message_id"] = json!(r);
+                }
+                if let Some(tid) = norm_thread {
+                    body["message_thread_id"] = json!(tid);
                 }
                 match self.call::<TgMessage>("sendMessage", &body).await {
                     Ok(msg) => return Ok(msg),
@@ -377,6 +554,9 @@ impl TelegramClient {
         if let Some(r) = reply_to {
             body["reply_to_message_id"] = json!(r);
         }
+        if let Some(tid) = norm_thread {
+            body["message_thread_id"] = json!(tid);
+        }
         self.call("sendMessage", &body).await
     }
 
@@ -387,17 +567,51 @@ impl TelegramClient {
         buttons: &[InlineButton],
         reply_to: Option<i64>,
     ) -> Result<TgMessage> {
+        self.send_html_with_keyboard_in_thread(chat_id, html_text, buttons, reply_to, None)
+            .await
+    }
+
+    pub async fn send_html_with_keyboard_in_thread(
+        &self,
+        chat_id: i64,
+        html_text: &str,
+        buttons: &[InlineButton],
+        reply_to: Option<i64>,
+        thread_id: Option<i64>,
+    ) -> Result<TgMessage> {
+        self.send_html_with_keyboard_rows_in_thread(
+            chat_id,
+            html_text,
+            &[buttons.to_vec()],
+            reply_to,
+            thread_id,
+        )
+        .await
+    }
+
+    /// Send a pre-rendered Telegram HTML message with a multi-row inline keyboard.
+    pub async fn send_html_with_keyboard_rows_in_thread(
+        &self,
+        chat_id: i64,
+        html_text: &str,
+        rows: &[Vec<InlineButton>],
+        reply_to: Option<i64>,
+        thread_id: Option<i64>,
+    ) -> Result<TgMessage> {
         let mut body = json!({
             "chat_id": chat_id,
             "text": html_text,
             "parse_mode": "HTML",
             "disable_web_page_preview": true,
             "reply_markup": {
-                "inline_keyboard": [buttons]
+                "inline_keyboard": rows
             }
         });
         if let Some(r) = reply_to {
             body["reply_to_message_id"] = json!(r);
+        }
+        if let Some(tid) = normalize_thread_id(thread_id) {
+            body["message_thread_id"] = json!(tid);
         }
         self.call("sendMessage", &body).await
     }
@@ -497,6 +711,48 @@ impl TelegramClient {
         }
     }
 
+    /// Edit a message in-place with pre-rendered Telegram HTML and a multi-row inline keyboard.
+    pub async fn edit_raw_html_with_keyboard_rows(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        html_text: &str,
+        rows: &[Vec<InlineButton>],
+    ) -> Result<()> {
+        let body = json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": html_text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": true,
+            "reply_markup": {
+                "inline_keyboard": rows
+            }
+        });
+        match self.call::<Value>("editMessageText", &body).await {
+            Ok(_) => Ok(()),
+            Err(e) if is_message_not_modified(&e) => Ok(()),
+            Err(e) if is_telegram_html_fallback_error(&e) => {
+                warn!(error = %e, "Telegram raw HTML editMessageText (with keyboard) rejected; retrying as plain text");
+                let plain_body = json!({
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "text": html_text.chars().take(TELEGRAM_MAX_MESSAGE_CHARS).collect::<String>(),
+                    "disable_web_page_preview": true,
+                    "reply_markup": {
+                        "inline_keyboard": rows
+                    }
+                });
+                match self.call::<Value>("editMessageText", &plain_body).await {
+                    Ok(_) => Ok(()),
+                    Err(err) if is_message_not_modified(&err) => Ok(()),
+                    Err(err) => Err(err),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub async fn answer_callback_query(&self, callback_query_id: &str, text: Option<&str>) {
         let mut body = json!({ "callback_query_id": callback_query_id });
         if let Some(t) = text {
@@ -512,6 +768,18 @@ impl TelegramClient {
         edit_first: Option<i64>,
         reply_to: Option<i64>,
     ) -> Result<()> {
+        self.send_long_message_in_thread(chat_id, text, edit_first, reply_to, None)
+            .await
+    }
+
+    pub async fn send_long_message_in_thread(
+        &self,
+        chat_id: i64,
+        text: &str,
+        edit_first: Option<i64>,
+        reply_to: Option<i64>,
+        thread_id: Option<i64>,
+    ) -> Result<()> {
         let chunks = split_markdown_for_telegram_html(text, TELEGRAM_MAX_MESSAGE_CHARS);
         for (idx, chunk) in chunks.iter().enumerate() {
             if idx == 0 {
@@ -521,8 +789,14 @@ impl TelegramClient {
                     }
                 }
             }
-            self.send_message(chat_id, chunk, true, if idx == 0 { reply_to } else { None })
-                .await?;
+            self.send_message_in_thread(
+                chat_id,
+                chunk,
+                true,
+                if idx == 0 { reply_to } else { None },
+                thread_id,
+            )
+            .await?;
         }
         Ok(())
     }

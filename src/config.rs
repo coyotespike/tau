@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TauConfig {
@@ -16,6 +16,136 @@ pub struct TauConfig {
     pub profiles: BTreeMap<String, ProfileConfig>,
     #[serde(default)]
     pub kanban: Option<KanbanConfig>,
+    #[serde(default)]
+    pub memory: MemoryConfig,
+    #[serde(default)]
+    pub browser: Option<BrowserConfig>,
+    #[serde(default)]
+    pub peers: BTreeMap<String, PeerConfig>,
+}
+
+/// Remote peer `tau` hub configuration for A2A peer comms (`tau peer`).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PeerConfig {
+    pub url: String,
+    pub token_env: String,
+    #[serde(default)]
+    pub default_profile: Option<String>,
+    #[serde(default = "default_peer_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct BrowserConfig {
+    #[serde(default)]
+    pub cdp_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MemoryConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub db_path: Option<String>,
+    #[serde(default = "default_memory_decay_days")]
+    pub decay_half_life_days: f64,
+    #[serde(default)]
+    pub embeddings: MemoryEmbeddingsConfig,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            db_path: None,
+            decay_half_life_days: default_memory_decay_days(),
+            embeddings: MemoryEmbeddingsConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MemoryEmbeddingsConfig {
+    #[serde(default = "default_embeddings_provider")]
+    pub provider: String,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+impl Default for MemoryEmbeddingsConfig {
+    fn default() -> Self {
+        Self {
+            provider: default_embeddings_provider(),
+            endpoint: None,
+            model: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ProfileMemoryConfig {
+    #[serde(default)]
+    pub flush_on_idle_reset: Option<bool>,
+    #[serde(default = "default_flush_min_turns")]
+    pub flush_min_turns: u32,
+}
+
+impl Default for ProfileMemoryConfig {
+    fn default() -> Self {
+        Self {
+            flush_on_idle_reset: None,
+            flush_min_turns: default_flush_min_turns(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewNotificationMode {
+    Off,
+    #[default]
+    Concise,
+    Verbose,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ProfileSelfReviewConfig {
+    pub enabled: bool,
+    pub backend: Option<String>,
+    pub memory_turn_interval: u32,
+    pub skill_tool_interval: u32,
+    pub review_on_complex_job: bool,
+    pub complex_job_min_tools: u32,
+    pub idle_settle_secs: u64,
+    pub cooldown_secs: u64,
+    pub max_review_timeout_secs: u64,
+    pub notifications: ReviewNotificationMode,
+    pub notify_on_normal_turns: bool,
+    pub protect_agents_md: bool,
+    pub keep_snapshots: usize,
+}
+
+impl Default for ProfileSelfReviewConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            backend: None,
+            memory_turn_interval: 10,
+            skill_tool_interval: 15,
+            review_on_complex_job: true,
+            complex_job_min_tools: 8,
+            idle_settle_secs: 30,
+            cooldown_secs: 600,
+            max_review_timeout_secs: 180,
+            notifications: ReviewNotificationMode::Concise,
+            notify_on_normal_turns: true,
+            protect_agents_md: true,
+            keep_snapshots: 20,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -76,6 +206,10 @@ pub struct HubConfig {
     pub max_background_workers: usize,
     #[serde(default)]
     pub update_repo: Option<String>,
+    /// Local tau source checkout used by the Telegram `/update` command (from-source build).
+    /// Takes precedence over `update_repo` for `/update`.
+    #[serde(default)]
+    pub update_source: Option<String>,
     #[serde(default)]
     pub service_name: Option<String>,
     #[serde(default)]
@@ -105,16 +239,42 @@ pub struct HttpConfig {
     pub tokens: Vec<HttpTokenConfig>,
 }
 
+pub const VALID_HTTP_TOKEN_TARGETS: &[&str] = &[
+    "active_chat",
+    "isolated",
+    "delegate",
+    "board",
+    "board_write",
+    "board_read",
+];
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct HttpTokenConfig {
     pub name: String,
     pub token_env: String,
+    #[serde(default)]
     pub profiles: Vec<String>,
     pub targets: Vec<String>,
     #[serde(default)]
     pub allow_quiet_hours_override: bool,
     #[serde(default)]
     pub side_effectful: bool,
+}
+
+impl HttpTokenConfig {
+    /// Returns true if this token is scoped to create or comment on Stigmergy board cards.
+    pub fn allows_board_write(&self) -> bool {
+        self.targets
+            .iter()
+            .any(|t| matches!(t.as_str(), "board" | "board_write"))
+    }
+
+    /// Returns true if this token is scoped to read Stigmergy board cards.
+    pub fn allows_board_read(&self) -> bool {
+        self.targets
+            .iter()
+            .any(|t| matches!(t.as_str(), "board" | "board_write" | "board_read"))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -214,6 +374,10 @@ pub struct ProfileConfig {
     pub primary_backend: String,
     #[serde(default)]
     pub worker_backend: Option<String>,
+    /// Backend for `tau solveit` / `/solveit` jobs (default: first backend whose name contains
+    /// "sonnet", else `worker_backend`; see `solveit::default_solveit_backend`).
+    #[serde(default)]
+    pub solveit_backend: Option<String>,
     #[serde(default)]
     pub fallback_backends: Vec<String>,
     #[serde(default)]
@@ -238,9 +402,40 @@ pub struct ProfileConfig {
     pub telegram: Option<TelegramProfileConfig>,
     #[serde(default)]
     pub permissions: Option<AgyPermissionsConfig>,
+    #[serde(default)]
+    pub memory: Option<ProfileMemoryConfig>,
+    #[serde(default)]
+    pub self_review: ProfileSelfReviewConfig,
 }
 
 impl ProfileConfig {
+    /// Resolve the backend used for autonomous self-review turns:
+    /// `self_review.backend` -> `worker_backend` -> `primary_backend`.
+    pub fn effective_self_review_backend(&self) -> String {
+        self.self_review
+            .backend
+            .clone()
+            .or_else(|| self.worker_backend.clone())
+            .unwrap_or_else(|| self.primary_backend.clone())
+    }
+    /// Whether idle-reset memory flush is active for this profile.
+    /// Defaults to `true` when `idle_reset_minutes > 0`.
+    pub fn effective_flush_on_idle_reset(&self) -> bool {
+        if let Some(explicit) = self.memory.as_ref().and_then(|m| m.flush_on_idle_reset) {
+            explicit
+        } else {
+            self.idle_reset_minutes > 0
+        }
+    }
+
+    /// Minimum completed session turns required before idle-reset flush triggers (default: 4).
+    pub fn effective_flush_min_turns(&self) -> u32 {
+        self.memory
+            .as_ref()
+            .map(|m| m.flush_min_turns)
+            .unwrap_or_else(default_flush_min_turns)
+    }
+
     /// Resolve effective `AllowAlwaysMode` for this profile (optionally considering its backend's
     /// managed permission mode).
     ///
@@ -282,6 +477,25 @@ pub struct TelegramProfileConfig {
     pub edit_interval_ms: u64,
     #[serde(default)]
     pub default_chat_id: Option<i64>,
+    #[serde(default = "default_ack_reaction")]
+    pub ack_reaction: Option<String>,
+    #[serde(default)]
+    pub use_draft_streaming: bool,
+    #[serde(default)]
+    pub allowed_group_chat_ids: Vec<i64>,
+}
+
+impl TelegramProfileConfig {
+    /// Returns the active reaction emoji for receipt acks, or `None` when disabled
+    /// (empty string, `"none"`, `"off"`, or omitted/null).
+    pub fn effective_ack_reaction(&self) -> Option<&str> {
+        self.ack_reaction
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty() && !s.eq_ignore_ascii_case("none") && !s.eq_ignore_ascii_case("off")
+            })
+    }
 }
 
 /// Validated, path-expanded runtime configuration with gateway secrets isolated in memory.
@@ -289,6 +503,7 @@ pub struct TelegramProfileConfig {
 pub struct ResolvedConfig {
     pub raw: TauConfig,
     pub state_db_path: PathBuf,
+    pub memory_db_path: PathBuf,
     pub allowed_users: HashSet<i64>,
     pub forbidden_prefixes: Vec<PathBuf>,
     pub gateway_secrets: HashMap<String, String>,
@@ -304,7 +519,7 @@ impl ResolvedConfig {
         Self::from_raw(raw)
     }
 
-    pub fn from_raw(raw: TauConfig) -> Result<Self> {
+    pub fn from_raw(mut raw: TauConfig) -> Result<Self> {
         if raw.security.allowed_telegram_user_ids.is_empty() {
             bail!("security.allowed_telegram_user_ids must not be empty");
         }
@@ -312,6 +527,56 @@ impl ResolvedConfig {
         let state_db_path = expand_tilde_str(&raw.hub.state_db)?;
         if !state_db_path.is_absolute() {
             bail!("hub.state_db must be an absolute path (got {})", raw.hub.state_db);
+        }
+
+        let memory_db_path = match raw.memory.db_path.as_deref() {
+            Some(p) if !p.trim().is_empty() => {
+                let expanded = expand_tilde_str(p.trim())?;
+                if !expanded.is_absolute() {
+                    bail!("memory.db_path must be an absolute path (got {})", p);
+                }
+                expanded
+            }
+            _ => state_db_path.with_file_name("memory.sqlite"),
+        };
+
+        let emb_provider = raw.memory.embeddings.provider.trim().to_ascii_lowercase();
+        match emb_provider.as_str() {
+            "none" | "" => {}
+            "ollama" | "openai_compatible" => {
+                let ep = raw
+                    .memory
+                    .embeddings
+                    .endpoint
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !ep.starts_with("http://") && !ep.starts_with("https://") {
+                    bail!(
+                        "memory.embeddings.endpoint must start with http:// or https:// when provider='{}'",
+                        emb_provider
+                    );
+                }
+                let model = raw
+                    .memory
+                    .embeddings
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("");
+                if model.is_empty() {
+                    bail!(
+                        "memory.embeddings.model must be non-empty when provider='{}'",
+                        emb_provider
+                    );
+                }
+            }
+            other => {
+                bail!(
+                    "memory.embeddings.provider '{}' is unsupported (expected none | ollama | openai_compatible)",
+                    other
+                );
+            }
         }
 
         let mut forbidden_prefixes = Vec::new();
@@ -375,6 +640,24 @@ impl ResolvedConfig {
                     );
                 }
             }
+            if let Some(ref rb) = p.self_review.backend {
+                if !raw.backends.contains_key(rb) {
+                    bail!(
+                        "profile '{}' references unknown self_review.backend '{}'",
+                        name,
+                        rb
+                    );
+                }
+            }
+            if let Some(ref sb) = p.solveit_backend {
+                if !raw.backends.contains_key(sb) {
+                    bail!(
+                        "profile '{}' references unknown solveit_backend '{}'",
+                        name,
+                        sb
+                    );
+                }
+            }
             for fb in &p.fallback_backends {
                 if !raw.backends.contains_key(fb) {
                     bail!(
@@ -424,20 +707,79 @@ impl ResolvedConfig {
             }
         }
 
-        // Validate Kanban board backend paths if enabled
+        // Validate optional [browser] CDP URL
+        if let Some(ref br) = raw.browser {
+            if let Some(ref cdp) = br.cdp_url {
+                let trimmed = cdp.trim();
+                if !trimmed.is_empty()
+                    && !trimmed.starts_with("http://")
+                    && !trimmed.starts_with("https://")
+                {
+                    bail!(
+                        "browser.cdp_url must start with http:// or https:// (got '{}')",
+                        cdp
+                    );
+                }
+            }
+        }
+
+        // Validate optional [http] token target scopes
+        if let Some(ref http) = raw.http {
+            for tok in &http.tokens {
+                for target in &tok.targets {
+                    if !VALID_HTTP_TOKEN_TARGETS.contains(&target.as_str()) {
+                        bail!(
+                            "http.tokens '{}' contains unsupported target '{}' (expected one of {})",
+                            tok.name,
+                            target,
+                            VALID_HTTP_TOKEN_TARGETS.join("|")
+                        );
+                    }
+                }
+            }
+        }
+
+        // Validate and normalize optional [peers.*] entries
+        for (peer_name, peer) in &mut raw.peers {
+            if peer_name.trim().is_empty()
+                || !peer_name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            {
+                bail!(
+                    "peer name '{}' is invalid (expected [A-Za-z0-9._-]+)",
+                    peer_name
+                );
+            }
+            peer.url = crate::peer::normalize_peer_url(&peer.url)
+                .with_context(|| format!("invalid peers.{peer_name}.url"))?;
+            let env_name = peer.token_env.trim();
+            if !is_valid_env_var_name(env_name) {
+                bail!(
+                    "peers.{peer_name}.token_env '{}' must be a valid environment variable name (NEVER inline a plaintext secret in config.toml)",
+                    peer.token_env
+                );
+            }
+            peer.token_env = env_name.to_string();
+            if peer.timeout_secs == 0 {
+                bail!("peers.{peer_name}.timeout_secs must be >= 1");
+            }
+        }
+
+        // Validate Kanban board backend paths if configured
         if let Some(ref kb) = raw.kanban {
+            if let Some(ref db_str) = kb.board_db {
+                let db_path = expand_tilde_str(db_str)?;
+                if !db_path.is_absolute() {
+                    bail!(
+                        "kanban.board_db must be an absolute path (got '{}')",
+                        db_str
+                    );
+                }
+            }
             if kb.mode != KanbanMode::Off {
                 if kb.board_db.is_none() && kb.board_cli.is_none() {
                     bail!("kanban requires at least one of kanban.board_db or kanban.board_cli when mode != off");
-                }
-                if let Some(ref db_str) = kb.board_db {
-                    let db_path = expand_tilde_str(db_str)?;
-                    if !db_path.is_absolute() {
-                        bail!(
-                            "kanban.board_db must be an absolute path (got '{}')",
-                            db_str
-                        );
-                    }
                 }
                 if let Some(ref cli_str) = kb.board_cli {
                     let cli_path = expand_tilde_str(cli_str)?;
@@ -455,6 +797,7 @@ impl ResolvedConfig {
         let resolved = Self {
             raw,
             state_db_path,
+            memory_db_path,
             allowed_users,
             forbidden_prefixes,
             gateway_secrets,
@@ -479,6 +822,48 @@ impl ResolvedConfig {
                 tg.token_env
             )
         })
+    }
+
+    /// Look up a configured peer by name.
+    pub fn peer(&self, peer_name: &str) -> Result<&PeerConfig> {
+        self.raw.peers.get(peer_name).with_context(|| {
+            if self.raw.peers.is_empty() {
+                format!("unknown peer '{peer_name}' (no [peers.*] configured in config.toml)")
+            } else {
+                let names: Vec<&str> = self.raw.peers.keys().map(String::as_str).collect();
+                format!(
+                    "unknown peer '{peer_name}' (configured peers: {})",
+                    names.join(", ")
+                )
+            }
+        })
+    }
+
+    /// Resolve a peer's Bearer token from `gateway_secrets_file` or process env, if present.
+    pub fn peer_token_opt(&self, peer_name: &str) -> Option<String> {
+        let peer = self.raw.peers.get(peer_name)?;
+        resolve_gateway_secret(&peer.token_env, &self.gateway_secrets)
+    }
+
+    /// Check whether a peer's configured `token_env` is present and non-empty (without returning the secret).
+    pub fn has_peer_token(&self, peer: &PeerConfig) -> bool {
+        resolve_gateway_secret(&peer.token_env, &self.gateway_secrets).is_some()
+    }
+
+    /// Resolve the effective `board.sqlite` path for this hub (`kanban.board_db` if configured,
+    /// otherwise sibling `board.sqlite` beside `hub.state_db`).
+    pub fn resolve_board_db_path(&self) -> Result<PathBuf> {
+        if let Some(p) = self
+            .raw
+            .kanban
+            .as_ref()
+            .and_then(|k| k.board_db.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return expand_tilde_str(p);
+        }
+        Ok(self.state_db_path.with_file_name("board.sqlite"))
     }
 
     /// Construct the clean, explicit child environment for a (profile, backend) pair.
@@ -725,6 +1110,32 @@ fn default_kanban_owner_label() -> String {
 }
 fn default_quarantine_label() -> String {
     "needs-approval".to_string()
+}
+fn default_memory_decay_days() -> f64 {
+    30.0
+}
+fn default_embeddings_provider() -> String {
+    "none".to_string()
+}
+fn default_flush_min_turns() -> u32 {
+    4
+}
+fn default_ack_reaction() -> Option<String> {
+    Some("👀".to_string())
+}
+fn default_peer_timeout_secs() -> u64 {
+    15
+}
+
+fn is_valid_env_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 #[cfg(test)]

@@ -336,7 +336,9 @@ async fn torture_backpressure_slow_consumer_and_128kib_stderr_burst() {
         .expect("timed out waiting for control event under backpressure")
     {
         match ev {
-            ControlEvent::ToolActivitySeen => {}
+            ControlEvent::ToolActivitySeen
+            | ControlEvent::ToolCallCounted
+            | ControlEvent::ToolLabelObserved { .. } => {}
             ControlEvent::PermissionRequest {
                 process_epoch,
                 request_id,
@@ -1162,6 +1164,7 @@ async fn benchmark_acp_warm_turn_and_db_latency_gate() {
         effort_override: Some("high".into()),
         approval_policy_override: None,
         last_activity_at: now,
+        turn_count: 0,
     })
     .await
     .unwrap();
@@ -2354,6 +2357,7 @@ impl MockTelegramHarness {
 fn make_tg_msg(chat_id: i64, message_id: i64, text: &str) -> TgMessage {
     TgMessage {
         message_id,
+        message_thread_id: None,
         from: Some(TgUser {
             id: chat_id,
             username: Some("tester".to_string()),
@@ -3059,5 +3063,149 @@ async fn http_delegate_endpoint_scoping_and_context_bridge() {
 
     acp.shutdown().await;
     http_srv.abort();
+    tg.handle.abort();
+}
+
+#[tokio::test]
+async fn background_job_delivers_full_markdown_report_to_telegram_without_local_path() {
+    let tmp = TempDir::new().unwrap();
+    let tg = MockTelegramHarness::start("antigravity").await;
+    let (runner, acp, db, ws) = build_delegation_test_runner(&tmp, Arc::clone(&tg.client), 2, 30);
+
+    // 1. Multi-section Markdown report > 4,500 chars (< 12,000 chars): must be delivered IN FULL
+    // across multiple Telegram HTML chunks with ZERO local `.tau-jobs` path references.
+    let mut long_report = String::from("Audit results:\n\n## Report Summary\n\n- **Status:** green\n\n");
+    for i in 0..80 {
+        long_report.push_str(&format!(
+            "- Finding #{i}: verified subsystem health and latency metrics cleanly.\n"
+        ));
+    }
+    long_report.push_str("\nFINAL_MOBILE_REPORT_END_SENTINEL");
+    assert!(long_report.chars().count() > 4_500);
+    assert!(long_report.chars().count() < 11_000);
+
+    runner
+        .handle_telegram_message(make_tg_msg(123456789, 101, &format!("/bg {long_report}")))
+        .await;
+
+    let dl = Instant::now() + Duration::from_secs(10);
+    let job1 = loop {
+        let jobs = db
+            .list_background_jobs(Some("antigravity".into()), Some(123456789), 10)
+            .await
+            .unwrap();
+        if let Some(j) = jobs.first() {
+            if j.status == "completed" {
+                break j.clone();
+            }
+        }
+        assert!(Instant::now() < dl, "full-report background job did not complete");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+
+    assert!(job1.delivered_to_chat, "job1 must be marked delivered_to_chat");
+    let rp1 = job1.result_path.as_deref().expect("job1 must write .tau-jobs file");
+    assert!(rp1.starts_with(&ws.join(".tau-jobs").display().to_string()));
+    let file_body1 = std::fs::read_to_string(rp1).unwrap();
+    assert!(file_body1.contains("FINAL_MOBILE_REPORT_END_SENTINEL"));
+
+    let sent_after_job1: Vec<String> = tg
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|m| !m.text.contains("Use <code>/jobs</code>"))
+        .map(|m| m.text.clone())
+        .collect();
+    assert!(
+        sent_after_job1.len() >= 2,
+        "~5.5k Markdown report must split cleanly across >= 2 Telegram messages; got {}",
+        sent_after_job1.len()
+    );
+    let joined1 = sent_after_job1.join("\n");
+    assert!(
+        joined1.contains("<b>Report Summary</b>"),
+        "Telegram delivery must render Markdown headings to HTML; got:\n{joined1}"
+    );
+    assert!(
+        joined1.contains("<b>Status:</b> green"),
+        "Telegram delivery must render Markdown bold to HTML; got:\n{joined1}"
+    );
+    assert!(
+        joined1.contains("FINAL_MOBILE_REPORT_END_SENTINEL"),
+        "Telegram delivery must include the full report through the final sentinel"
+    );
+    assert!(
+        !joined1.contains(".tau-jobs"),
+        "Telegram completion message must NEVER point mobile users to local .tau-jobs paths; got:\n{joined1}"
+    );
+    assert!(
+        !joined1.contains("Output:"),
+        "Telegram completion message must NOT include an Output: local path section; got:\n{joined1}"
+    );
+
+    // 2. Massive output (> 12,000 chars): full output still saved to disk, while Telegram
+    // receives <= 3 clean chunks with a truncation note and zero local file paths.
+    tg.sent.lock().unwrap().clear();
+    let mut massive_report = String::new();
+    for i in 0..320 {
+        massive_report.push_str(&format!(
+            "Section {i}: detailed diagnostic telemetry payload for mobile truncation testing.\n\n"
+        ));
+    }
+    massive_report.push_str("MASSIVE_DISK_ONLY_TAIL_MARKER");
+    assert!(massive_report.chars().count() > 20_000);
+
+    runner
+        .handle_telegram_message(make_tg_msg(123456789, 102, &format!("/bg {massive_report}")))
+        .await;
+
+    let dl2 = Instant::now() + Duration::from_secs(10);
+    let job2 = loop {
+        let jobs = db
+            .list_background_jobs(Some("antigravity".into()), Some(123456789), 10)
+            .await
+            .unwrap();
+        if let Some(j) = jobs.iter().find(|j| j.job_id != job1.job_id) {
+            if j.status == "completed" {
+                break j.clone();
+            }
+        }
+        assert!(Instant::now() < dl2, "massive background job did not complete");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+
+    assert!(job2.delivered_to_chat, "job2 must be marked delivered_to_chat");
+    let rp2 = job2.result_path.as_deref().expect("job2 must write .tau-jobs file");
+    let file_body2 = std::fs::read_to_string(rp2).unwrap();
+    assert!(
+        file_body2.contains("MASSIVE_DISK_ONLY_TAIL_MARKER"),
+        "full massive output must still be saved to disk for context bridge & auditing"
+    );
+
+    let sent_after_job2: Vec<String> = tg
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|m| !m.text.contains("Use <code>/jobs</code>"))
+        .map(|m| m.text.clone())
+        .collect();
+    assert!(
+        !sent_after_job2.is_empty() && sent_after_job2.len() <= 3,
+        "massive output must be capped cleanly to <= 3 Telegram chunks; got {}",
+        sent_after_job2.len()
+    );
+    let joined2 = sent_after_job2.join("\n");
+    assert!(
+        joined2.contains("output truncated"),
+        "massive capped output must include a clear truncation note; got:\n{joined2}"
+    );
+    assert!(
+        !joined2.contains(".tau-jobs"),
+        "capped Telegram output must NEVER expose local .tau-jobs paths; got:\n{joined2}"
+    );
+
+    acp.shutdown().await;
     tg.handle.abort();
 }
