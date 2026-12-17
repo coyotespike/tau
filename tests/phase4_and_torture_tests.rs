@@ -2159,6 +2159,10 @@ default_chat_id = 123456789
     assert_eq!(store.show("CARD-CHILD").unwrap().status, "done");
     assert!(store.is_owner_tree_complete("CARD-PARENT").unwrap());
     assert!(store.is_owner_tree_complete("CARD-CHILD").unwrap());
+    let defer_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < defer_deadline && count_deferred("%CARD-CHILD%") < 1 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(
         count_deferred("%CARD-CHILD%"),
         1,
