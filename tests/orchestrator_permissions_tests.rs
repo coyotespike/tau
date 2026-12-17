@@ -297,6 +297,98 @@ for raw in sys.stdin:
             resp = json.loads(resp_line)
             perm_outcome = resp.get("result", {}).get("outcome")
             record({"event": "perm_response", "case": "injection", "outcome": perm_outcome})
+        elif "TRIGGER_PERM_EMPTY_TURN_RECOVER" in prompt_text:
+            send({
+                "jsonrpc": "2.0",
+                "id": "perm-empty-recover",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": sid,
+                    "toolCall": {
+                        "toolCallId": "tc-empty-recover",
+                        "name": "run_command",
+                        "kind": "execute",
+                        "title": "tau delegate double-quoted backticks",
+                        "rawInput": {
+                            "BypassSandbox": True,
+                            "CommandLine": "tau delegate --profile orch --prompt \"check `src/session.rs`\""
+                        }
+                    },
+                    "options": [
+                        {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                        {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+                    ]
+                }
+            })
+            resp_line = sys.stdin.readline()
+            resp = json.loads(resp_line)
+            perm_outcome = resp.get("result", {}).get("outcome")
+            record({"event": "perm_response", "case": "empty_turn_recover_initial", "outcome": perm_outcome})
+            # End turn 1 with empty output right after denial so tau triggers 1 silent recovery turn
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+            continue
+        elif "[System recovery:" in prompt_text and "inside double quotes" in prompt_text:
+            # Recovery turn retries cleanly using POSIX single quotes with literal metacharacters!
+            send({
+                "jsonrpc": "2.0",
+                "id": "perm-recovered-single-quote",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": sid,
+                    "toolCall": {
+                        "toolCallId": "tc-recovered-sq",
+                        "name": "run_command",
+                        "kind": "execute",
+                        "title": "tau delegate single-quoted",
+                        "rawInput": {
+                            "BypassSandbox": True,
+                            "CommandLine": "tau delegate --profile orch --prompt 'check `src/session.rs` | grep <ok>; $(literal)'"
+                        }
+                    },
+                    "options": [
+                        {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                        {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+                    ]
+                }
+            })
+            resp_line = sys.stdin.readline()
+            resp = json.loads(resp_line)
+            perm_outcome = resp.get("result", {}).get("outcome")
+            record({"event": "perm_response", "case": "recovered_single_quote", "outcome": perm_outcome})
+            reply = f"RECOVERED_CLEANLY perm={perm_outcome}"
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": reply}
+                    }
+                }
+            })
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+            continue
+        elif "[System recovery:" in prompt_text and "non-allowlisted command 'ls'" in prompt_text:
+            # Simulate a model that STILL ends empty even on the 1 automatic recovery turn
+            record({"event": "recovery_still_empty"})
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+            continue
+        elif "TRIGGER_QUOTA_BANNER" in prompt_text and os.environ.get("MOCK_ACP_EMIT_QUOTA_BANNER") == "1":
+            banner = "5-hour third-party usage limit reached. Resets in 3m. Switch to Gemini models or wait for your limit to reset."
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": banner}
+                    }
+                }
+            })
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+            continue
         elif "TRIGGER_PERM_EMPTY_TURN" in prompt_text:
             send({
                 "jsonrpc": "2.0",
@@ -959,5 +1051,283 @@ ack_reaction = "none"
             "policy_orchestrator_deny",
             "policy_orchestrator_deny",
         ]
+    );
+}
+
+#[tokio::test]
+async fn orchestrator_silent_recovery_on_empty_turn_after_denial_delivers_clean_reply_without_warning()
+{
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    let state_db = tmp.path().join("state/tau.sqlite");
+    let log_path = tmp.path().join("mock_acp_recovery.jsonl");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(state_db.parent().unwrap()).unwrap();
+
+    let script = write_recording_mock_acp(tmp.path());
+    let python = which_python3();
+
+    let cfg_toml = format!(
+        r#"
+[hub]
+name = "orch-recovery-test"
+state_db = {:?}
+max_warm_processes = 4
+
+[security]
+allowed_telegram_user_ids = [42]
+
+[backends.agy]
+kind = "acp"
+command = {:?}
+args = [{:?}, "acp", "--stdio"]
+allowed_origins = ["telegram", "delegate"]
+[backends.agy.env]
+MOCK_ACP_LOG = {:?}
+
+[profiles.orch]
+enabled = true
+workspace = {:?}
+primary_backend = "agy"
+approval_policy = "telegram_interactive"
+[profiles.orch.permissions]
+mode = "orchestrator"
+[profiles.orch.telegram]
+token_env = "DUMMY_TOKEN"
+stream_edits = false
+default_chat_id = 42
+ack_reaction = "none"
+"#,
+        state_db.display().to_string(),
+        python,
+        script.display().to_string(),
+        log_path.display().to_string(),
+        ws.display().to_string(),
+    );
+
+    let raw: TauConfig = toml::from_str(&cfg_toml).unwrap();
+    let resolved = Arc::new(ResolvedConfig::from_raw(raw).unwrap());
+    let db = Db::open(&resolved.state_db_path).unwrap();
+    let job_mgr = Arc::new(JobManager::new(db.clone(), 2));
+    let tg = MockTelegramHarness::start("orch").await;
+
+    let mut backends: HashMap<String, Arc<dyn AgentBackend>> = HashMap::new();
+    let acp_backend = Arc::new(AcpBackend::new(
+        "agy".to_string(),
+        resolved.raw.backends["agy"].clone(),
+        4,
+    ));
+    backends.insert("agy".to_string(), acp_backend);
+
+    let runner = ProfileRunner::new_with_jobs(
+        "orch".to_string(),
+        resolved.raw.profiles["orch"].clone(),
+        Arc::clone(&resolved),
+        db.clone(),
+        Arc::new(backends),
+        Some(Arc::clone(&tg.client)),
+        Arc::clone(&job_mgr),
+    );
+
+    let msg = TgMessage {
+        message_id: 50,
+        message_thread_id: None,
+        from: Some(TgUser {
+            id: 42,
+            username: Some("owner".to_string()),
+        }),
+        chat: TgChat {
+            id: 42,
+            chat_type: "private".to_string(),
+        },
+        text: Some("TRIGGER_PERM_EMPTY_TURN_RECOVER".to_string()),
+        caption: None,
+        photo: None,
+        document: None,
+        voice: None,
+    };
+
+    runner.handle_telegram_message(msg).await;
+    let reply = tg
+        .wait_for_sent("RECOVERED_CLEANLY", Duration::from_secs(10))
+        .await;
+    assert!(
+        reply.contains("'optionId': 'allow'"),
+        "single-quoted retry on recovery turn must be auto-approved; got: {reply}"
+    );
+
+    // ZERO warning banner or empty-turn notice sent to Telegram!
+    {
+        let sent = tg.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1, "expected only the recovered reply; sent={sent:?}");
+        assert!(
+            !sent.iter().any(|m| m.contains("Orchestrator mode auto-denied")),
+            "must NOT send warning banner when silent recovery succeeds; sent={sent:?}"
+        );
+    }
+
+    // Verify exactly 2 prompts ran on the same warm ACP spawn (initial + 1 recovery)
+    let raw_events = std::fs::read_to_string(&log_path).unwrap();
+    let events: Vec<Value> = raw_events
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let spawns = events.iter().filter(|e| e["event"] == "spawn").count();
+    assert_eq!(spawns, 1, "recovery must reuse the same warm ACP session");
+    let prompts: Vec<&str> = events
+        .iter()
+        .filter(|e| e["event"] == "prompt")
+        .filter_map(|e| e["text"].as_str())
+        .collect();
+    assert_eq!(prompts.len(), 2, "expected initial prompt + 1 recovery prompt: {prompts:?}");
+    assert!(prompts[1].contains("[System recovery:"));
+    assert!(prompts[1].contains("inside double quotes"));
+    assert!(prompts[1].contains("tau delegate --profile orch --prompt '...'"));
+}
+
+#[tokio::test]
+async fn plain_text_agy_third_party_quota_banner_triggers_cooldown_and_automatic_failover() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    let state_db = tmp.path().join("state/tau.sqlite");
+    let log_primary = tmp.path().join("primary_quota.jsonl");
+    let log_fallback = tmp.path().join("fallback_ok.jsonl");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(state_db.parent().unwrap()).unwrap();
+
+    let script = write_recording_mock_acp(tmp.path());
+    let python = which_python3();
+
+    let cfg_toml = format!(
+        r#"
+[hub]
+name = "quota-failover-test"
+state_db = {:?}
+max_warm_processes = 4
+
+[security]
+allowed_telegram_user_ids = [42]
+
+[backends.agy_claude]
+kind = "acp"
+command = {:?}
+args = [{:?}, "acp", "--stdio"]
+cooldown_secs_on_rate_limit = 600
+allowed_origins = ["telegram"]
+[backends.agy_claude.env]
+MOCK_ACP_LOG = {:?}
+MOCK_ACP_EMIT_QUOTA_BANNER = "1"
+
+[backends.agy_gemini]
+kind = "acp"
+command = {:?}
+args = [{:?}, "acp", "--stdio"]
+cooldown_secs_on_rate_limit = 600
+allowed_origins = ["telegram"]
+[backends.agy_gemini.env]
+MOCK_ACP_LOG = {:?}
+
+[profiles.dev]
+enabled = true
+workspace = {:?}
+primary_backend = "agy_claude"
+fallback_backends = ["agy_gemini"]
+[profiles.dev.telegram]
+token_env = "DUMMY_TOKEN"
+stream_edits = false
+default_chat_id = 42
+ack_reaction = "none"
+"#,
+        state_db.display().to_string(),
+        python,
+        script.display().to_string(),
+        log_primary.display().to_string(),
+        python,
+        script.display().to_string(),
+        log_fallback.display().to_string(),
+        ws.display().to_string(),
+    );
+
+    let raw: TauConfig = toml::from_str(&cfg_toml).unwrap();
+    let resolved = Arc::new(ResolvedConfig::from_raw(raw).unwrap());
+    let db = Db::open(&resolved.state_db_path).unwrap();
+    let job_mgr = Arc::new(JobManager::new(db.clone(), 2));
+    let tg = MockTelegramHarness::start("dev").await;
+
+    let mut backends: HashMap<String, Arc<dyn AgentBackend>> = HashMap::new();
+    for bid in ["agy_claude", "agy_gemini"] {
+        backends.insert(
+            bid.to_string(),
+            Arc::new(AcpBackend::new(
+                bid.to_string(),
+                resolved.raw.backends[bid].clone(),
+                4,
+            )),
+        );
+    }
+
+    let runner = ProfileRunner::new_with_jobs(
+        "dev".to_string(),
+        resolved.raw.profiles["dev"].clone(),
+        Arc::clone(&resolved),
+        db.clone(),
+        Arc::new(backends),
+        Some(Arc::clone(&tg.client)),
+        Arc::clone(&job_mgr),
+    );
+
+    let msg = TgMessage {
+        message_id: 77,
+        message_thread_id: None,
+        from: Some(TgUser {
+            id: 42,
+            username: Some("owner".to_string()),
+        }),
+        chat: TgChat {
+            id: 42,
+            chat_type: "private".to_string(),
+        },
+        text: Some("TRIGGER_QUOTA_BANNER hello".to_string()),
+        caption: None,
+        photo: None,
+        document: None,
+        voice: None,
+    };
+
+    runner.handle_telegram_message(msg).await;
+    let reply = tg.wait_for_sent("OK argv=", Duration::from_secs(10)).await;
+    assert!(
+        reply.contains("OK argv="),
+        "fallback backend must deliver clean reply; got: {reply}"
+    );
+
+    // Must NOT deliver the raw third-party quota banner to Telegram
+    {
+        let sent = tg.sent.lock().unwrap();
+        assert!(
+            !sent
+                .iter()
+                .any(|m| m.contains("5-hour third-party usage limit reached")),
+            "raw quota banner must not be delivered to user; sent={sent:?}"
+        );
+        assert!(
+            sent.iter()
+                .any(|m| m.contains("failing over to") && m.contains("agy_gemini")),
+            "expected failover notice to agy_gemini; sent={sent:?}"
+        );
+    }
+
+    // Primary backend must be placed into cooldown with the parsed ~180s reset duration (3m)
+    let until_ts = db
+        .is_backend_in_cooldown("agy_claude".to_string())
+        .await
+        .unwrap()
+        .expect("agy_claude must be in cooldown after plain-text quota banner");
+    let now = tau::db::unix_now();
+    let remaining = until_ts - now;
+    assert!(
+        (120..=200).contains(&remaining),
+        "expected ~180s cooldown parsed from 'Resets in 3m', got {remaining}s"
     );
 }

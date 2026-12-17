@@ -11,15 +11,17 @@ use tokio::sync::{mpsc, watch, Mutex, Notify};
 use tracing::{debug, error, info, warn};
 
 use crate::agy_perms::{
-    default_allowed_tau_exes, format_orchestrator_denial_hint, format_orchestrator_session_note,
-    is_orchestrator_allowed_tau_permission_request, resolve_effective_plan_for_turn,
-    resolve_managed_plan, resolve_target_home, resolve_worker_managed_plan,
+    default_allowed_tau_exes, describe_orchestrator_denial_reason, format_orchestrator_denial_hint,
+    format_orchestrator_session_note, is_orchestrator_allowed_tau_permission_request,
+    resolve_effective_plan_for_turn, resolve_managed_plan, resolve_target_home,
+    resolve_worker_managed_plan,
 };
 use crate::approval::{
     decode_callback_data, encode_callback_data, escape_html, evaluate_policy,
     find_allow_once_option, new_perm_token, record_audit, reject_or_cancel_decision,
     PolicyResolution,
 };
+use crate::backend::acp::detect_plain_text_rate_limit;
 use crate::backend::{
     AgentBackend, AsyncSessionEvent, ControlEvent, PermissionDecision, PermissionOption,
     PromptInput, RequestId, SessionHandle, SessionOverrides, StopReason, TurnSink, TurnView,
@@ -194,13 +196,20 @@ struct ActiveTurnMeta {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeniedToolCall {
+    pub tool_name: String,
+    pub title: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PermissionHandlingOutcome {
     /// Auto-approved allowlisted `tau` CLI command in orchestrator mode.
     OrchestratorAllowed,
     /// Auto-denied a non-allowlisted tool call in orchestrator mode.
-    OrchestratorDenied { tool_name: String, title: String },
+    OrchestratorDenied(DeniedToolCall),
     /// Auto-denied by `deny_all` / `auto_sandbox` / headless fail-closed policy.
-    PolicyDenied { tool_name: String, title: String },
+    PolicyDenied(DeniedToolCall),
     /// Allowed or queued for interactive Telegram approval.
     PolicyHandled,
 }
@@ -240,7 +249,7 @@ pub fn format_orchestrator_empty_turn_notice(
 ) -> String {
     let summary = format_denied_calls_summary(denied_calls);
     format!(
-        "⚠️ Orchestrator mode auto-denied {summary} and the model ended without replying. Ask me to delegate or run `/bg <task>` (or `tau delegate --profile {profile_name} --prompt \"...\"`) so a background worker can execute it."
+        "⚠️ Orchestrator mode auto-denied {summary} and the model ended without replying. Ask me to delegate or run `/bg <task>` (or `tau delegate --profile {profile_name} --prompt '...'`) so a background worker can execute it."
     )
 }
 
@@ -249,6 +258,40 @@ pub fn format_orchestrator_empty_turn_notice(
 pub fn format_policy_denial_empty_turn_notice(denied_calls: &[(String, String)]) -> String {
     let summary = format_denied_calls_summary(denied_calls);
     format!("⚠️ Permission policy auto-denied {summary} and the model ended without replying.")
+}
+
+/// Build the bounded 1-shot internal recovery follow-up prompt sent on the same warm ACP session
+/// when a turn finishes with empty text output after an orchestrator or policy permission denial.
+pub fn format_permission_denial_recovery_prompt(
+    profile_name: &str,
+    orchestrator_enforce: bool,
+    denied_calls: &[DeniedToolCall],
+) -> String {
+    let mut reasons: Vec<String> = Vec::new();
+    for call in denied_calls {
+        let r = call.reason.trim();
+        if !r.is_empty() && !reasons.iter().any(|existing| existing == r) {
+            reasons.push(r.to_string());
+            if reasons.len() >= 2 {
+                break;
+            }
+        }
+    }
+    let reason_summary = if reasons.is_empty() {
+        "a tool call was auto-denied".to_string()
+    } else {
+        reasons.join("; ")
+    };
+
+    if orchestrator_enforce {
+        format!(
+            "[System recovery: Your previous turn ended with no reply after a tool call was auto-denied in orchestrator mode ({reason_summary}). Do not repeat the blocked call. Either reply directly to the user now, or delegate cleanly via single-quoted `tau delegate --profile {profile_name} --prompt '...'` (always wrap prompts containing backticks, `<`/`>`, `;`, `|`, or `$(...)` in POSIX single quotes — never double quotes).]"
+        )
+    } else {
+        format!(
+            "[System recovery: Your previous turn ended with no reply after a tool call was auto-denied by the active permission policy ({reason_summary}). Do not repeat the blocked call. Reply directly to the user or continue without that tool.]"
+        )
+    }
 }
 
 #[derive(Clone)]
@@ -337,8 +380,24 @@ impl TurnLoopWatchdog {
     /// Observe a tool call label (e.g. `active_tool` / `ToolLabelObserved`).
     /// Returns `Some((label, count))` once per turn when the threshold is reached.
     pub fn observe_tool(&mut self, label: &str, current_text_len: usize) -> Option<(String, u32)> {
+        self.observe_tool_with_signature(label, None, current_text_len)
+    }
+
+    /// Observe a tool call label along with an optional argument-aware watchdog signature
+    /// (e.g. including line ranges for `read_file` slices so sequential reads of a large file
+    /// count as progress while genuinely identical repeated calls still trigger the watchdog).
+    pub fn observe_tool_with_signature(
+        &mut self,
+        label: &str,
+        signature: Option<&str>,
+        current_text_len: usize,
+    ) -> Option<(String, u32)> {
         self.check_text_progress(current_text_len);
-        let sig = label.trim().to_ascii_lowercase();
+        let sig = signature
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| label.trim().to_ascii_lowercase());
         if sig.is_empty() {
             return None;
         }
@@ -667,6 +726,9 @@ pub struct ModelMenuChoice {
 pub struct ModelMenuData {
     pub chat_id: i64,
     pub active_backend_id: String,
+    /// Optional concise provider display label (e.g. `"agy"` when multiple configured presets
+    /// share `agy acp`). Falls back to the matching `backends` choice label or `active_backend_id`.
+    pub active_provider_label: Option<String>,
     pub active_backend_is_acp: bool,
     pub active_model: Option<String>,
     pub active_effort: Option<String>,
@@ -824,11 +886,117 @@ pub fn decode_model_callback_data(data: &str) -> Option<(i64, ModelCallbackActio
     Some((chat_id, action))
 }
 
+fn is_generic_acp_wrapper(stem: &str) -> bool {
+    matches!(
+        stem,
+        "python"
+            | "python3"
+            | "node"
+            | "npx"
+            | "uv"
+            | "bun"
+            | "deno"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "env"
+            | "echo"
+            | "true"
+            | "false"
+    )
+}
+
+fn acp_driver_group_key(bcfg: &BackendConfig) -> (String, String) {
+    let raw_stem = Path::new(bcfg.command.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let stem = raw_stem
+        .strip_suffix(".exe")
+        .unwrap_or(&raw_stem)
+        .to_string();
+
+    if is_generic_acp_wrapper(&stem) {
+        if let Some(script_arg) = bcfg.args.iter().find(|a| {
+            let t = a.trim();
+            !t.is_empty() && !t.starts_with('-') && !t.eq_ignore_ascii_case("acp")
+        }) {
+            return (format!("acp:{stem}:{}", script_arg.trim()), stem);
+        }
+    }
+    (format!("acp:{stem}"), stem)
+}
+
+fn common_underscore_prefix(ids: &[String]) -> Option<String> {
+    let first = ids.first()?;
+    let mut prefix: Vec<&str> = first.split('_').collect();
+    for id in &ids[1..] {
+        let parts: Vec<&str> = id.split('_').collect();
+        let common_len = prefix
+            .iter()
+            .zip(parts.iter())
+            .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+            .count();
+        prefix.truncate(common_len);
+        if prefix.is_empty() {
+            return None;
+        }
+    }
+    let joined = prefix.join("_");
+    let trimmed = joined.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn derive_provider_label(
+    bcfg: &BackendConfig,
+    members: &[String],
+    rep_id: &str,
+    exe_stem: &str,
+) -> String {
+    if bcfg.kind == BackendKind::HeadlessCli {
+        return rep_id.to_string();
+    }
+    if bcfg.is_agy_backend() {
+        return "agy".to_string();
+    }
+    if members.len() > 1 {
+        if !exe_stem.is_empty() && !is_generic_acp_wrapper(exe_stem) {
+            return exe_stem.to_string();
+        }
+        if let Some(prefix) = common_underscore_prefix(members) {
+            return prefix;
+        }
+    }
+    rep_id.to_string()
+}
+
 fn format_model_menu_active_line(data: &ModelMenuData) -> String {
-    let mut parts = vec![format!("<code>{}</code>", escape_html(&data.active_backend_id))];
+    let provider_display = data
+        .active_provider_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            data.backends
+                .iter()
+                .find(|b| b.value == data.active_backend_id)
+                .map(|b| b.label.trim())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(&data.active_backend_id);
+    let mut parts = vec![format!("<code>{}</code>", escape_html(provider_display))];
     if let Some(ref model) = data.active_model {
         let trimmed = model.trim();
-        if !trimmed.is_empty() && trimmed != data.active_backend_id {
+        if !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case(provider_display)
+            && trimmed != data.active_backend_id
+        {
             parts.push(format!("<code>{}</code>", escape_html(trimmed)));
         }
     }
@@ -855,26 +1023,28 @@ pub fn render_model_menu_telegram(data: &ModelMenuData) -> (String, Vec<Vec<Inli
 
     let mut rows: Vec<Vec<InlineButton>> = Vec::new();
 
-    // 1. Configured backends allowed for this profile (2 per row)
-    let backend_buttons: Vec<InlineButton> = data
-        .backends
-        .iter()
-        .enumerate()
-        .map(|(idx, b)| {
-            let is_active = b.value == data.active_backend_id;
-            let label = truncate_button_label(&b.label, 24);
-            InlineButton {
-                text: if is_active {
-                    format!("✅ {label}")
-                } else {
-                    label
-                },
-                callback_data: encode_model_backend_cb(data.chat_id, &b.value, idx),
-            }
-        })
-        .collect();
-    for chunk in backend_buttons.chunks(2) {
-        rows.push(chunk.to_vec());
+    // 1. Distinct providers allowed for this profile (omitted cleanly when <= 1 provider exists; 2 per row)
+    if data.backends.len() > 1 {
+        let backend_buttons: Vec<InlineButton> = data
+            .backends
+            .iter()
+            .enumerate()
+            .map(|(idx, b)| {
+                let is_active = b.value == data.active_backend_id;
+                let label = truncate_button_label(&b.label, 24);
+                InlineButton {
+                    text: if is_active {
+                        format!("✅ {label}")
+                    } else {
+                        label
+                    },
+                    callback_data: encode_model_backend_cb(data.chat_id, &b.value, idx),
+                }
+            })
+            .collect();
+        for chunk in backend_buttons.chunks(2) {
+            rows.push(chunk.to_vec());
+        }
     }
 
     // 2. ACP models (when active backend is ACP and models are available; 2 per row)
@@ -3043,7 +3213,7 @@ impl ProfileRunner {
         chat_id: i64,
         session: &SessionRow,
     ) -> ModelMenuData {
-        let mut backends: Vec<ModelMenuChoice> = Vec::new();
+        let mut ordered_eligible: Vec<String> = Vec::new();
         let mut seen_backends: HashSet<String> = HashSet::new();
         let mut push_backend = |bid: &str, require_telegram_origin: bool| {
             if seen_backends.contains(bid) || !self.backends.contains_key(bid) {
@@ -3056,10 +3226,7 @@ impl ProfileRunner {
                 || bcfg.allowed_origins.iter().any(|o| o == "telegram");
             if allowed {
                 seen_backends.insert(bid.to_string());
-                backends.push(ModelMenuChoice {
-                    value: bid.to_string(),
-                    label: bid.to_string(),
-                });
+                ordered_eligible.push(bid.to_string());
             }
         };
 
@@ -3070,8 +3237,65 @@ impl ProfileRunner {
         for bid in self.config.raw.backends.keys() {
             push_backend(bid, true);
         }
-        // Always ensure the active backend is visible with a checkmark.
+        // Always ensure the active backend is represented.
         push_backend(&session.active_backend_id, false);
+
+        // Collapse multiple ACP presets sharing the same underlying ACP CLI/driver into one
+        // concise Provider choice (e.g. `agy_hydrogen_low`, `agy_neon_high`, `agy_claude_sonnet`
+        // -> single `agy` provider), while keeping distinct CLIs (`claude_pro`, `codex`) separate.
+        struct ProviderGroup {
+            key: String,
+            exe_stem: String,
+            members: Vec<String>,
+        }
+        let mut groups: Vec<ProviderGroup> = Vec::new();
+        let mut group_idx_by_key: HashMap<String, usize> = HashMap::new();
+        for bid in &ordered_eligible {
+            let Some(bcfg) = self.config.raw.backends.get(bid) else {
+                continue;
+            };
+            let (key, exe_stem) = if bcfg.kind == BackendKind::Acp {
+                acp_driver_group_key(bcfg)
+            } else {
+                (format!("headless:{bid}"), String::new())
+            };
+            if let Some(&gidx) = group_idx_by_key.get(&key) {
+                groups[gidx].members.push(bid.clone());
+            } else {
+                let gidx = groups.len();
+                group_idx_by_key.insert(key.clone(), gidx);
+                groups.push(ProviderGroup {
+                    key,
+                    exe_stem,
+                    members: vec![bid.clone()],
+                });
+            }
+        }
+
+        let mut backends: Vec<ModelMenuChoice> = Vec::with_capacity(groups.len());
+        let mut active_provider_label: Option<String> = None;
+        let mut active_group_members: Vec<String> = Vec::new();
+        for group in &groups {
+            let contains_active = group.members.iter().any(|m| m == &session.active_backend_id);
+            let rep_id = if contains_active {
+                session.active_backend_id.clone()
+            } else {
+                group.members[0].clone()
+            };
+            let Some(rep_cfg) = self.config.raw.backends.get(&rep_id) else {
+                continue;
+            };
+            let label = derive_provider_label(rep_cfg, &group.members, &rep_id, &group.exe_stem);
+            if contains_active {
+                active_provider_label = Some(label.clone());
+                active_group_members = group.members.clone();
+            }
+            let _ = &group.key;
+            backends.push(ModelMenuChoice {
+                value: rep_id,
+                label,
+            });
+        }
 
         let active_bcfg = self.config.raw.backends.get(&session.active_backend_id);
         let active_backend_is_acp = active_bcfg
@@ -3090,11 +3314,34 @@ impl ProfileRunner {
         let mut thought_levels: Vec<ModelMenuChoice> = Vec::new();
 
         if active_backend_is_acp {
-            let catalog = if let Some(backend) = self.backends.get(&session.active_backend_id) {
+            let mut catalog = if let Some(backend) = self.backends.get(&session.active_backend_id) {
                 backend.cached_config_catalog(&self.profile_name).await
             } else {
                 Default::default()
             };
+            // If the active preset hasn't opened a session yet, reuse a cached dynamic catalog
+            // from any sibling preset sharing the same underlying ACP CLI/driver.
+            if catalog.models.is_empty() || catalog.thought_levels.is_empty() {
+                for sibling_id in &active_group_members {
+                    if sibling_id == &session.active_backend_id {
+                        continue;
+                    }
+                    if let Some(sibling_backend) = self.backends.get(sibling_id) {
+                        let sib_cat = sibling_backend
+                            .cached_config_catalog(&self.profile_name)
+                            .await;
+                        if catalog.models.is_empty() && !sib_cat.models.is_empty() {
+                            catalog.models = sib_cat.models;
+                        }
+                        if catalog.thought_levels.is_empty() && !sib_cat.thought_levels.is_empty() {
+                            catalog.thought_levels = sib_cat.thought_levels;
+                        }
+                        if !catalog.models.is_empty() && !catalog.thought_levels.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
 
             let mut seen_models: HashSet<String> = HashSet::new();
             let mut push_model = |val: &str, label: &str| {
@@ -3121,20 +3368,12 @@ impl ProfileRunner {
                     push_model(&m.value, &m.label);
                 }
             } else {
-                // Collect configured ACP models across backends without duplicates,
-                // prioritizing active backend -> primary -> fallbacks -> remaining ACP backends.
+                // Collect configured ACP models across presets sharing this ACP provider without
+                // duplicates, prioritizing active backend -> sibling presets in provider order.
                 if let Some(m) = active_bcfg.and_then(|b| b.acp_model.as_deref()) {
                     push_model(m, m);
                 }
-                let mut ordered_bids: Vec<&str> = Vec::new();
-                ordered_bids.push(&self.profile_cfg.primary_backend);
-                for fb in &self.profile_cfg.fallback_backends {
-                    ordered_bids.push(fb.as_str());
-                }
-                for bid in self.config.raw.backends.keys() {
-                    ordered_bids.push(bid.as_str());
-                }
-                for bid in ordered_bids {
+                for bid in &active_group_members {
                     if let Some(bcfg) = self.config.raw.backends.get(bid) {
                         if bcfg.kind == BackendKind::Acp {
                             if let Some(m) = bcfg.acp_model.as_deref() {
@@ -3177,6 +3416,7 @@ impl ProfileRunner {
         ModelMenuData {
             chat_id,
             active_backend_id: session.active_backend_id.clone(),
+            active_provider_label,
             active_backend_is_acp,
             active_model,
             active_effort,
@@ -5625,34 +5865,11 @@ impl ProfileRunner {
                 },
             );
 
-            let (view_tx, view_rx) = watch::channel(TurnView::default());
-            let view_rx_watchdog = view_rx.clone();
             let known_secrets = if opts.job_id.is_some() {
                 collect_known_secrets(&self.config)
             } else {
                 Vec::new()
             };
-            let job_progress_handle = opts.job_id.as_ref().map(|jid| {
-                let mut rx = view_rx.clone();
-                let jobs = Arc::clone(&self.jobs);
-                let job_id_owned = jid.clone();
-                let secrets = known_secrets.clone();
-                tokio::spawn(async move {
-                    while rx.changed().await.is_ok() {
-                        let snap = rx.borrow().clone();
-                        if let Some(ref tool) = snap.active_tool {
-                            jobs.record_job_tool_event(&job_id_owned, tool, &secrets)
-                                .await;
-                        } else if !snap.text.trim().is_empty() {
-                            jobs.record_job_assistant_progress(&job_id_owned, &snap.text, &secrets)
-                                .await;
-                        } else {
-                            jobs.record_job_thinking(&job_id_owned).await;
-                        }
-                    }
-                })
-            });
-            let (control_tx, mut control_rx) = mpsc::unbounded_channel::<ControlEvent>();
 
             let typing_handle = if opts.send_typing {
                 self.tg.as_ref().map(|tg| {
@@ -5687,75 +5904,6 @@ impl ProfileRunner {
                     .unwrap_or(false);
             let draft_id = turn_id.max(1);
             let placeholder_id: Arc<Mutex<Option<i64>>> = Arc::new(Mutex::new(None));
-            let stream_handle = if opts.stream_to_telegram {
-                self.tg.as_ref().map(|tg| {
-                    let tg_stream = Arc::clone(tg);
-                    let ph_stream = Arc::clone(&placeholder_id);
-                    tokio::spawn(async move {
-                        let mut rx = view_rx;
-                        let mut last_sent = String::new();
-                        let mut last_edit = Instant::now() - edit_interval;
-                        let mut draft_enabled = use_draft_streaming;
-                        while rx.changed().await.is_ok() {
-                            let elapsed = last_edit.elapsed();
-                            if elapsed < edit_interval {
-                                tokio::time::sleep(edit_interval - elapsed).await;
-                            }
-                            let snap = rx.borrow().clone();
-                            let preview = if !snap.text.trim().is_empty() {
-                                truncate_streaming_preview(&snap.text, TELEGRAM_MAX_MESSAGE_CHARS)
-                            } else if let Some(ref tool) = snap.active_tool {
-                                format!("⏳ {tool}…")
-                            } else {
-                                continue;
-                            };
-                            if preview == last_sent {
-                                continue;
-                            }
-                            if draft_enabled {
-                                match tg_stream
-                                    .send_message_draft(chat_id, draft_id, &preview, true, thread_id)
-                                    .await
-                                {
-                                    Ok(()) => {
-                                        last_sent = preview;
-                                        last_edit = Instant::now();
-                                        continue;
-                                    }
-                                    Err(err) => {
-                                        debug!(
-                                            chat_id,
-                                            error = %err,
-                                            "sendMessageDraft rejected; falling back to editMessageText"
-                                        );
-                                        draft_enabled = false;
-                                    }
-                                }
-                            }
-                            let mut ph = ph_stream.lock().await;
-                            if let Some(mid) = *ph {
-                                if tg_stream
-                                    .edit_message(chat_id, mid, &preview, true, false)
-                                    .await
-                                    .is_ok()
-                                {
-                                    last_sent = preview;
-                                    last_edit = Instant::now();
-                                }
-                            } else if let Ok(sent) = tg_stream
-                                .send_message_in_thread(chat_id, &preview, true, reply_to, thread_id)
-                                .await
-                            {
-                                *ph = Some(sent.message_id);
-                                last_sent = preview;
-                                last_edit = Instant::now();
-                            }
-                        }
-                    })
-                })
-            } else {
-                None
-            };
 
             let mut attempt_input = prompt_input.clone();
             if orchestrator_enforce && opened_fresh {
@@ -5781,14 +5929,6 @@ impl ProfileRunner {
                     attempt_input.text
                 );
             }
-
-            let backend_run = Arc::clone(&backend);
-            let handle_run = handle.clone();
-            let prompt_task = tokio::spawn(async move {
-                backend_run
-                    .prompt(&handle_run, attempt_input, TurnSink { view_tx, control_tx })
-                    .await
-            });
 
             let timeout_secs = opts
                 .timeout_secs_override
@@ -5816,277 +5956,499 @@ impl ProfileRunner {
             let mut failed = false;
             let mut interrupt_cancel_sent = false;
             let mut interrupt_cancel_handle: Option<tokio::task::JoinHandle<()>> = None;
-            let mut orchestrator_denials: Vec<(String, String)> = Vec::new();
-            let mut policy_denials: Vec<(String, String)> = Vec::new();
+            let mut prior_orchestrator_denials: Vec<DeniedToolCall> = Vec::new();
+            let mut prior_policy_denials: Vec<DeniedToolCall> = Vec::new();
+            let mut current_input = attempt_input;
 
-            loop {
-                let wait_interrupt = async {
-                    if interrupt_cancel_sent {
-                        std::future::pending::<()>().await;
-                    }
-                    match (&opts.interrupt_flag, &opts.interrupt_notify) {
-                        (Some(flag), Some(notify)) => loop {
-                            let fut = notify.notified();
-                            tokio::pin!(fut);
-                            fut.as_mut().enable();
-                            if flag.load(Ordering::SeqCst) {
-                                return;
+            // Bounded to at most 1 automatic silent recovery follow-up on the same warm ACP session
+            // when a turn ends with empty output right after an orchestrator/policy denial.
+            for recovery_attempt in 0..=1u8 {
+                let (view_tx, view_rx) = watch::channel(TurnView::default());
+                let view_rx_watchdog = view_rx.clone();
+                let job_progress_handle = opts.job_id.as_ref().map(|jid| {
+                    let mut rx = view_rx.clone();
+                    let jobs = Arc::clone(&self.jobs);
+                    let job_id_owned = jid.clone();
+                    let secrets = known_secrets.clone();
+                    tokio::spawn(async move {
+                        while rx.changed().await.is_ok() {
+                            let snap = rx.borrow().clone();
+                            if let Some(ref tool) = snap.active_tool {
+                                jobs.record_job_tool_event(&job_id_owned, tool, &secrets)
+                                    .await;
+                            } else if !snap.text.trim().is_empty() {
+                                jobs.record_job_assistant_progress(
+                                    &job_id_owned,
+                                    &snap.text,
+                                    &secrets,
+                                )
+                                .await;
+                            } else {
+                                jobs.record_job_thinking(&job_id_owned).await;
                             }
-                            fut.await;
-                            if flag.load(Ordering::SeqCst) {
-                                return;
-                            }
-                        },
-                        _ => std::future::pending::<()>().await,
-                    }
-                };
-                tokio::select! {
-                    _ = wait_interrupt => {
-                        interrupt_cancel_sent = true;
-                        let runner_cancel = Arc::clone(self);
-                        let key_cancel = opts.turn_key.clone();
-                        interrupt_cancel_handle = Some(tokio::spawn(async move {
-                            let _ = runner_cancel.cancel_turn_by_key(&key_cancel).await;
-                        }));
-                    }
-                    _ = &mut timeout_sleep => {
-                        warn!(
-                            profile = %self.profile_name,
-                            chat_id,
-                            turn_id,
-                            turn_key = ?opts.turn_key,
-                            "turn exceeded turn_timeout_secs; cancelling strictly its own TurnKey"
-                        );
-                        let _ = self.cancel_turn_by_key(&opts.turn_key).await;
-                        timed_out = true;
-                        final_output = Some(format!(
-                            "⏱ Turn timed out after {}s and was cancelled.",
-                            timeout_secs
-                        ));
-                        break;
-                    }
-                    maybe_ev = control_rx.recv() => {
-                        let Some(ev) = maybe_ev else {
-                            break;
-                        };
-                        match ev {
-                            ControlEvent::ToolActivitySeen => {
-                                tool_seen = true;
-                            }
-                            ControlEvent::ToolCallCounted => {
-                                tool_seen = true;
-                                tool_calls = tool_calls.saturating_add(1);
-                            }
-                            ControlEvent::ToolLabelObserved { label } => {
-                                tool_seen = true;
-                                if let Some(ref jid) = opts.job_id {
-                                    self.jobs
-                                        .record_job_tool_event(jid, &label, &known_secrets)
-                                        .await;
+                        }
+                    })
+                });
+                let (control_tx, mut control_rx) = mpsc::unbounded_channel::<ControlEvent>();
+
+                let stream_handle = if opts.stream_to_telegram {
+                    self.tg.as_ref().map(|tg| {
+                        let tg_stream = Arc::clone(tg);
+                        let ph_stream = Arc::clone(&placeholder_id);
+                        tokio::spawn(async move {
+                            let mut rx = view_rx;
+                            let mut last_sent = String::new();
+                            let mut last_edit = Instant::now() - edit_interval;
+                            let mut draft_enabled = use_draft_streaming;
+                            while rx.changed().await.is_ok() {
+                                let elapsed = last_edit.elapsed();
+                                if elapsed < edit_interval {
+                                    tokio::time::sleep(edit_interval - elapsed).await;
                                 }
-                                let text_len = view_rx_watchdog.borrow().text.len();
-                                if let Some((rep_label, count)) =
-                                    loop_watchdog.observe_tool(&label, text_len)
-                                {
-                                    warn!(
-                                        profile = %self.profile_name,
-                                        chat_id,
-                                        turn_id,
-                                        label = %rep_label,
-                                        count,
-                                        "ACP stuck-loop watchdog triggered on repeated tool label"
-                                    );
-                                    if let Some(ref tg) = self.tg {
-                                        let tg_alert = Arc::clone(tg);
-                                        let msg = format_loop_warning(&rep_label, count);
-                                        watchdog_alert_handle = Some(tokio::spawn(async move {
-                                            let _ = tg_alert
-                                                .send_message_in_thread(
-                                                    chat_id, &msg, false, None, thread_id,
-                                                )
-                                                .await;
-                                        }));
+                                let snap = rx.borrow().clone();
+                                let preview = if !snap.text.trim().is_empty() {
+                                    truncate_streaming_preview(
+                                        &snap.text,
+                                        TELEGRAM_MAX_MESSAGE_CHARS,
+                                    )
+                                } else if let Some(ref tool) = snap.active_tool {
+                                    format!("⏳ {tool}…")
+                                } else {
+                                    continue;
+                                };
+                                if preview == last_sent {
+                                    continue;
+                                }
+                                if draft_enabled {
+                                    match tg_stream
+                                        .send_message_draft(
+                                            chat_id, draft_id, &preview, true, thread_id,
+                                        )
+                                        .await
+                                    {
+                                        Ok(()) => {
+                                            last_sent = preview;
+                                            last_edit = Instant::now();
+                                            continue;
+                                        }
+                                        Err(err) => {
+                                            debug!(
+                                                chat_id,
+                                                error = %err,
+                                                "sendMessageDraft rejected; falling back to editMessageText"
+                                            );
+                                            draft_enabled = false;
+                                        }
                                     }
                                 }
-                            }
-                            ControlEvent::PermissionRequest {
-                                process_epoch,
-                                request_id,
-                                tool_name,
-                                tool_kind,
-                                title,
-                                raw_input,
-                                locations,
-                                options,
-                            } => {
-                                tool_seen = true;
-                                if let Some(ref jid) = opts.job_id {
-                                    let detail = if !title.trim().is_empty() {
-                                        title.as_str()
-                                    } else {
-                                        tool_name.as_str()
-                                    };
-                                    let msg = format!("awaiting approval: {detail}");
-                                    self.jobs
-                                        .record_job_lifecycle_event(jid, &msg, &msg, &known_secrets)
-                                        .await;
-                                }
-                                let text_len = view_rx_watchdog.borrow().text.len();
-                                if let Some((rep_label, count)) = loop_watchdog.observe_approval(
-                                    &tool_name,
-                                    &title,
-                                    &raw_input,
-                                    text_len,
-                                ) {
-                                    warn!(
-                                        profile = %self.profile_name,
-                                        chat_id,
-                                        turn_id,
-                                        label = %rep_label,
-                                        count,
-                                        "ACP stuck-loop watchdog triggered on repeated approval request"
-                                    );
-                                    if let Some(ref tg) = self.tg {
-                                        let tg_alert = Arc::clone(tg);
-                                        let msg = format_loop_warning(&rep_label, count);
-                                        watchdog_alert_handle = Some(tokio::spawn(async move {
-                                            let _ = tg_alert
-                                                .send_message_in_thread(
-                                                    chat_id, &msg, false, None, thread_id,
-                                                )
-                                                .await;
-                                        }));
+                                let mut ph = ph_stream.lock().await;
+                                if let Some(mid) = *ph {
+                                    if tg_stream
+                                        .edit_message(chat_id, mid, &preview, true, false)
+                                        .await
+                                        .is_ok()
+                                    {
+                                        last_sent = preview;
+                                        last_edit = Instant::now();
                                     }
-                                }
-                                match self
-                                    .handle_permission_request(
-                                        chat_id,
-                                        reply_to,
-                                        turn_id,
-                                        Some(&opts.turn_key),
-                                        opts.job_id.as_deref(),
-                                        policy,
-                                        orchestrator_enforce,
-                                        &backend,
-                                        backend_id,
-                                        backend_cfg,
-                                        &handle,
-                                        workspace,
-                                        process_epoch,
-                                        request_id,
-                                        tool_name,
-                                        tool_kind,
-                                        title,
-                                        raw_input,
-                                        locations,
-                                        options,
+                                } else if let Ok(sent) = tg_stream
+                                    .send_message_in_thread(
+                                        chat_id, &preview, true, reply_to, thread_id,
                                     )
                                     .await
                                 {
-                                    PermissionHandlingOutcome::OrchestratorDenied {
-                                        tool_name: denied_tool,
-                                        title: denied_title,
-                                    } => {
-                                        orchestrator_denials.push((denied_tool, denied_title));
-                                    }
-                                    PermissionHandlingOutcome::PolicyDenied {
-                                        tool_name: denied_tool,
-                                        title: denied_title,
-                                    } => {
-                                        policy_denials.push((denied_tool, denied_title));
-                                    }
-                                    PermissionHandlingOutcome::OrchestratorAllowed
-                                    | PermissionHandlingOutcome::PolicyHandled => {}
+                                    *ph = Some(sent.message_id);
+                                    last_sent = preview;
+                                    last_edit = Instant::now();
                                 }
                             }
-                            ControlEvent::TurnComplete { final_text, stop_reason, .. } => {
-                                let user_cancelled = interrupt_cancel_sent
-                                    || self
-                                        .active_turns
-                                        .lock()
-                                        .await
-                                        .get(&opts.turn_key)
-                                        .map(|m| m.user_cancelled)
-                                        .unwrap_or(false);
-                                let body = if final_text.trim().is_empty() {
-                                    if user_cancelled {
-                                        cancelled = true;
-                                        "🚫 Turn cancelled.".to_string()
-                                    } else if !orchestrator_denials.is_empty() {
-                                        warn!(
-                                            profile = %self.profile_name,
-                                            chat_id,
-                                            turn_id,
-                                            denials = ?orchestrator_denials,
-                                            stop_reason = ?stop_reason,
-                                            "turn ended with empty text after orchestrator permission denial; sending actionable notice"
-                                        );
-                                        format_orchestrator_empty_turn_notice(
-                                            &self.profile_name,
-                                            &orchestrator_denials,
+                        })
+                    })
+                } else {
+                    None
+                };
+
+                let backend_run = Arc::clone(&backend);
+                let handle_run = handle.clone();
+                let iter_input = current_input.clone();
+                let prompt_task = tokio::spawn(async move {
+                    backend_run
+                        .prompt(&handle_run, iter_input, TurnSink { view_tx, control_tx })
+                        .await
+                });
+
+                let mut orchestrator_denials: Vec<DeniedToolCall> = Vec::new();
+                let mut policy_denials: Vec<DeniedToolCall> = Vec::new();
+                let mut trigger_denial_recovery = false;
+
+                loop {
+                    let wait_interrupt = async {
+                        if interrupt_cancel_sent {
+                            std::future::pending::<()>().await;
+                        }
+                        match (&opts.interrupt_flag, &opts.interrupt_notify) {
+                            (Some(flag), Some(notify)) => loop {
+                                let fut = notify.notified();
+                                tokio::pin!(fut);
+                                fut.as_mut().enable();
+                                if flag.load(Ordering::SeqCst) {
+                                    return;
+                                }
+                                fut.await;
+                                if flag.load(Ordering::SeqCst) {
+                                    return;
+                                }
+                            },
+                            _ => std::future::pending::<()>().await,
+                        }
+                    };
+                    tokio::select! {
+                        _ = wait_interrupt => {
+                            interrupt_cancel_sent = true;
+                            let runner_cancel = Arc::clone(self);
+                            let key_cancel = opts.turn_key.clone();
+                            interrupt_cancel_handle = Some(tokio::spawn(async move {
+                                let _ = runner_cancel.cancel_turn_by_key(&key_cancel).await;
+                            }));
+                        }
+                        _ = &mut timeout_sleep => {
+                            warn!(
+                                profile = %self.profile_name,
+                                chat_id,
+                                turn_id,
+                                turn_key = ?opts.turn_key,
+                                "turn exceeded turn_timeout_secs; cancelling strictly its own TurnKey"
+                            );
+                            let _ = self.cancel_turn_by_key(&opts.turn_key).await;
+                            timed_out = true;
+                            final_output = Some(format!(
+                                "⏱ Turn timed out after {}s and was cancelled.",
+                                timeout_secs
+                            ));
+                            break;
+                        }
+                        maybe_ev = control_rx.recv() => {
+                            let Some(ev) = maybe_ev else {
+                                break;
+                            };
+                            match ev {
+                                ControlEvent::ToolActivitySeen => {
+                                    tool_seen = true;
+                                }
+                                ControlEvent::ToolCallCounted => {
+                                    tool_seen = true;
+                                    tool_calls = tool_calls.saturating_add(1);
+                                }
+                                ControlEvent::ToolLabelObserved { label, signature } => {
+                                    tool_seen = true;
+                                    if let Some(ref jid) = opts.job_id {
+                                        self.jobs
+                                            .record_job_tool_event(jid, &label, &known_secrets)
+                                            .await;
+                                    }
+                                    let text_len = view_rx_watchdog.borrow().text.len();
+                                    if let Some((rep_label, count)) = loop_watchdog
+                                        .observe_tool_with_signature(
+                                            &label,
+                                            signature.as_deref(),
+                                            text_len,
                                         )
-                                    } else if !policy_denials.is_empty() {
+                                    {
                                         warn!(
                                             profile = %self.profile_name,
                                             chat_id,
                                             turn_id,
-                                            denials = ?policy_denials,
-                                            stop_reason = ?stop_reason,
-                                            "turn ended with empty text after policy permission denial; sending actionable notice"
+                                            label = %rep_label,
+                                            count,
+                                            "ACP stuck-loop watchdog triggered on repeated tool call"
                                         );
-                                        format_policy_denial_empty_turn_notice(&policy_denials)
-                                    } else if stop_reason == StopReason::Cancelled {
-                                        cancelled = true;
-                                        "🚫 Turn cancelled.".to_string()
-                                    } else {
-                                        "(no text response)".to_string()
+                                        if let Some(ref tg) = self.tg {
+                                            let tg_alert = Arc::clone(tg);
+                                            let msg = format_loop_warning(&rep_label, count);
+                                            watchdog_alert_handle = Some(tokio::spawn(async move {
+                                                let _ = tg_alert
+                                                    .send_message_in_thread(
+                                                        chat_id, &msg, false, None, thread_id,
+                                                    )
+                                                    .await;
+                                            }));
+                                        }
                                     }
-                                } else {
-                                    if stop_reason == StopReason::Cancelled
-                                        && (user_cancelled || orchestrator_denials.is_empty())
+                                }
+                                ControlEvent::PermissionRequest {
+                                    process_epoch,
+                                    request_id,
+                                    tool_name,
+                                    tool_kind,
+                                    title,
+                                    raw_input,
+                                    locations,
+                                    options,
+                                } => {
+                                    tool_seen = true;
+                                    if let Some(ref jid) = opts.job_id {
+                                        let detail = if !title.trim().is_empty() {
+                                            title.as_str()
+                                        } else {
+                                            tool_name.as_str()
+                                        };
+                                        let msg = format!("awaiting approval: {detail}");
+                                        self.jobs
+                                            .record_job_lifecycle_event(
+                                                jid,
+                                                &msg,
+                                                &msg,
+                                                &known_secrets,
+                                            )
+                                            .await;
+                                    }
+                                    let text_len = view_rx_watchdog.borrow().text.len();
+                                    if let Some((rep_label, count)) = loop_watchdog
+                                        .observe_approval(&tool_name, &title, &raw_input, text_len)
                                     {
-                                        cancelled = true;
+                                        warn!(
+                                            profile = %self.profile_name,
+                                            chat_id,
+                                            turn_id,
+                                            label = %rep_label,
+                                            count,
+                                            "ACP stuck-loop watchdog triggered on repeated approval request"
+                                        );
+                                        if let Some(ref tg) = self.tg {
+                                            let tg_alert = Arc::clone(tg);
+                                            let msg = format_loop_warning(&rep_label, count);
+                                            watchdog_alert_handle = Some(tokio::spawn(async move {
+                                                let _ = tg_alert
+                                                    .send_message_in_thread(
+                                                        chat_id, &msg, false, None, thread_id,
+                                                    )
+                                                    .await;
+                                            }));
+                                        }
                                     }
-                                    final_text
-                                };
-                                final_output = Some(body);
-                                break;
-                            }
-                            ControlEvent::RateLimited { retry_after_secs, message } => {
-                                let secs = retry_after_secs.unwrap_or(backend_cfg.cooldown_secs_on_rate_limit);
-                                rate_limited = Some((secs, message));
-                                break;
-                            }
-                            ControlEvent::FatalError { message } => {
-                                failed = true;
-                                final_output = Some(format!("⚠️ Backend `{backend_id}` error: `{message}`"));
-                                break;
+                                    match self
+                                        .handle_permission_request(
+                                            chat_id,
+                                            reply_to,
+                                            turn_id,
+                                            Some(&opts.turn_key),
+                                            opts.job_id.as_deref(),
+                                            policy,
+                                            orchestrator_enforce,
+                                            &backend,
+                                            backend_id,
+                                            backend_cfg,
+                                            &handle,
+                                            workspace,
+                                            process_epoch,
+                                            request_id,
+                                            tool_name,
+                                            tool_kind,
+                                            title,
+                                            raw_input,
+                                            locations,
+                                            options,
+                                        )
+                                        .await
+                                    {
+                                        PermissionHandlingOutcome::OrchestratorDenied(denied) => {
+                                            orchestrator_denials.push(denied);
+                                        }
+                                        PermissionHandlingOutcome::PolicyDenied(denied) => {
+                                            policy_denials.push(denied);
+                                        }
+                                        PermissionHandlingOutcome::OrchestratorAllowed
+                                        | PermissionHandlingOutcome::PolicyHandled => {}
+                                    }
+                                }
+                                ControlEvent::TurnComplete {
+                                    final_text,
+                                    stop_reason,
+                                    ..
+                                } => {
+                                    let user_cancelled = interrupt_cancel_sent
+                                        || self
+                                            .active_turns
+                                            .lock()
+                                            .await
+                                            .get(&opts.turn_key)
+                                            .map(|m| m.user_cancelled)
+                                            .unwrap_or(false);
+
+                                    if !user_cancelled && stop_reason != StopReason::Cancelled {
+                                        if let Some((parsed_secs, summary)) =
+                                            detect_plain_text_rate_limit(&final_text)
+                                        {
+                                            let secs = parsed_secs
+                                                .unwrap_or(backend_cfg.cooldown_secs_on_rate_limit);
+                                            warn!(
+                                                profile = %self.profile_name,
+                                                backend = %backend_id,
+                                                cooldown_secs = secs,
+                                                banner = %summary,
+                                                "detected plain-text usage/rate-limit banner on TurnComplete; triggering cooldown/failover"
+                                            );
+                                            rate_limited = Some((secs, summary));
+                                            break;
+                                        }
+                                    }
+
+                                    if final_text.trim().is_empty() {
+                                        if user_cancelled {
+                                            cancelled = true;
+                                            final_output = Some("🚫 Turn cancelled.".to_string());
+                                        } else if recovery_attempt == 0
+                                            && backend_cfg.kind == BackendKind::Acp
+                                            && (!orchestrator_denials.is_empty()
+                                                || !policy_denials.is_empty())
+                                        {
+                                            trigger_denial_recovery = true;
+                                        } else if !orchestrator_denials.is_empty()
+                                            || !prior_orchestrator_denials.is_empty()
+                                        {
+                                            let eff_denials = if !orchestrator_denials.is_empty() {
+                                                &orchestrator_denials
+                                            } else {
+                                                &prior_orchestrator_denials
+                                            };
+                                            let pairs: Vec<(String, String)> = eff_denials
+                                                .iter()
+                                                .map(|d| (d.tool_name.clone(), d.title.clone()))
+                                                .collect();
+                                            warn!(
+                                                profile = %self.profile_name,
+                                                chat_id,
+                                                turn_id,
+                                                recovery_attempt,
+                                                denials = ?pairs,
+                                                stop_reason = ?stop_reason,
+                                                "turn ended with empty text after orchestrator permission denial; sending actionable notice"
+                                            );
+                                            final_output = Some(
+                                                format_orchestrator_empty_turn_notice(
+                                                    &self.profile_name,
+                                                    &pairs,
+                                                ),
+                                            );
+                                        } else if !policy_denials.is_empty()
+                                            || !prior_policy_denials.is_empty()
+                                        {
+                                            let eff_denials = if !policy_denials.is_empty() {
+                                                &policy_denials
+                                            } else {
+                                                &prior_policy_denials
+                                            };
+                                            let pairs: Vec<(String, String)> = eff_denials
+                                                .iter()
+                                                .map(|d| (d.tool_name.clone(), d.title.clone()))
+                                                .collect();
+                                            warn!(
+                                                profile = %self.profile_name,
+                                                chat_id,
+                                                turn_id,
+                                                recovery_attempt,
+                                                denials = ?pairs,
+                                                stop_reason = ?stop_reason,
+                                                "turn ended with empty text after policy permission denial; sending actionable notice"
+                                            );
+                                            final_output =
+                                                Some(format_policy_denial_empty_turn_notice(&pairs));
+                                        } else if stop_reason == StopReason::Cancelled {
+                                            cancelled = true;
+                                            final_output = Some("🚫 Turn cancelled.".to_string());
+                                        } else {
+                                            final_output = Some("(no text response)".to_string());
+                                        }
+                                    } else {
+                                        if stop_reason == StopReason::Cancelled
+                                            && (user_cancelled
+                                                || (orchestrator_denials.is_empty()
+                                                    && prior_orchestrator_denials.is_empty()))
+                                        {
+                                            cancelled = true;
+                                        }
+                                        final_output = Some(final_text);
+                                    }
+                                    break;
+                                }
+                                ControlEvent::RateLimited {
+                                    retry_after_secs,
+                                    message,
+                                } => {
+                                    let secs = retry_after_secs
+                                        .unwrap_or(backend_cfg.cooldown_secs_on_rate_limit);
+                                    rate_limited = Some((secs, message));
+                                    break;
+                                }
+                                ControlEvent::FatalError { message } => {
+                                    failed = true;
+                                    final_output =
+                                        Some(format!("⚠️ Backend `{backend_id}` error: `{message}`"));
+                                    break;
+                                }
                             }
                         }
                     }
                 }
+
+                let prompt_res = prompt_task.await;
+                if let Some(h) = stream_handle {
+                    h.abort();
+                }
+                if let Some(h) = job_progress_handle {
+                    h.abort();
+                }
+
+                if trigger_denial_recovery
+                    && !cancelled
+                    && !timed_out
+                    && !interrupt_cancel_sent
+                    && rate_limited.is_none()
+                {
+                    let is_orch = !orchestrator_denials.is_empty();
+                    let active_denials = if is_orch {
+                        &orchestrator_denials
+                    } else {
+                        &policy_denials
+                    };
+                    let recovery_prompt = format_permission_denial_recovery_prompt(
+                        &self.profile_name,
+                        is_orch,
+                        active_denials,
+                    );
+                    info!(
+                        profile = %self.profile_name,
+                        chat_id,
+                        turn_id,
+                        orchestrator = is_orch,
+                        denials = ?active_denials,
+                        "empty turn after permission denial; sending 1 automatic silent recovery follow-up on warm ACP session"
+                    );
+                    prior_orchestrator_denials = orchestrator_denials;
+                    prior_policy_denials = policy_denials;
+                    current_input = PromptInput {
+                        text: recovery_prompt,
+                        attachments: Vec::new(),
+                    };
+                    continue;
+                }
+
+                if final_output.is_none() && !cancelled && !timed_out && rate_limited.is_none() {
+                    if let Ok(Err(err)) = prompt_res {
+                        failed = true;
+                        final_output = Some(format!("⚠️ Backend `{backend_id}` error: `{err}`"));
+                    }
+                }
+                break;
             }
 
-            let prompt_res = prompt_task.await;
             if let Some(cancel_h) = interrupt_cancel_handle {
                 let _ = tokio::time::timeout(Duration::from_secs(2), cancel_h).await;
-            }
-            if final_output.is_none() && !cancelled && !timed_out && rate_limited.is_none() {
-                if let Ok(Err(err)) = prompt_res {
-                    failed = true;
-                    final_output = Some(format!("⚠️ Backend `{backend_id}` error: `{err}`"));
-                }
             }
             if let Some(alert_h) = watchdog_alert_handle {
                 let _ = tokio::time::timeout(Duration::from_secs(2), alert_h).await;
             }
             if let Some(h) = typing_handle {
-                h.abort();
-            }
-            if let Some(h) = stream_handle {
-                h.abort();
-            }
-            if let Some(h) = job_progress_handle {
                 h.abort();
             }
             self.active_turns.lock().await.remove(&opts.turn_key);
@@ -6130,14 +6492,25 @@ impl ProfileRunner {
                     warn!(from = %backend_id, to = %next_bid, "failing over to next backend after zero-side-effect rate limit");
                     if opts.send_final_reply_to_telegram {
                         if let Some(ref tg) = self.tg {
-                            let _ = tg
-                                .send_message(
-                                    chat_id,
-                                    &format!("⚠️ `{backend_id}` hit quota limit; failing over to `{next_bid}`."),
-                                    true,
-                                    None,
-                                )
-                                .await;
+                            let failover_notice = format!(
+                                "⚠️ `{backend_id}` hit quota limit; failing over to `{next_bid}`."
+                            );
+                            let ph_id = *placeholder_id.lock().await;
+                            if let Some(mid) = ph_id {
+                                let _ = tg
+                                    .edit_message(chat_id, mid, &failover_notice, true, false)
+                                    .await;
+                            } else {
+                                let _ = tg
+                                    .send_message_in_thread(
+                                        chat_id,
+                                        &failover_notice,
+                                        true,
+                                        None,
+                                        thread_id,
+                                    )
+                                    .await;
+                            }
                         }
                     }
                     continue;
@@ -6359,12 +6732,21 @@ impl ProfileRunner {
             let decision = reject_or_cancel_decision(&options);
             let need_cancel = matches!(decision, PermissionDecision::Cancelled);
             let hint = format_orchestrator_denial_hint(&self.profile_name, &tool_name, &title);
+            let reason = describe_orchestrator_denial_reason(
+                &self.profile_name,
+                &tool_name,
+                &tool_kind,
+                &title,
+                &raw_input,
+                &allowed_tau_exes,
+            );
             info!(
                 profile = %self.profile_name,
                 chat_id,
                 tool = %tool_name,
                 tool_kind = %tool_kind,
                 decision = ?decision,
+                reason = %reason,
                 hint = %hint,
                 "auto-denied non-allowlisted tool call in orchestrator mode"
             );
@@ -6386,7 +6768,11 @@ impl ProfileRunner {
                 "policy",
             )
             .await;
-            return PermissionHandlingOutcome::OrchestratorDenied { tool_name, title };
+            return PermissionHandlingOutcome::OrchestratorDenied(DeniedToolCall {
+                tool_name,
+                title,
+                reason,
+            });
         }
 
         let resolution = evaluate_policy(
@@ -6424,7 +6810,14 @@ impl ProfileRunner {
                 if label == "policy_auto_sandbox_allow" {
                     PermissionHandlingOutcome::PolicyHandled
                 } else {
-                    PermissionHandlingOutcome::PolicyDenied { tool_name, title }
+                    let reason = format!(
+                        "permission policy ({label}) auto-denied tool '{tool_name}' ({title})"
+                    );
+                    PermissionHandlingOutcome::PolicyDenied(DeniedToolCall {
+                        tool_name,
+                        title,
+                        reason,
+                    })
                 }
             }
             PolicyResolution::PromptTelegram {
@@ -6441,7 +6834,14 @@ impl ProfileRunner {
                     if need_cancel {
                         let _ = backend.cancel(handle).await;
                     }
-                    return PermissionHandlingOutcome::PolicyDenied { tool_name, title };
+                    let reason = format!(
+                        "headless fail-closed policy auto-denied tool '{tool_name}' ({title})"
+                    );
+                    return PermissionHandlingOutcome::PolicyDenied(DeniedToolCall {
+                        tool_name,
+                        title,
+                        reason,
+                    });
                 };
                 let tagged_html = match job_id {
                     Some(jid) => format!("<b>[Job {}]</b> {preview_html}", escape_html(jid)),
@@ -6564,7 +6964,14 @@ impl ProfileRunner {
                         if need_cancel {
                             let _ = backend.cancel(handle).await;
                         }
-                        PermissionHandlingOutcome::PolicyDenied { tool_name, title }
+                        let reason = format!(
+                            "failed sending Telegram approval prompt for tool '{tool_name}' ({title}); denied fail-closed"
+                        );
+                        PermissionHandlingOutcome::PolicyDenied(DeniedToolCall {
+                            tool_name,
+                            title,
+                            reason,
+                        })
                     }
                 }
             }

@@ -398,9 +398,10 @@ fn parse_headless_event(
                         }
                         let label = st.replace('_', " ");
                         let _ = sink.control_tx.send(ControlEvent::ToolCallCounted);
-                        let _ = sink
-                            .control_tx
-                            .send(ControlEvent::ToolLabelObserved { label: label.clone() });
+                        let _ = sink.control_tx.send(ControlEvent::ToolLabelObserved {
+                            label: label.clone(),
+                            signature: None,
+                        });
                         let _ = sink.view_tx.send(TurnView {
                             text: text.clone(),
                             active_tool: Some(label),
@@ -457,9 +458,10 @@ fn parse_headless_event(
                                     .unwrap_or("tool")
                                     .to_string();
                                 let _ = sink.control_tx.send(ControlEvent::ToolCallCounted);
-                                let _ = sink
-                                    .control_tx
-                                    .send(ControlEvent::ToolLabelObserved { label: name.clone() });
+                                let _ = sink.control_tx.send(ControlEvent::ToolLabelObserved {
+                                    label: name.clone(),
+                                    signature: None,
+                                });
                                 let _ = sink.view_tx.send(TurnView {
                                     text: text.clone(),
                                     active_tool: Some(name),
@@ -567,6 +569,7 @@ fn parse_headless_event(
                 let _ = sink.control_tx.send(ControlEvent::ToolCallCounted);
                 let _ = sink.control_tx.send(ControlEvent::ToolLabelObserved {
                     label: "codex tool".to_string(),
+                    signature: None,
                 });
                 let _ = sink.view_tx.send(TurnView {
                     text: text.clone(),

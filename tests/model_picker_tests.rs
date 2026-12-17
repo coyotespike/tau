@@ -315,13 +315,14 @@ fn render_model_menu_displays_active_checkmarks_effort_row_and_footer() {
     let data = ModelMenuData {
         chat_id: 123456789,
         active_backend_id: "agy_primary".to_string(),
+        active_provider_label: Some("agy".to_string()),
         active_backend_is_acp: true,
         active_model: Some("gemini-4-neon".to_string()),
         active_effort: Some("high".to_string()),
         backends: vec![
             ModelMenuChoice {
                 value: "agy_primary".to_string(),
-                label: "agy_primary".to_string(),
+                label: "agy".to_string(),
             },
             ModelMenuChoice {
                 value: "claude_cli".to_string(),
@@ -343,13 +344,12 @@ fn render_model_menu_displays_active_checkmarks_effort_row_and_footer() {
 
     let (html, rows) = render_model_menu_telegram(&data);
     assert!(html.contains("🤖 <b>Model Picker</b>"));
-    assert!(html.contains("<code>agy_primary</code>"));
-    assert!(html.contains("<code>gemini-4-neon</code>"));
-    assert!(html.contains("<code>High</code>"));
+    assert!(html.contains("Active: <code>agy</code> · <code>gemini-4-neon</code> · <code>High</code>"));
+    assert!(!html.contains("agy_primary"));
 
-    // Row 0: Backends (2 per row)
+    // Row 0: Providers (2 per row)
     assert_eq!(rows.len(), 4);
-    assert_eq!(rows[0][0].text, "✅ agy_primary");
+    assert_eq!(rows[0][0].text, "✅ agy");
     assert_eq!(rows[0][0].callback_data, "model:123456789:backend:agy_primary");
     assert_eq!(rows[0][1].text, "claude_cli");
     assert_eq!(rows[0][1].callback_data, "model:123456789:backend:claude_cli");
@@ -393,17 +393,37 @@ fn render_model_menu_displays_active_checkmarks_effort_row_and_footer() {
     // Non-ACP backend omits ACP models & effort rows cleanly
     let non_acp = ModelMenuData {
         active_backend_id: "claude_cli".to_string(),
+        active_provider_label: Some("claude_cli".to_string()),
         active_backend_is_acp: false,
         active_model: None,
         active_effort: None,
         acp_models: Vec::new(),
         thought_levels: Vec::new(),
-        ..data
+        ..data.clone()
     };
     let (html2, rows2) = render_model_menu_telegram(&non_acp);
     assert!(html2.contains("<code>claude_cli</code>"));
-    assert_eq!(rows2.len(), 2); // backends + footer only
+    assert_eq!(rows2.len(), 2); // providers + footer only
     assert_eq!(rows2[0][1].text, "✅ claude_cli");
+
+    // Single provider omits the Provider row completely (Model + Effort + Footer only)
+    let single_provider = ModelMenuData {
+        backends: vec![ModelMenuChoice {
+            value: "agy_hydrogen_low".to_string(),
+            label: "agy".to_string(),
+        }],
+        active_backend_id: "agy_hydrogen_low".to_string(),
+        active_provider_label: Some("agy".to_string()),
+        active_model: Some("gemini-4-hydrogen".to_string()),
+        active_effort: Some("low".to_string()),
+        ..data
+    };
+    let (html3, rows3) = render_model_menu_telegram(&single_provider);
+    assert!(html3.contains("Active: <code>agy</code> · <code>gemini-4-hydrogen</code> · <code>Low</code>"));
+    assert_eq!(rows3.len(), 3); // models + effort + footer (NO provider row!)
+    assert_eq!(rows3[0][0].text, "Gemini 4 Neon");
+    assert_eq!(rows3[1][0].text, "✅ Low");
+    assert_eq!(rows3[2][0].text, "🔄 Reset to default");
 }
 
 #[test]
@@ -707,8 +727,12 @@ ack_reaction = "none"
         .iter()
         .flat_map(|r| r.iter().map(|(t, _)| t.as_str()))
         .collect();
-    assert!(flat_texts.contains(&"✅ agy_primary"));
-    assert!(flat_texts.contains(&"agy_claude"));
+    // Same-driver ACP presets (`agy_primary` + `agy_claude`) collapse into one `agy` provider button
+    assert!(flat_texts.contains(&"✅ agy"));
+    assert!(
+        !flat_texts.contains(&"agy_claude") && !flat_texts.contains(&"✅ agy_primary"),
+        "redundant same-driver ACP preset buttons must be collapsed; got {flat_texts:?}"
+    );
     assert!(flat_texts.contains(&"claude_cli"));
     assert!(
         !flat_texts.iter().any(|t| t.contains("cron_only")),
@@ -883,7 +907,7 @@ ack_reaction = "none"
             .flatten()
             .map(|(t, _)| t)
             .collect();
-        assert!(edit_texts.contains(&"✅ agy_primary".to_string()));
+        assert!(edit_texts.contains(&"✅ agy".to_string()));
         assert!(edit_texts.contains(&"✅ Gemini 4 Neon".to_string()));
         assert!(edit_texts.contains(&"✅ High".to_string()));
     }
@@ -1076,4 +1100,294 @@ ack_reaction = "none"
 
     acp_backend.shutdown().await;
     tg_srv.handle.abort();
+}
+
+#[tokio::test]
+async fn model_picker_collapses_same_driver_agy_presets_omits_single_provider_row_and_keeps_text_switch()
+{
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let state_db = tmp.path().join("state.sqlite");
+
+    // 1. Multi-provider config: 4 `agy_*` presets sharing `/usr/local/bin/agy acp` + 2 distinct CLIs
+    let cfg_toml = format!(
+        r#"
+[hub]
+name = "clean-picker"
+state_db = "{state_db}"
+
+[security]
+allowed_telegram_user_ids = [123456789]
+
+[memory]
+enabled = false
+
+[backends.agy_hydrogen_low]
+kind = "acp"
+command = "/usr/local/bin/agy"
+args = ["acp", "--stdio"]
+acp_model = "gemini-4-hydrogen"
+acp_thought_level = "low"
+allowed_origins = ["telegram"]
+
+[backends.agy_neon_low]
+kind = "acp"
+command = "/usr/local/bin/agy"
+args = ["acp", "--stdio"]
+acp_model = "gemini-4-neon"
+acp_thought_level = "low"
+allowed_origins = ["telegram"]
+
+[backends.agy_neon_high]
+kind = "acp"
+command = "/usr/local/bin/agy"
+args = ["acp", "--stdio"]
+acp_model = "gemini-4-neon"
+acp_thought_level = "high"
+allowed_origins = ["telegram"]
+
+[backends.agy_claude_sonnet]
+kind = "acp"
+command = "/usr/local/bin/agy"
+args = ["acp", "--stdio"]
+acp_model = "claude-sonnet-5-5"
+acp_thought_level = "medium"
+allowed_origins = ["telegram"]
+
+[backends.claude_pro]
+kind = "headless_cli"
+command = "/usr/local/bin/claude"
+allowed_origins = ["telegram"]
+
+[backends.codex]
+kind = "headless_cli"
+command = "/usr/local/bin/codex"
+allowed_origins = ["telegram"]
+
+[profiles.dev]
+workspace = "{ws}"
+primary_backend = "agy_hydrogen_low"
+fallback_backends = ["agy_neon_low", "agy_neon_high", "agy_claude_sonnet", "claude_pro", "codex"]
+
+[profiles.dev.telegram]
+token_env = "TEST_BOT_TOKEN"
+ack_reaction = "none"
+"#,
+        state_db = state_db.display(),
+        ws = ws.display()
+    );
+    let raw: tau::config::TauConfig = toml::from_str(&cfg_toml).unwrap();
+    let resolved = Arc::new(ResolvedConfig::from_raw(raw).unwrap());
+    let db = Db::open(&resolved.state_db_path).unwrap();
+
+    let mut backends: HashMap<String, Arc<dyn AgentBackend>> = HashMap::new();
+    for bid in [
+        "agy_hydrogen_low",
+        "agy_neon_low",
+        "agy_neon_high",
+        "agy_claude_sonnet",
+        "claude_pro",
+        "codex",
+    ] {
+        backends.insert(
+            bid.to_string(),
+            Arc::new(RecordingMockBackend::new(
+                bid,
+                BackendConfigCatalog::default(),
+            )),
+        );
+    }
+
+    let tg_srv = MockTgServer::start().await;
+    let runner = ProfileRunner::new(
+        "dev".to_string(),
+        resolved.raw.profiles["dev"].clone(),
+        Arc::clone(&resolved),
+        db.clone(),
+        Arc::new(backends),
+        Some(Arc::clone(&tg_srv.client)),
+    );
+
+    runner
+        .handle_telegram_message(make_tg_msg(123456789, 1, "/model"))
+        .await;
+    let menu_sent = tg_srv
+        .wait_sent_text_contains("Model Picker", Duration::from_secs(3))
+        .await;
+    let menu_text = menu_sent["text"].as_str().unwrap();
+    assert!(
+        menu_text.contains(
+            "Active: <code>agy</code> · <code>gemini-4-hydrogen</code> · <code>Low</code>"
+        ),
+        "expected concise Active header without preset repetition; got: {menu_text}"
+    );
+    let rows = extract_keyboard_buttons(&menu_sent);
+    let flat_texts: Vec<&str> = rows
+        .iter()
+        .flat_map(|r| r.iter().map(|(t, _)| t.as_str()))
+        .collect();
+    assert!(flat_texts.contains(&"✅ agy"));
+    assert!(flat_texts.contains(&"claude_pro"));
+    assert!(flat_texts.contains(&"codex"));
+    for preset in [
+        "agy_hydrogen_low",
+        "agy_neon_low",
+        "agy_neon_high",
+        "agy_claude_sonnet",
+    ] {
+        assert!(
+            !flat_texts.iter().any(|t| t.contains(preset)),
+            "preset {preset} must be collapsed into agy provider; got {flat_texts:?}"
+        );
+    }
+    // Models collected across collapsed agy presets without duplicates
+    assert!(flat_texts.contains(&"✅ gemini-4-hydrogen"));
+    assert!(flat_texts.contains(&"gemini-4-neon"));
+    assert!(flat_texts.contains(&"claude-sonnet-5-5"));
+    assert!(flat_texts.contains(&"✅ Low"));
+
+    for row in &rows {
+        for (text, cb_data) in row {
+            assert!(
+                cb_data.len() <= TELEGRAM_MAX_CALLBACK_DATA_BYTES,
+                "button {text:?} exceeded 64 bytes: {cb_data:?}"
+            );
+        }
+    }
+
+    // Callback chat-mismatch auth still enforced
+    let menu_msg_id = *tg_srv.capture.next_msg_id.lock().await;
+    runner
+        .handle_callback_query(
+            3001,
+            make_cb(123456789, menu_msg_id, "cb-mismatch", "model:999999:backend:codex"),
+        )
+        .await;
+    {
+        let cbs = tg_srv.capture.callbacks.lock().await;
+        assert_eq!(cbs.last().unwrap()["text"], "Chat mismatch");
+    }
+
+    // Text `/model agy_neon_high` still switches backend directly!
+    runner
+        .handle_telegram_message(make_tg_msg(123456789, 2, "/model agy_neon_high"))
+        .await;
+    let _ = tg_srv
+        .wait_sent_text_contains("Switched backend to", Duration::from_secs(3))
+        .await;
+    let sess = db
+        .get_session("dev".to_string(), 123456789)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sess.active_backend_id, "agy_neon_high");
+
+    // Re-collecting menu data after text switch still shows concise Active header (`agy · gemini-4-neon · High`)
+    let data_after = runner
+        .collect_model_menu_data("dev", 123456789, &sess)
+        .await;
+    let (html_after, _) = render_model_menu_telegram(&data_after);
+    assert!(
+        html_after.contains(
+            "Active: <code>agy</code> · <code>gemini-4-neon</code> · <code>High</code>"
+        ),
+        "expected concise Active header after text switch; got: {html_after}"
+    );
+
+    tg_srv.handle.abort();
+
+    // 2. Single-provider config (ONLY `agy_*` presets) -> Provider row omitted completely!
+    let single_db = tmp.path().join("single.sqlite");
+    let single_toml = format!(
+        r#"
+[hub]
+name = "single-provider"
+state_db = "{single_db}"
+
+[security]
+allowed_telegram_user_ids = [123456789]
+
+[memory]
+enabled = false
+
+[backends.agy_hydrogen_low]
+kind = "acp"
+command = "/usr/local/bin/agy"
+args = ["acp", "--stdio"]
+acp_model = "gemini-4-hydrogen"
+acp_thought_level = "low"
+allowed_origins = ["telegram"]
+
+[backends.agy_neon_high]
+kind = "acp"
+command = "/usr/local/bin/agy"
+args = ["acp", "--stdio"]
+acp_model = "gemini-4-neon"
+acp_thought_level = "high"
+allowed_origins = ["telegram"]
+
+[profiles.solo]
+workspace = "{ws}"
+primary_backend = "agy_hydrogen_low"
+fallback_backends = ["agy_neon_high"]
+
+[profiles.solo.telegram]
+token_env = "TEST_BOT_TOKEN"
+ack_reaction = "none"
+"#,
+        single_db = single_db.display(),
+        ws = ws.display()
+    );
+    let raw_single: tau::config::TauConfig = toml::from_str(&single_toml).unwrap();
+    let res_single = Arc::new(ResolvedConfig::from_raw(raw_single).unwrap());
+    let db_single = Db::open(&res_single.state_db_path).unwrap();
+    let mut single_backends: HashMap<String, Arc<dyn AgentBackend>> = HashMap::new();
+    for bid in ["agy_hydrogen_low", "agy_neon_high"] {
+        single_backends.insert(
+            bid.to_string(),
+            Arc::new(RecordingMockBackend::new(
+                bid,
+                BackendConfigCatalog::default(),
+            )),
+        );
+    }
+    let solo_runner = ProfileRunner::new(
+        "solo".to_string(),
+        res_single.raw.profiles["solo"].clone(),
+        Arc::clone(&res_single),
+        db_single.clone(),
+        Arc::new(single_backends),
+        None,
+    );
+    let solo_sess = tau::db::SessionRow {
+        profile_name: "solo".to_string(),
+        chat_id: 123456789,
+        active_backend_id: "agy_hydrogen_low".to_string(),
+        workspace: None,
+        model_override: None,
+        effort_override: None,
+        approval_policy_override: None,
+        turn_count: 0,
+        last_activity_at: 0,
+    };
+    let solo_data = solo_runner
+        .collect_model_menu_data("solo", 123456789, &solo_sess)
+        .await;
+    assert_eq!(solo_data.backends.len(), 1);
+    let (solo_html, solo_rows) = render_model_menu_telegram(&solo_data);
+    assert!(solo_html.contains(
+        "Active: <code>agy</code> · <code>gemini-4-hydrogen</code> · <code>Low</code>"
+    ));
+    let solo_flat: Vec<&str> = solo_rows
+        .iter()
+        .flat_map(|r| r.iter().map(|b| b.text.as_str()))
+        .collect();
+    assert!(
+        !solo_flat.iter().any(|t| *t == "✅ agy" || *t == "agy"),
+        "single-provider picker must omit the Provider row; got {solo_flat:?}"
+    );
+    assert!(solo_flat.contains(&"✅ gemini-4-hydrogen"));
+    assert!(solo_flat.contains(&"gemini-4-neon"));
+    assert!(solo_flat.contains(&"✅ Low"));
 }

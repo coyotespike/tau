@@ -204,6 +204,7 @@ impl AgentBackend for ControllableProgressBackend {
                             let _ = sink.control_tx.send(ControlEvent::ToolCallCounted);
                             let _ = sink.control_tx.send(ControlEvent::ToolLabelObserved {
                                 label: label.clone(),
+                                signature: None,
                             });
                             let _ = sink.view_tx.send(TurnView {
                                 text: acc_text.clone(),

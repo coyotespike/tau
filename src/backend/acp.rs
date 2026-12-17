@@ -848,6 +848,13 @@ async fn run_stdout_demux(
                                     &raw_input,
                                     &locations,
                                 );
+                                let signature = format_acp_tool_watchdog_signature(
+                                    name.as_deref(),
+                                    kind.as_deref(),
+                                    title.as_deref(),
+                                    &raw_input,
+                                    &locations,
+                                );
                                 let is_new_call =
                                     if let Some(cid) = tool_call_id.or(id).filter(|s| !s.is_empty()) {
                                         turn.seen_tool_call_ids.insert(cid)
@@ -859,6 +866,7 @@ async fn run_stdout_demux(
                                     let _ = turn.sink.control_tx.send(ControlEvent::ToolCallCounted);
                                     let _ = turn.sink.control_tx.send(ControlEvent::ToolLabelObserved {
                                         label: label.clone(),
+                                        signature: Some(signature),
                                     });
                                 }
                                 let active_tool = match status.as_deref() {
@@ -892,12 +900,20 @@ async fn run_stdout_demux(
                                     &raw_input,
                                     &locations,
                                 );
+                                let signature = format_acp_tool_watchdog_signature(
+                                    name.as_deref(),
+                                    kind.as_deref(),
+                                    title.as_deref(),
+                                    &raw_input,
+                                    &locations,
+                                );
                                 if let Some(cid) = tool_call_id.or(id).filter(|s| !s.is_empty()) {
                                     if turn.seen_tool_call_ids.insert(cid) {
                                         let _ = turn.sink.control_tx.send(ControlEvent::ToolCallCounted);
                                         let _ = turn.sink.control_tx.send(
                                             ControlEvent::ToolLabelObserved {
                                                 label: label.clone(),
+                                                signature: Some(signature),
                                             },
                                         );
                                     }
@@ -1477,6 +1493,22 @@ impl AgentBackend for AcpBackend {
 
         match rpc_res {
             Ok(val) => {
+                if let Some((parsed_secs, summary)) =
+                    detect_plain_text_rate_limit(&accumulated_text)
+                {
+                    let retry_after = parsed_secs.unwrap_or(self.config.cooldown_secs_on_rate_limit);
+                    warn!(
+                        backend = %self.id,
+                        retry_after_secs = retry_after,
+                        banner = %summary,
+                        "classified plain-text ACP usage/rate-limit banner as RateLimited"
+                    );
+                    let _ = control_tx_clone.send(ControlEvent::RateLimited {
+                        retry_after_secs: Some(retry_after),
+                        message: summary,
+                    });
+                    return Ok(());
+                }
                 let parsed: wire::SessionPromptResult =
                     serde_json::from_value(val).unwrap_or(wire::SessionPromptResult {
                         stop_reason: "end_turn".to_string(),
@@ -1492,14 +1524,19 @@ impl AgentBackend for AcpBackend {
             Err(err) => {
                 let stderr_tail = proc_handle.stderr_tail().await;
                 let msg = format!("{err}");
-                let lower = format!("{msg} {stderr_tail}").to_ascii_lowercase();
+                let combined = format!("{msg} {stderr_tail}");
+                let lower = combined.to_ascii_lowercase();
                 if lower.contains("429")
                     || lower.contains("resource_exhausted")
                     || lower.contains("quota")
                     || lower.contains("rate_limit")
+                    || lower.contains("rate limit")
+                    || lower.contains("usage limit")
                 {
+                    let retry_after = parse_rate_limit_reset_secs(&combined)
+                        .unwrap_or(self.config.cooldown_secs_on_rate_limit);
                     let _ = control_tx_clone.send(ControlEvent::RateLimited {
-                        retry_after_secs: Some(self.config.cooldown_secs_on_rate_limit),
+                        retry_after_secs: Some(retry_after),
                         message: msg.clone(),
                     });
                 } else {
@@ -1810,8 +1847,272 @@ fn extract_raw_input_str<'a>(raw_input: &'a Value, keys: &[&str]) -> Option<&'a 
     None
 }
 
+fn extract_raw_input_u64(raw_input: &Value, keys: &[&str]) -> Option<u64> {
+    let obj = raw_input.as_object()?;
+    for key in keys {
+        if let Some(v) = obj.get(*key) {
+            if let Some(n) = v.as_u64() {
+                return Some(n);
+            }
+            if let Some(s) = v.as_str() {
+                if let Ok(n) = s.trim().parse::<u64>() {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_read_range_suffix(raw_input: &Value) -> Option<String> {
+    let start = extract_raw_input_u64(
+        raw_input,
+        &[
+            "StartLine",
+            "start_line",
+            "startLine",
+            "line_start",
+            "from_line",
+            "offset",
+        ],
+    );
+    let end = extract_raw_input_u64(
+        raw_input,
+        &["EndLine", "end_line", "endLine", "line_end", "to_line"],
+    );
+    let limit = extract_raw_input_u64(raw_input, &["limit", "num_lines", "line_count", "max_lines"]);
+    let byte_offset = extract_raw_input_u64(raw_input, &["ByteOffset", "byte_offset", "byteOffset"])
+        .filter(|&b| b > 0);
+
+    let mut range = match (start, end, limit) {
+        (Some(s), Some(e), _) => format!(":{s}-{e}"),
+        (Some(s), None, Some(lim)) => format!(":{s}+{lim}"),
+        (Some(s), None, None) => format!(":{s}+"),
+        (None, Some(e), _) => format!(":1-{e}"),
+        (None, None, _) => String::new(),
+    };
+    if let Some(bo) = byte_offset {
+        range.push_str(&format!("@{bo}"));
+    }
+    if range.is_empty() {
+        None
+    } else {
+        Some(range)
+    }
+}
+
+fn canonicalize_watchdog_json(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut sorted: BTreeMap<String, Value> = BTreeMap::new();
+            for (k, v) in map {
+                if matches!(
+                    k.as_str(),
+                    "WaitMsBeforeAsync" | "NotificationTimeoutSeconds" | "wait_ms" | "timeout_ms"
+                ) {
+                    continue;
+                }
+                sorted.insert(k.clone(), canonicalize_watchdog_json(v));
+            }
+            let mut out = serde_json::Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_watchdog_json).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Build an argument-aware signature for the ACP loop watchdog so advancing `read_file`
+/// slices (distinct `StartLine`/`EndLine`/`ByteOffset`/`offset`/`limit`), distinct edits,
+/// or distinct long commands never false-trigger loop warnings while genuinely repeated
+/// identical tool calls are still caught reliably.
+pub fn format_acp_tool_watchdog_signature(
+    name: Option<&str>,
+    kind: Option<&str>,
+    title: Option<&str>,
+    raw_input: &Value,
+    locations: &[wire::ToolLocation],
+) -> String {
+    let norm_name = name.unwrap_or("").trim().to_ascii_lowercase();
+    let norm_kind = kind.unwrap_or("").trim().to_ascii_lowercase();
+    let norm_title = title.unwrap_or("").trim().to_ascii_lowercase();
+    let locs: Vec<String> = locations
+        .iter()
+        .map(|l| l.path.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let canon_input = canonicalize_watchdog_json(raw_input);
+    let input_str = if canon_input.is_null() {
+        String::new()
+    } else {
+        serde_json::to_string(&canon_input).unwrap_or_default()
+    };
+    if norm_name.is_empty()
+        && norm_kind.is_empty()
+        && locs.is_empty()
+        && (input_str.is_empty() || input_str == "{}")
+    {
+        return format_acp_tool_label(name, kind, title, raw_input, locations)
+            .trim()
+            .to_ascii_lowercase();
+    }
+    format!(
+        "{norm_name}|{norm_kind}|{norm_title}|{}|{input_str}",
+        locs.join(",")
+    )
+}
+
+/// Parse a relative reset/retry duration (e.g. `Resets in 2h 15m`, `Try again in 45 minutes`,
+/// `Retry after 90s`, `Wait 1 hour and 30 minutes`) from a quota/rate-limit banner.
+///
+/// Ignores quota window descriptions like `"5-hour third-party usage limit"` that are not
+/// introduced by a reset/retry cue phrase. Clamps parsed values to `[5, 86_400]` seconds.
+pub fn parse_rate_limit_reset_secs(text: &str) -> Option<u64> {
+    let lower = text.to_ascii_lowercase();
+    const CUES: [&str; 10] = [
+        "resets in ",
+        "reset in ",
+        "try again in ",
+        "retry in ",
+        "retry after ",
+        "retry-after: ",
+        "retry-after ",
+        "available in ",
+        "wait for ",
+        "wait ",
+    ];
+
+    for cue in CUES {
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = lower[search_from..].find(cue) {
+            let start = search_from + rel_idx + cue.len();
+            let tail = &lower[start..];
+            let clause = tail
+                .split(['\n', '.', ';', '!', '?'])
+                .next()
+                .unwrap_or(tail);
+            let clause = if clause.len() > 64 {
+                let mut end = 64;
+                while !clause.is_char_boundary(end) {
+                    end -= 1;
+                }
+                &clause[..end]
+            } else {
+                clause
+            };
+            if let Some(secs) = parse_duration_clause_secs(clause) {
+                return Some(secs.clamp(5, 86_400));
+            }
+            search_from = start;
+        }
+    }
+    None
+}
+
+fn parse_duration_clause_secs(clause: &str) -> Option<u64> {
+    let mut total: u64 = 0;
+    let mut matched_any = false;
+    let mut rest = clause.trim_start_matches(|c: char| c.is_whitespace() || c == '~' || c == ':');
+
+    while !rest.is_empty() {
+        if let Some(after_approx) = rest
+            .strip_prefix("about ")
+            .or_else(|| rest.strip_prefix("around "))
+            .or_else(|| rest.strip_prefix("approximately "))
+            .or_else(|| rest.strip_prefix("and "))
+        {
+            rest = after_approx.trim_start();
+            continue;
+        }
+        let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digit_len == 0 {
+            break;
+        }
+        let num: u64 = rest[..digit_len].parse().ok()?;
+        let after_num = rest[digit_len..].trim_start();
+        let unit_len = after_num
+            .bytes()
+            .take_while(|b| b.is_ascii_alphabetic())
+            .count();
+        if unit_len == 0 {
+            break;
+        }
+        let unit = &after_num[..unit_len];
+        let mult: u64 = match unit {
+            "d" | "day" | "days" => 86_400,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60,
+            "s" | "sec" | "secs" | "second" | "seconds" => 1,
+            _ => break,
+        };
+        total = total.saturating_add(num.saturating_mul(mult));
+        matched_any = true;
+        rest = after_num[unit_len..].trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+    }
+
+    if matched_any && total > 0 {
+        Some(total)
+    } else {
+        None
+    }
+}
+
+/// Detect when an ACP backend (notably `agy acp`) returns a normal JSON-RPC `end_turn` result
+/// whose plain-text body is actually a third-party/provider usage or rate-limit banner
+/// (e.g. `"5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset."`).
+///
+/// Returns `Some((optional_parsed_reset_secs, compact_summary))` when classified as rate-limited.
+pub fn detect_plain_text_rate_limit(text: &str) -> Option<(Option<u64>, String)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 1200 || trimmed.lines().count() > 12 {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    let is_third_party_banner = lower.contains("third-party usage limit")
+        || lower.contains("third party usage limit")
+        || lower.contains("wait for your limit to reset")
+        || (lower.contains("switch to gemini models")
+            && (lower.contains("limit") || lower.contains("quota") || lower.contains("reset")));
+
+    let is_usage_limit_banner = (lower.contains("usage limit reached")
+        || lower.contains("usage limit exceeded")
+        || lower.contains("hourly usage limit")
+        || lower.contains("5-hour limit"))
+        && (lower.contains("reset")
+            || lower.contains("try again")
+            || lower.contains("switch to")
+            || lower.contains("wait")
+            || lower.contains("quota"));
+
+    let is_short_quota_banner = trimmed.len() <= 320
+        && trimmed.lines().count() <= 5
+        && (lower.contains("rate limit exceeded")
+            || lower.contains("rate limit reached")
+            || lower.contains("quota exceeded")
+            || lower.contains("quota limit reached")
+            || lower.contains("resource_exhausted"));
+
+    if !(is_third_party_banner || is_usage_limit_banner || is_short_quota_banner) {
+        return None;
+    }
+
+    let retry_after = parse_rate_limit_reset_secs(trimmed);
+    let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    let summary = if collapsed.chars().count() > 160 {
+        let cut: String = collapsed.chars().take(159).collect();
+        format!("{cut}…")
+    } else {
+        collapsed
+    };
+    Some((retry_after, summary))
+}
+
 /// Format an ACP `tool_call` / `tool_call_update` payload into a concise 1-line human activity
-/// label (e.g. `"running cargo test"`, `"editing src/jobs.rs"`, `"reading README.md"`).
+/// label (e.g. `"running cargo test"`, `"editing src/jobs.rs"`, `"reading README.md:1-800"`).
 pub fn format_acp_tool_label(
     name: Option<&str>,
     kind: Option<&str>,
@@ -1893,6 +2194,9 @@ pub fn format_acp_tool_label(
         if let Some(p) = path_clean {
             let short = compact_tool_path(p);
             if !short.is_empty() {
+                if let Some(range) = extract_read_range_suffix(raw_input) {
+                    return format!("reading {short}{range}");
+                }
                 return format!("reading {short}");
             }
         }
@@ -1949,10 +2253,78 @@ mod tool_label_tests {
         );
         assert_eq!(read, "reading project/README.md");
 
+        let read_slice = format_acp_tool_label(
+            Some("read_file"),
+            Some("read"),
+            None,
+            &json!({
+                "Path": "/workspace/project/src/session.rs",
+                "StartLine": 801,
+                "EndLine": 1600
+            }),
+            &[],
+        );
+        assert_eq!(read_slice, "reading src/session.rs:801-1600");
+
+        let sig_slice_a = format_acp_tool_watchdog_signature(
+            Some("read_file"),
+            Some("read"),
+            Some("Read file"),
+            &json!({ "Path": "/workspace/src/session.rs", "StartLine": 1, "EndLine": 800 }),
+            &[],
+        );
+        let sig_slice_b = format_acp_tool_watchdog_signature(
+            Some("read_file"),
+            Some("read"),
+            Some("Read file"),
+            &json!({ "Path": "/workspace/src/session.rs", "StartLine": 801, "EndLine": 1600 }),
+            &[],
+        );
+        let sig_slice_a_dup = format_acp_tool_watchdog_signature(
+            Some("read_file"),
+            Some("read"),
+            Some("Read file"),
+            &json!({ "EndLine": 800, "StartLine": 1, "Path": "/workspace/src/session.rs" }),
+            &[],
+        );
+        assert_ne!(sig_slice_a, sig_slice_b);
+        assert_eq!(sig_slice_a, sig_slice_a_dup);
+
         let custom = format_acp_tool_label(None, None, Some("Custom Step"), &json!({}), &[]);
         assert_eq!(custom, "Custom Step");
 
         let empty = format_acp_tool_label(None, None, None, &json!({}), &[]);
         assert_eq!(empty, "Running tool");
+    }
+
+    #[test]
+    fn plain_text_rate_limit_classifier_detects_agy_third_party_banners_and_parses_reset() {
+        // Banner without explicit reset duration -> must NOT misparse "5-hour" window as reset
+        let no_reset = "5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset.";
+        let (secs, summary) = detect_plain_text_rate_limit(no_reset).expect("must classify banner");
+        assert_eq!(secs, None);
+        assert!(summary.contains("5-hour third-party usage limit reached"));
+
+        // Banner with explicit reset duration -> extracts exact seconds
+        let with_reset = "5-hour third-party usage limit reached. Resets in 2h 15m. Switch to Gemini models or wait for your limit to reset.";
+        let (secs2, _) = detect_plain_text_rate_limit(with_reset).expect("must classify banner");
+        assert_eq!(secs2, Some(2 * 3600 + 15 * 60));
+
+        assert_eq!(
+            parse_rate_limit_reset_secs("Usage limit reached. Try again in 45 minutes."),
+            Some(45 * 60)
+        );
+        assert_eq!(
+            parse_rate_limit_reset_secs("Rate limit exceeded. Wait 1 hour and 30 minutes."),
+            Some(5400)
+        );
+        assert_eq!(
+            parse_rate_limit_reset_secs("Quota exceeded. Retry after 90s."),
+            Some(90)
+        );
+
+        // Normal replies must NOT false-trigger
+        assert!(detect_plain_text_rate_limit("All 142 tests passed cleanly!").is_none());
+        assert!(detect_plain_text_rate_limit("").is_none());
     }
 }

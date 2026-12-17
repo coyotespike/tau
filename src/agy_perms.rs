@@ -122,7 +122,7 @@ pub fn format_orchestrator_session_note(
 ) -> String {
     let worker_desc = worker_mode.map(|m| m.as_str()).unwrap_or("trusted");
     format!(
-        "[Runtime permissions: orchestrator mode — read-only workspace + memory writes + fast `tau` CLI commands only (use `BypassSandbox=true` for allowlisted `tau` CLI commands if the sandbox blocks `~/.config/tau` or localhost HTTP). Direct shell/code/file edits outside memory are auto-denied here; delegate heavy work with `tau delegate --profile {profile_name} --prompt \"...\"` (background workers run with `{worker_desc}` permissions).]"
+        "[Runtime permissions: orchestrator mode — read-only workspace + memory writes + fast `tau` CLI commands only (use `BypassSandbox=true` for allowlisted `tau` CLI commands if the sandbox blocks `~/.config/tau` or localhost HTTP). Direct shell/code/file edits outside memory are auto-denied here; delegate heavy work with `tau delegate --profile {profile_name} --prompt '...'` (prefer single quotes so backticks, `<`/`>`, `;`, `|`, and `$(...)` stay literal; background workers run with `{worker_desc}` permissions).]"
     )
 }
 
@@ -177,24 +177,49 @@ pub fn default_allowed_tau_exes(
     out
 }
 
+/// Specific reason why `parse_safe_single_shell_command_detailed` rejected a shell command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellCommandRejection {
+    EmptyOrNul,
+    UnquotedMetacharacter(char),
+    DoubleQuotedMetacharacter(char),
+    UnterminatedQuote,
+}
+
+/// Detailed outcome when validating an orchestrator shell command line against the allowlisted
+/// `tau` CLI policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrchestratorCommandCheck {
+    Allowed,
+    RejectedShell(ShellCommandRejection),
+    DisallowedBinary(String),
+    MissingTauSubcommand,
+    DisallowedTauSubcommand(String),
+}
+
 /// Strictly tokenize a single POSIX shell command line without allowing any shell
 /// chaining, piping, redirection, backgrounding, subshell, or command/parameter expansion.
 ///
-/// Returns `None` (fail-closed) if the command contains:
-/// - NUL bytes
+/// Inside POSIX single quotes (`'...'`), shell metacharacters (backticks, `<`, `>`, `;`, `|`,
+/// `$(...)`, `${...}`, `&`, newlines) are completely literal and safely allowed.
+///
+/// Returns `Err(...)` (fail-closed) if the command contains:
+/// - NUL bytes or empty input
 /// - Unquoted `;`, `&`, `|`, `<`, `>`, `(`, `)`, `{`, `}`, `` ` ``, `$`, unquoted newline (`\n`/`\r`), or `#` comment start
-/// - Unescaped `` ` ``, `$(`, or `${` inside double quotes
+/// - Unescaped `` ` ``, `<`, `>`, `;`, `|`, `$(`, or `${` inside double quotes
 /// - Unterminated quotes or a trailing dangling backslash
 ///
-/// Multiline text inside `'...'` or `"..."` (e.g., `tau delegate --prompt "line 1\nline 2"`)
+/// Multiline text inside `'...'` or `"..."` (e.g., `tau delegate --prompt 'line 1\nline 2'`)
 /// and `\<newline>` line continuations are supported safely.
-pub fn parse_safe_single_shell_command(cmd: &str) -> Option<Vec<String>> {
+pub fn parse_safe_single_shell_command_detailed(
+    cmd: &str,
+) -> std::result::Result<Vec<String>, ShellCommandRejection> {
     if cmd.contains('\0') {
-        return None;
+        return Err(ShellCommandRejection::EmptyOrNul);
     }
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
-        return None;
+        return Err(ShellCommandRejection::EmptyOrNul);
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -235,20 +260,21 @@ pub fn parse_safe_single_shell_command(cmd: &str) -> Option<Vec<String>> {
                         if chars.peek() == Some(&'\n') {
                             chars.next();
                         } else {
-                            return None;
+                            return Err(ShellCommandRejection::UnquotedMetacharacter('\r'));
                         }
                     }
-                    Some('\0') | None => return None,
+                    Some('\0') => return Err(ShellCommandRejection::EmptyOrNul),
+                    None => return Err(ShellCommandRejection::UnterminatedQuote),
                     Some(escaped) => {
                         current.push(escaped);
                         in_token = true;
                     }
                 },
                 ';' | '&' | '|' | '<' | '>' | '(' | ')' | '{' | '}' | '`' | '$' | '\n' | '\r' => {
-                    return None;
+                    return Err(ShellCommandRejection::UnquotedMetacharacter(ch));
                 }
                 '#' if !in_token => {
-                    return None;
+                    return Err(ShellCommandRejection::UnquotedMetacharacter('#'));
                 }
                 _ => {
                     current.push(ch);
@@ -256,6 +282,7 @@ pub fn parse_safe_single_shell_command(cmd: &str) -> Option<Vec<String>> {
                 }
             },
             QuoteState::Single => {
+                // POSIX single quotes preserve every character literally until the closing `'`.
                 if ch == '\'' {
                     state = QuoteState::Unquoted;
                 } else {
@@ -267,7 +294,7 @@ pub fn parse_safe_single_shell_command(cmd: &str) -> Option<Vec<String>> {
                     state = QuoteState::Unquoted;
                 }
                 '\\' => match chars.next() {
-                    None => return None,
+                    None => return Err(ShellCommandRejection::UnterminatedQuote),
                     Some('\n') => {
                         // POSIX line continuation inside double quotes
                     }
@@ -275,20 +302,28 @@ pub fn parse_safe_single_shell_command(cmd: &str) -> Option<Vec<String>> {
                         if chars.peek() == Some(&'\n') {
                             chars.next();
                         } else {
-                            return None;
+                            return Err(ShellCommandRejection::UnquotedMetacharacter('\r'));
                         }
                     }
                     Some(next @ ('"' | '\\' | '$' | '`')) => {
                         current.push(next);
+                    }
+                    Some(other @ ('<' | '>' | ';' | '|')) => {
+                        // In POSIX double quotes `\` does NOT escape `<`, `>`, `;`, or `|`.
+                        return Err(ShellCommandRejection::DoubleQuotedMetacharacter(other));
                     }
                     Some(other) => {
                         current.push('\\');
                         current.push(other);
                     }
                 },
-                '`' => return None,
+                '`' | '<' | '>' | ';' | '|' => {
+                    return Err(ShellCommandRejection::DoubleQuotedMetacharacter(ch));
+                }
                 '$' => match chars.peek() {
-                    Some('(') | Some('{') => return None,
+                    Some('(') | Some('{') => {
+                        return Err(ShellCommandRejection::DoubleQuotedMetacharacter('$'));
+                    }
                     _ => current.push('$'),
                 },
                 _ => {
@@ -299,26 +334,34 @@ pub fn parse_safe_single_shell_command(cmd: &str) -> Option<Vec<String>> {
     }
 
     if state != QuoteState::Unquoted {
-        return None;
+        return Err(ShellCommandRejection::UnterminatedQuote);
     }
     if in_token {
         tokens.push(current);
     }
     if tokens.is_empty() {
-        return None;
+        return Err(ShellCommandRejection::EmptyOrNul);
     }
-    Some(tokens)
+    Ok(tokens)
 }
 
-/// Check whether a raw shell command line is strictly a single invocation of an allowlisted
-/// `ORCHESTRATOR_TAU_SUBCOMMANDS` command with zero shell chaining, redirection, or command
-/// substitution. Works seamlessly with multiline `--prompt` arguments and `BypassSandbox=true`.
-pub fn is_orchestrator_allowed_tau_command_line(cmd: &str, allowed_tau_exes: &[PathBuf]) -> bool {
-    let Some(argv) = parse_safe_single_shell_command(cmd) else {
-        return false;
+/// Strictly tokenize a single POSIX shell command line without allowing any shell
+/// chaining, piping, redirection, backgrounding, subshell, or command/parameter expansion.
+pub fn parse_safe_single_shell_command(cmd: &str) -> Option<Vec<String>> {
+    parse_safe_single_shell_command_detailed(cmd).ok()
+}
+
+/// Evaluate an orchestrator command line and return a detailed allow/reject classification.
+pub fn check_orchestrator_tau_command_line(
+    cmd: &str,
+    allowed_tau_exes: &[PathBuf],
+) -> OrchestratorCommandCheck {
+    let argv = match parse_safe_single_shell_command_detailed(cmd) {
+        Ok(tokens) => tokens,
+        Err(reason) => return OrchestratorCommandCheck::RejectedShell(reason),
     };
-    if argv.len() < 2 {
-        return false;
+    if argv.is_empty() {
+        return OrchestratorCommandCheck::RejectedShell(ShellCommandRejection::EmptyOrNul);
     }
 
     let bin = argv[0].as_str();
@@ -337,11 +380,86 @@ pub fn is_orchestrator_allowed_tau_command_line(cmd: &str, allowed_tau_exes: &[P
         }
     };
     if !bin_ok {
-        return false;
+        return OrchestratorCommandCheck::DisallowedBinary(bin.to_string());
+    }
+    if argv.len() < 2 {
+        return OrchestratorCommandCheck::MissingTauSubcommand;
     }
 
     let sub = argv[1].as_str();
-    ORCHESTRATOR_TAU_SUBCOMMANDS.contains(&sub)
+    if ORCHESTRATOR_TAU_SUBCOMMANDS.contains(&sub) {
+        OrchestratorCommandCheck::Allowed
+    } else {
+        OrchestratorCommandCheck::DisallowedTauSubcommand(sub.to_string())
+    }
+}
+
+/// Check whether a raw shell command line is strictly a single invocation of an allowlisted
+/// `ORCHESTRATOR_TAU_SUBCOMMANDS` command with zero shell chaining, redirection, or command
+/// substitution. Works seamlessly with multiline `--prompt` arguments, POSIX single quotes,
+/// and `BypassSandbox=true`.
+pub fn is_orchestrator_allowed_tau_command_line(cmd: &str, allowed_tau_exes: &[PathBuf]) -> bool {
+    matches!(
+        check_orchestrator_tau_command_line(cmd, allowed_tau_exes),
+        OrchestratorCommandCheck::Allowed
+    )
+}
+
+/// Produce a clear, actionable denial reason explaining why an orchestrator-mode permission
+/// request was auto-denied (used in logs and 1-shot automatic recovery prompts).
+pub fn describe_orchestrator_denial_reason(
+    profile_name: &str,
+    tool_name: &str,
+    tool_kind: &str,
+    title: &str,
+    raw_input: &Value,
+    allowed_tau_exes: &[PathBuf],
+) -> String {
+    let kind_lower = tool_kind.trim().to_ascii_lowercase();
+    let name_lower = tool_name.trim().to_ascii_lowercase();
+    let is_exec_tool = (kind_lower == "execute"
+        || (kind_lower.is_empty() && name_lower == "run_command"))
+        && !matches!(
+            name_lower.as_str(),
+            "write_file" | "edit_file" | "read_file" | "delete_file" | "multi_edit"
+        );
+    if is_exec_tool {
+        if let Some(cmd) = extract_permission_command_line(raw_input) {
+            return match check_orchestrator_tau_command_line(cmd, allowed_tau_exes) {
+                OrchestratorCommandCheck::Allowed => format!(
+                    "tool '{tool_name}' ({title}) could not be auto-approved (no allow_once option offered)"
+                ),
+                OrchestratorCommandCheck::RejectedShell(
+                    ShellCommandRejection::DoubleQuotedMetacharacter(ch),
+                ) => format!(
+                    "shell metacharacter '{ch}' inside double quotes is blocked in orchestrator mode; wrap `--prompt` / `--text` in POSIX single quotes (`'...'`) where backticks, `<`/`>`, `;`, `|`, and `$(...)` are literal"
+                ),
+                OrchestratorCommandCheck::RejectedShell(
+                    ShellCommandRejection::UnquotedMetacharacter(ch),
+                ) => format!(
+                    "unquoted shell metacharacter '{ch}' (chaining/redirection/expansion) is blocked in orchestrator mode; run a single allowlisted `tau` command with single-quoted arguments (`'...'`)"
+                ),
+                OrchestratorCommandCheck::RejectedShell(
+                    ShellCommandRejection::UnterminatedQuote,
+                ) => "unterminated quote or trailing backslash in command; use cleanly closed POSIX single quotes (`'...'`)".to_string(),
+                OrchestratorCommandCheck::RejectedShell(ShellCommandRejection::EmptyOrNul) => {
+                    "empty or malformed shell command is blocked in orchestrator mode".to_string()
+                }
+                OrchestratorCommandCheck::DisallowedBinary(bin) => format!(
+                    "non-allowlisted command '{bin}' is blocked in orchestrator mode; delegate via single-quoted `tau delegate --profile {profile_name} --prompt '...'`"
+                ),
+                OrchestratorCommandCheck::MissingTauSubcommand => format!(
+                    "`tau` requires an allowlisted subcommand (e.g. `tau delegate --profile {profile_name} --prompt '...'`)"
+                ),
+                OrchestratorCommandCheck::DisallowedTauSubcommand(sub) => format!(
+                    "`tau {sub}` is not allowlisted in orchestrator mode; delegate via single-quoted `tau delegate --profile {profile_name} --prompt '...'`"
+                ),
+            };
+        }
+    }
+    format!(
+        "non-allowlisted tool '{tool_name}' ({title}) is blocked in orchestrator mode; reply directly or delegate via single-quoted `tau delegate --profile {profile_name} --prompt '...'`"
+    )
 }
 
 /// Extract the command line string from an ACP `session/request_permission` `rawInput` payload.
@@ -2986,13 +3104,22 @@ sandbox = true
             );
         }
 
-        // 2. Multiline --prompt inside double quotes, single quotes, and backslash line continuation
+        // 2. Multiline --prompt inside single quotes (all metacharacters literal), safe double
+        // quotes, POSIX single-quote apostrophe escape, and backslash line continuation
         assert!(is_orchestrator_allowed_tau_command_line(
-            "tau delegate --profile main --prompt \"Line 1\nLine 2: run cargo test && cargo clippy; a | b > c\"",
+            "tau delegate --profile main --prompt \"Line 1\nLine 2: run cargo test && cargo clippy\"",
             &allowed_exes,
         ));
         assert!(is_orchestrator_allowed_tau_command_line(
-            "tau delegate --profile main --prompt 'Line 1\nLine 2 with literal $(not_exec) and `ticks` ; && ||'",
+            "tau delegate --profile main --prompt 'Line 1\nLine 2 with literal $(not_exec), ${VAR}, `ticks`, <tag> > out, a | b; && ||'",
+            &allowed_exes,
+        ));
+        assert!(is_orchestrator_allowed_tau_command_line(
+            "tau job steer job-123 --prompt 'don'\\''t expand `cmd` or $(sub) | <tag>; ok'",
+            &allowed_exes,
+        ));
+        assert!(is_orchestrator_allowed_tau_command_line(
+            "tau send --profile main --text 'Check `src/session.rs` <a|b>; $(literal)'",
             &allowed_exes,
         ));
         assert!(is_orchestrator_allowed_tau_command_line(
@@ -3017,6 +3144,17 @@ sandbox = true
             &raw_multiline_unsandboxed,
             &allowed_exes,
         ));
+        let raw_single_quoted_meta = serde_json::json!({
+            "BypassSandbox": true,
+            "CommandLine": "tau delegate --profile main --prompt 'Run `cargo test` | grep <ok>; $(not_exec)'",
+            "WaitMsBeforeAsync": 5000
+        });
+        assert!(is_orchestrator_allowed_tau_permission_request(
+            "run_command",
+            "execute",
+            &raw_single_quoted_meta,
+            &allowed_exes,
+        ));
         let raw_board_unsandboxed = serde_json::json!({
             "BypassSandbox": true,
             "CommandLine": "/home/alice/.local/bin/tau board list",
@@ -3029,7 +3167,8 @@ sandbox = true
             &allowed_exes,
         ));
 
-        // 4. Strictly reject shell chaining, piping, redirection, subshells, expansion, and unquoted newlines
+        // 4. Strictly reject shell chaining, piping, redirection, subshells, expansion,
+        // unquoted newlines, and unescaped metacharacters inside double quotes
         let rejected_cmds = [
             "tau delegate --prompt hi; rm -rf /",
             "tau delegate --prompt hi && rm -rf /",
@@ -3042,6 +3181,12 @@ sandbox = true
             "tau delegate --prompt \"hi \\\\$(rm -rf /)\"",
             "tau delegate --prompt \"hi `rm -rf /`\"",
             "tau delegate --prompt \"hi ${IFS}bad\"",
+            "tau delegate --prompt \"hi ; rm -rf /\"",
+            "tau delegate --prompt \"hi | sh\"",
+            "tau delegate --prompt \"hi > /tmp/out\"",
+            "tau delegate --prompt \"hi < /etc/passwd\"",
+            "tau job steer job-1 --prompt \"check `code`\"",
+            "tau send --profile main --text \"a | b\"",
             "tau delegate --prompt hi\nrm -rf /",
             "tau status > /tmp/out",
             "tau status < /etc/passwd",
@@ -3072,6 +3217,32 @@ sandbox = true
                 "MUST reject unsafe or non-allowlisted command: {bad:?}"
             );
         }
+
+        // Verify diagnostic denial reasons distinguish double-quoted metacharacters from disallowed commands
+        let dq_reason = describe_orchestrator_denial_reason(
+            "main",
+            "run_command",
+            "execute",
+            "tau delegate",
+            &serde_json::json!({ "CommandLine": "tau delegate --profile main --prompt \"fix `foo`\"" }),
+            &allowed_exes,
+        );
+        assert!(
+            dq_reason.contains("inside double quotes") && dq_reason.contains("single quotes"),
+            "unexpected double-quote denial reason: {dq_reason}"
+        );
+        let cmd_reason = describe_orchestrator_denial_reason(
+            "main",
+            "run_command",
+            "execute",
+            "cargo test",
+            &serde_json::json!({ "CommandLine": "cargo test --locked" }),
+            &allowed_exes,
+        );
+        assert!(
+            cmd_reason.contains("non-allowlisted command 'cargo'"),
+            "unexpected disallowed-command reason: {cmd_reason}"
+        );
 
         // 5. Never approve non-execute tools even if rawInput carries a valid CommandLine
         assert!(!is_orchestrator_allowed_tau_permission_request(

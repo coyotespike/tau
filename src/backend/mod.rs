@@ -129,9 +129,11 @@ pub enum ControlEvent {
     ToolActivitySeen,
     /// Emitted once per unique tool call observed during a turn (used for self-review tool counters).
     ToolCallCounted,
-    /// Emitted with the tool's human-readable label on each new tool call (used by loop watchdog).
+    /// Emitted with the tool's human-readable label and optional argument-aware watchdog
+    /// signature on each new tool call (used by job live peek and loop watchdog).
     ToolLabelObserved {
         label: String,
+        signature: Option<String>,
     },
     TurnComplete {
         final_text: String,

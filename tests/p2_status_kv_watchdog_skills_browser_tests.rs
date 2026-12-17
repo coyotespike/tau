@@ -188,6 +188,7 @@ impl AgentBackend for LoopEmittingMockBackend {
             let _ = sink.control_tx.send(ControlEvent::ToolCallCounted);
             let _ = sink.control_tx.send(ControlEvent::ToolLabelObserved {
                 label: self.label.clone(),
+                signature: None,
             });
             let _ = sink.view_tx.send(TurnView {
                 text: String::new(),
@@ -696,6 +697,48 @@ async fn acp_loop_watchdog_threshold_and_once_per_turn_nonblocking_alert() {
     // Substantial text progress also resets streak.
     assert!(wd2.observe_tool("read_file", 350).is_none());
     assert!(!wd2.has_alerted());
+
+    // Advancing `read_file` line ranges on the same file must NOT false-trigger the watchdog,
+    // even when the human label is identical (`reading src/session.rs`), while repeating the
+    // exact same slice 5 times DOES trigger.
+    let mut wd_slices = TurnLoopWatchdog::default();
+    for i in 0..8 {
+        let start = i * 800 + 1;
+        let end = (i + 1) * 800;
+        let sig = format!(
+            "read_file|read|read file||{}",
+            json!({"Path": "/ws/src/session.rs", "StartLine": start, "EndLine": end})
+        );
+        assert!(
+            wd_slices
+                .observe_tool_with_signature("reading src/session.rs", Some(&sig), 0)
+                .is_none(),
+            "distinct read_file slice {start}-{end} must not trigger false loop warning"
+        );
+    }
+    assert!(!wd_slices.has_alerted());
+
+    let stuck_sig = format!(
+        "read_file|read|read file||{}",
+        json!({"Path": "/ws/src/session.rs", "StartLine": 1, "EndLine": 800})
+    );
+    for _ in 0..(LOOP_WATCHDOG_THRESHOLD - 1) {
+        assert!(wd_slices
+            .observe_tool_with_signature("reading src/session.rs:1-800", Some(&stuck_sig), 0)
+            .is_none());
+    }
+    let stuck_alert = wd_slices.observe_tool_with_signature(
+        "reading src/session.rs:1-800",
+        Some(&stuck_sig),
+        0,
+    );
+    assert_eq!(
+        stuck_alert,
+        Some((
+            "reading src/session.rs:1-800".to_string(),
+            LOOP_WATCHDOG_THRESHOLD
+        ))
+    );
 
     // Approval signature loop detection works independently.
     let mut wd3 = TurnLoopWatchdog::default();
