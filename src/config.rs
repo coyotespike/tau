@@ -325,6 +325,13 @@ pub struct AgyPermissionsConfig {
     /// the profile workspace while keeping code/other files read-only (default: `true`).
     #[serde(default)]
     pub allow_memory_writes: Option<bool>,
+    /// Enable or disable `agy`'s OS terminal sandbox (`--sandbox` + `enableTerminalSandbox`).
+    /// Defaults to `false` in `mode = "orchestrator"` (so allowlisted `tau` CLI commands can
+    /// read `~/.config/tau` and reach localhost HTTP in a single hop while `toolPermission = "request-review"`,
+    /// `allowNonWorkspaceAccess = false`, `permissions.deny`, and `tau`'s ACP permission gate enforce
+    /// orchestrator isolation) and `true` in `mode = "managed"` / `"locked"`.
+    #[serde(default)]
+    pub sandbox: Option<bool>,
     #[serde(default)]
     pub extra_dirs: Vec<String>,
     #[serde(default)]

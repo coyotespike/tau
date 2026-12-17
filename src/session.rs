@@ -11,12 +11,14 @@ use tokio::sync::{mpsc, watch, Mutex, Notify};
 use tracing::{debug, error, info, warn};
 
 use crate::agy_perms::{
-    format_orchestrator_denial_hint, format_orchestrator_session_note,
-    resolve_effective_plan_for_turn, resolve_managed_plan, resolve_worker_managed_plan,
+    default_allowed_tau_exes, format_orchestrator_denial_hint, format_orchestrator_session_note,
+    is_orchestrator_allowed_tau_permission_request, resolve_effective_plan_for_turn,
+    resolve_managed_plan, resolve_target_home, resolve_worker_managed_plan,
 };
 use crate::approval::{
-    decode_callback_data, encode_callback_data, escape_html, evaluate_policy, new_perm_token,
-    record_audit, reject_or_cancel_decision, PolicyResolution,
+    decode_callback_data, encode_callback_data, escape_html, evaluate_policy,
+    find_allow_once_option, new_perm_token, record_audit, reject_or_cancel_decision,
+    PolicyResolution,
 };
 use crate::backend::{
     AgentBackend, AsyncSessionEvent, ControlEvent, PermissionDecision, PermissionOption,
@@ -187,6 +189,66 @@ struct ActiveTurnMeta {
     backend_id: String,
     /// Pending permission tokens belonging to this turn (for instant Telegram message edits on `/cancel`).
     pending_perm_messages: Vec<(String, i64)>, // (token, message_id)
+    /// True when `/cancel` or a turn timeout explicitly cancelled this turn.
+    user_cancelled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PermissionHandlingOutcome {
+    /// Auto-approved allowlisted `tau` CLI command in orchestrator mode.
+    OrchestratorAllowed,
+    /// Auto-denied a non-allowlisted tool call in orchestrator mode.
+    OrchestratorDenied { tool_name: String, title: String },
+    /// Auto-denied by `deny_all` / `auto_sandbox` / headless fail-closed policy.
+    PolicyDenied { tool_name: String, title: String },
+    /// Allowed or queued for interactive Telegram approval.
+    PolicyHandled,
+}
+
+fn format_denied_calls_summary(denied_calls: &[(String, String)]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (tool_name, title) in denied_calls.iter().rev() {
+        let clean_tool = tool_name.trim();
+        let clean_title = truncate_watchdog_label(title, 80);
+        let entry = if !clean_title.is_empty() && !clean_title.eq_ignore_ascii_case(clean_tool) {
+            format!("`{clean_tool}` (`{clean_title}`)")
+        } else if !clean_tool.is_empty() {
+            format!("`{clean_tool}`")
+        } else {
+            "`tool`".to_string()
+        };
+        if !parts.contains(&entry) {
+            parts.push(entry);
+            if parts.len() >= 2 {
+                break;
+            }
+        }
+    }
+    parts.reverse();
+    if parts.is_empty() {
+        "a blocked tool call".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// Turn-level fallback message when an orchestrator-mode turn ends with empty output right after
+/// one or more non-allowlisted tool calls were auto-denied, preventing a bare `(no text response)`.
+pub fn format_orchestrator_empty_turn_notice(
+    profile_name: &str,
+    denied_calls: &[(String, String)],
+) -> String {
+    let summary = format_denied_calls_summary(denied_calls);
+    format!(
+        "⚠️ Orchestrator mode auto-denied {summary} and the model ended without replying. Ask me to delegate or run `/bg <task>` (or `tau delegate --profile {profile_name} --prompt \"...\"`) so a background worker can execute it."
+    )
+}
+
+/// Turn-level fallback message when a non-orchestrator policy auto-denied a tool call and the
+/// model ended the turn with empty output.
+pub fn format_policy_denial_empty_turn_notice(denied_calls: &[(String, String)]) -> String {
+    let summary = format_denied_calls_summary(denied_calls);
+    format!("⚠️ Permission policy auto-denied {summary} and the model ended without replying.")
 }
 
 #[derive(Clone)]
@@ -2905,8 +2967,9 @@ impl ProfileRunner {
 
     pub async fn cancel_turn_by_key(&self, key: &TurnKey) -> String {
         let maybe_turn = {
-            let guard = self.active_turns.lock().await;
-            guard.get(key).map(|t| {
+            let mut guard = self.active_turns.lock().await;
+            guard.get_mut(key).map(|t| {
+                t.user_cancelled = true;
                 (
                     t.chat_id,
                     t.turn_id,
@@ -5558,6 +5621,7 @@ impl ProfileRunner {
                     session: handle.clone(),
                     backend_id: backend_id.clone(),
                     pending_perm_messages: Vec::new(),
+                    user_cancelled: false,
                 },
             );
 
@@ -5752,6 +5816,8 @@ impl ProfileRunner {
             let mut failed = false;
             let mut interrupt_cancel_sent = false;
             let mut interrupt_cancel_handle: Option<tokio::task::JoinHandle<()>> = None;
+            let mut orchestrator_denials: Vec<(String, String)> = Vec::new();
+            let mut policy_denials: Vec<(String, String)> = Vec::new();
 
             loop {
                 let wait_interrupt = async {
@@ -5892,39 +5958,95 @@ impl ProfileRunner {
                                         }));
                                     }
                                 }
-                                self.handle_permission_request(
-                                    chat_id,
-                                    reply_to,
-                                    turn_id,
-                                    Some(&opts.turn_key),
-                                    opts.job_id.as_deref(),
-                                    policy,
-                                    orchestrator_enforce,
-                                    &backend,
-                                    backend_id,
-                                    backend_cfg,
-                                    &handle,
-                                    workspace,
-                                    process_epoch,
-                                    request_id,
-                                    tool_name,
-                                    tool_kind,
-                                    title,
-                                    raw_input,
-                                    locations,
-                                    options,
-                                )
-                                .await;
+                                match self
+                                    .handle_permission_request(
+                                        chat_id,
+                                        reply_to,
+                                        turn_id,
+                                        Some(&opts.turn_key),
+                                        opts.job_id.as_deref(),
+                                        policy,
+                                        orchestrator_enforce,
+                                        &backend,
+                                        backend_id,
+                                        backend_cfg,
+                                        &handle,
+                                        workspace,
+                                        process_epoch,
+                                        request_id,
+                                        tool_name,
+                                        tool_kind,
+                                        title,
+                                        raw_input,
+                                        locations,
+                                        options,
+                                    )
+                                    .await
+                                {
+                                    PermissionHandlingOutcome::OrchestratorDenied {
+                                        tool_name: denied_tool,
+                                        title: denied_title,
+                                    } => {
+                                        orchestrator_denials.push((denied_tool, denied_title));
+                                    }
+                                    PermissionHandlingOutcome::PolicyDenied {
+                                        tool_name: denied_tool,
+                                        title: denied_title,
+                                    } => {
+                                        policy_denials.push((denied_tool, denied_title));
+                                    }
+                                    PermissionHandlingOutcome::OrchestratorAllowed
+                                    | PermissionHandlingOutcome::PolicyHandled => {}
+                                }
                             }
                             ControlEvent::TurnComplete { final_text, stop_reason, .. } => {
-                                if stop_reason == StopReason::Cancelled {
-                                    cancelled = true;
-                                }
-                                let body = if final_text.trim().is_empty() && stop_reason == StopReason::Cancelled {
-                                    "🚫 Turn cancelled.".to_string()
-                                } else if final_text.trim().is_empty() {
-                                    "(no text response)".to_string()
+                                let user_cancelled = interrupt_cancel_sent
+                                    || self
+                                        .active_turns
+                                        .lock()
+                                        .await
+                                        .get(&opts.turn_key)
+                                        .map(|m| m.user_cancelled)
+                                        .unwrap_or(false);
+                                let body = if final_text.trim().is_empty() {
+                                    if user_cancelled {
+                                        cancelled = true;
+                                        "🚫 Turn cancelled.".to_string()
+                                    } else if !orchestrator_denials.is_empty() {
+                                        warn!(
+                                            profile = %self.profile_name,
+                                            chat_id,
+                                            turn_id,
+                                            denials = ?orchestrator_denials,
+                                            stop_reason = ?stop_reason,
+                                            "turn ended with empty text after orchestrator permission denial; sending actionable notice"
+                                        );
+                                        format_orchestrator_empty_turn_notice(
+                                            &self.profile_name,
+                                            &orchestrator_denials,
+                                        )
+                                    } else if !policy_denials.is_empty() {
+                                        warn!(
+                                            profile = %self.profile_name,
+                                            chat_id,
+                                            turn_id,
+                                            denials = ?policy_denials,
+                                            stop_reason = ?stop_reason,
+                                            "turn ended with empty text after policy permission denial; sending actionable notice"
+                                        );
+                                        format_policy_denial_empty_turn_notice(&policy_denials)
+                                    } else if stop_reason == StopReason::Cancelled {
+                                        cancelled = true;
+                                        "🚫 Turn cancelled.".to_string()
+                                    } else {
+                                        "(no text response)".to_string()
+                                    }
                                 } else {
+                                    if stop_reason == StopReason::Cancelled
+                                        && (user_cancelled || orchestrator_denials.is_empty())
+                                    {
+                                        cancelled = true;
+                                    }
                                     final_text
                                 };
                                 final_output = Some(body);
@@ -6190,8 +6312,50 @@ impl ProfileRunner {
         raw_input: serde_json::Value,
         locations: Vec<PathBuf>,
         options: Vec<PermissionOption>,
-    ) {
+    ) -> PermissionHandlingOutcome {
         if orchestrator_enforce {
+            let target_home = resolve_target_home(self.profile_cfg.run_as_user.as_deref());
+            let allowed_tau_exes = default_allowed_tau_exes(target_home.as_deref(), None);
+            if is_orchestrator_allowed_tau_permission_request(
+                &tool_name,
+                &tool_kind,
+                &raw_input,
+                &allowed_tau_exes,
+            ) {
+                if let Some(allow_opt) = find_allow_once_option(&options) {
+                    info!(
+                        profile = %self.profile_name,
+                        chat_id,
+                        tool = %tool_name,
+                        option_id = %allow_opt.option_id,
+                        "auto-approved allowlisted tau CLI command in orchestrator mode"
+                    );
+                    let _ = backend
+                        .respond_permission(
+                            handle,
+                            process_epoch,
+                            &request_id,
+                            PermissionDecision::Selected {
+                                option_id: allow_opt.option_id.clone(),
+                            },
+                        )
+                        .await;
+                    let _ = record_audit(
+                        &self.db,
+                        "auto",
+                        &self.profile_name,
+                        chat_id,
+                        &tool_name,
+                        &tool_kind,
+                        &raw_input,
+                        "policy_orchestrator_allow_tau",
+                        "policy",
+                    )
+                    .await;
+                    return PermissionHandlingOutcome::OrchestratorAllowed;
+                }
+            }
+
             let decision = reject_or_cancel_decision(&options);
             let need_cancel = matches!(decision, PermissionDecision::Cancelled);
             let hint = format_orchestrator_denial_hint(&self.profile_name, &tool_name, &title);
@@ -6200,6 +6364,7 @@ impl ProfileRunner {
                 chat_id,
                 tool = %tool_name,
                 tool_kind = %tool_kind,
+                decision = ?decision,
                 hint = %hint,
                 "auto-denied non-allowlisted tool call in orchestrator mode"
             );
@@ -6221,7 +6386,7 @@ impl ProfileRunner {
                 "policy",
             )
             .await;
-            return;
+            return PermissionHandlingOutcome::OrchestratorDenied { tool_name, title };
         }
 
         let resolution = evaluate_policy(
@@ -6256,6 +6421,11 @@ impl ProfileRunner {
                     "policy",
                 )
                 .await;
+                if label == "policy_auto_sandbox_allow" {
+                    PermissionHandlingOutcome::PolicyHandled
+                } else {
+                    PermissionHandlingOutcome::PolicyDenied { tool_name, title }
+                }
             }
             PolicyResolution::PromptTelegram {
                 filtered_options,
@@ -6271,7 +6441,7 @@ impl ProfileRunner {
                     if need_cancel {
                         let _ = backend.cancel(handle).await;
                     }
-                    return;
+                    return PermissionHandlingOutcome::PolicyDenied { tool_name, title };
                 };
                 let tagged_html = match job_id {
                     Some(jid) => format!("<b>[Job {}]</b> {preview_html}", escape_html(jid)),
@@ -6382,6 +6552,7 @@ impl ProfileRunner {
                                 }
                             }
                         });
+                        PermissionHandlingOutcome::PolicyHandled
                     }
                     Err(err) => {
                         warn!(error = %err, "failed sending Telegram permission prompt; denying");
@@ -6393,6 +6564,7 @@ impl ProfileRunner {
                         if need_cancel {
                             let _ = backend.cancel(handle).await;
                         }
+                        PermissionHandlingOutcome::PolicyDenied { tool_name, title }
                     }
                 }
             }
@@ -6675,4 +6847,79 @@ fn decode_busy_callback_data(data: &str) -> Option<(i64, &str)> {
         return None;
     }
     Some((chat_id, action))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::approval::{find_allow_once_option, find_reject_option};
+
+    #[test]
+    fn orchestrator_empty_turn_notice_replaces_silent_no_text_response() {
+        let msg = format_orchestrator_empty_turn_notice(
+            "main",
+            &[("run_command".to_string(), "cargo test --locked".to_string())],
+        );
+        assert!(msg.contains("Orchestrator mode auto-denied"));
+        assert!(msg.contains("`run_command` (`cargo test --locked`)"));
+        assert!(msg.contains("tau delegate --profile main --prompt"));
+        assert!(msg.contains("/bg"));
+        assert!(!msg.contains("(no text response)"));
+    }
+
+    #[test]
+    fn policy_denial_empty_turn_notice_formats_deduplicated_summary() {
+        let msg = format_policy_denial_empty_turn_notice(&[
+            ("run_command".to_string(), "git push".to_string()),
+            ("run_command".to_string(), "git push".to_string()),
+        ]);
+        assert!(msg.contains("Permission policy auto-denied `run_command` (`git push`)"));
+        assert!(!msg.contains("(no text response)"));
+    }
+
+    #[test]
+    fn find_allow_once_option_never_selects_allow_always() {
+        let only_always = vec![
+            PermissionOption {
+                option_id: "always".into(),
+                name: "Always Allow".into(),
+                kind: "allow_always".into(),
+            },
+            PermissionOption {
+                option_id: "deny".into(),
+                name: "Deny".into(),
+                kind: "reject_once".into(),
+            },
+        ];
+        assert!(
+            find_allow_once_option(&only_always).is_none(),
+            "must never select allow_always when allow_once is absent"
+        );
+
+        let with_once = vec![
+            PermissionOption {
+                option_id: "always".into(),
+                name: "Always Allow".into(),
+                kind: "allow_always".into(),
+            },
+            PermissionOption {
+                option_id: "allow".into(),
+                name: "Allow".into(),
+                kind: "allow_once".into(),
+            },
+            PermissionOption {
+                option_id: "deny".into(),
+                name: "Deny".into(),
+                kind: "reject_once".into(),
+            },
+        ];
+        assert_eq!(
+            find_allow_once_option(&with_once).map(|o| o.option_id.as_str()),
+            Some("allow")
+        );
+        assert_eq!(
+            find_reject_option(&with_once).map(|o| o.option_id.as_str()),
+            Some("deny")
+        );
+    }
 }

@@ -93,8 +93,14 @@ pub struct ManagedAgyPlan {
     pub deny_rules: Vec<String>,
     /// When true (`mode = "orchestrator"`), seeds strict `agy` top-level settings
     /// (`agentMode = ""`, `toolPermission = "request-review"`, `allowNonWorkspaceAccess = false`,
-    /// `enableTerminalSandbox = true`) and replaces `permissions.{allow,ask,deny}` cleanly.
+    /// `enableTerminalSandbox = <enable_terminal_sandbox>`) and replaces `permissions.{allow,ask,deny}` cleanly.
     pub strict_orchestrator_settings: bool,
+    /// Whether to pass `--sandbox` on the `agy acp` CLI and set `enableTerminalSandbox` in
+    /// `settings.json`. Defaults to `false` for `Orchestrator` (single-hop allowlisted `tau` CLI
+    /// without sandbox EPERM on `~/.config/tau` / localhost HTTP, while `toolPermission = "request-review"`,
+    /// `allowNonWorkspaceAccess = false`, `permissions.deny`, and `tau`'s ACP orchestrator gate
+    /// block all non-allowlisted commands) and `true` for `Managed` / `Locked`.
+    pub enable_terminal_sandbox: bool,
 }
 
 /// Result summary for a synced managed `agy` settings file.
@@ -116,7 +122,7 @@ pub fn format_orchestrator_session_note(
 ) -> String {
     let worker_desc = worker_mode.map(|m| m.as_str()).unwrap_or("trusted");
     format!(
-        "[Runtime permissions: orchestrator mode — read-only workspace + memory writes + fast `tau` CLI commands only. Direct shell/code/file edits outside memory are auto-denied here; delegate heavy work with `tau delegate --profile {profile_name} --prompt \"...\"` (background workers run with `{worker_desc}` permissions).]"
+        "[Runtime permissions: orchestrator mode — read-only workspace + memory writes + fast `tau` CLI commands only (use `BypassSandbox=true` for allowlisted `tau` CLI commands if the sandbox blocks `~/.config/tau` or localhost HTTP). Direct shell/code/file edits outside memory are auto-denied here; delegate heavy work with `tau delegate --profile {profile_name} --prompt \"...\"` (background workers run with `{worker_desc}` permissions).]"
     )
 }
 
@@ -128,10 +134,256 @@ pub fn format_orchestrator_denial_hint(profile_name: &str, tool_name: &str, titl
     )
 }
 
+/// Resolve the home directory for an optional `run_as_user` (falling back to `$HOME`).
+pub fn resolve_target_home(run_as_user: Option<&str>) -> Option<PathBuf> {
+    match run_as_user {
+        Some(user) => lookup_user_home(user),
+        None => std::env::var("HOME").ok().map(PathBuf::from),
+    }
+}
+
+/// Collect trusted absolute executable paths for `tau` (the running binary if named `tau`,
+/// `<home>/.local/bin/tau`, `/usr/local/bin/tau`, `/opt/homebrew/bin/tau`) so absolute-path
+/// invocations are accepted in orchestrator mode while arbitrary paths like `/tmp/evil/tau`
+/// are rejected.
+pub fn default_allowed_tau_exes(
+    target_home: Option<&Path>,
+    tau_exe_override: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut push_path = |p: PathBuf| {
+        if !out.contains(&p) {
+            out.push(p.clone());
+        }
+        if let Ok(canon) = std::fs::canonicalize(&p) {
+            if !out.contains(&canon) {
+                out.push(canon);
+            }
+        }
+    };
+
+    if let Some(ov) = tau_exe_override {
+        push_path(ov.to_path_buf());
+    } else if let Ok(cur) = std::env::current_exe() {
+        if cur.file_name().and_then(|n| n.to_str()) == Some("tau") {
+            push_path(cur);
+        }
+    }
+    if let Some(home) = target_home {
+        push_path(home.join(".local/bin/tau"));
+    }
+    push_path(PathBuf::from("/usr/local/bin/tau"));
+    push_path(PathBuf::from("/opt/homebrew/bin/tau"));
+    out
+}
+
+/// Strictly tokenize a single POSIX shell command line without allowing any shell
+/// chaining, piping, redirection, backgrounding, subshell, or command/parameter expansion.
+///
+/// Returns `None` (fail-closed) if the command contains:
+/// - NUL bytes
+/// - Unquoted `;`, `&`, `|`, `<`, `>`, `(`, `)`, `{`, `}`, `` ` ``, `$`, unquoted newline (`\n`/`\r`), or `#` comment start
+/// - Unescaped `` ` ``, `$(`, or `${` inside double quotes
+/// - Unterminated quotes or a trailing dangling backslash
+///
+/// Multiline text inside `'...'` or `"..."` (e.g., `tau delegate --prompt "line 1\nline 2"`)
+/// and `\<newline>` line continuations are supported safely.
+pub fn parse_safe_single_shell_command(cmd: &str) -> Option<Vec<String>> {
+    if cmd.contains('\0') {
+        return None;
+    }
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum QuoteState {
+        Unquoted,
+        Single,
+        Double,
+    }
+
+    let mut state = QuoteState::Unquoted;
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut chars = trimmed.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match state {
+            QuoteState::Unquoted => match ch {
+                ' ' | '\t' => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                '\'' => {
+                    state = QuoteState::Single;
+                    in_token = true;
+                }
+                '"' => {
+                    state = QuoteState::Double;
+                    in_token = true;
+                }
+                '\\' => match chars.next() {
+                    Some('\n') => {
+                        // POSIX line continuation outside quotes
+                    }
+                    Some('\r') => {
+                        if chars.peek() == Some(&'\n') {
+                            chars.next();
+                        } else {
+                            return None;
+                        }
+                    }
+                    Some('\0') | None => return None,
+                    Some(escaped) => {
+                        current.push(escaped);
+                        in_token = true;
+                    }
+                },
+                ';' | '&' | '|' | '<' | '>' | '(' | ')' | '{' | '}' | '`' | '$' | '\n' | '\r' => {
+                    return None;
+                }
+                '#' if !in_token => {
+                    return None;
+                }
+                _ => {
+                    current.push(ch);
+                    in_token = true;
+                }
+            },
+            QuoteState::Single => {
+                if ch == '\'' {
+                    state = QuoteState::Unquoted;
+                } else {
+                    current.push(ch);
+                }
+            }
+            QuoteState::Double => match ch {
+                '"' => {
+                    state = QuoteState::Unquoted;
+                }
+                '\\' => match chars.next() {
+                    None => return None,
+                    Some('\n') => {
+                        // POSIX line continuation inside double quotes
+                    }
+                    Some('\r') => {
+                        if chars.peek() == Some(&'\n') {
+                            chars.next();
+                        } else {
+                            return None;
+                        }
+                    }
+                    Some(next @ ('"' | '\\' | '$' | '`')) => {
+                        current.push(next);
+                    }
+                    Some(other) => {
+                        current.push('\\');
+                        current.push(other);
+                    }
+                },
+                '`' => return None,
+                '$' => match chars.peek() {
+                    Some('(') | Some('{') => return None,
+                    _ => current.push('$'),
+                },
+                _ => {
+                    current.push(ch);
+                }
+            },
+        }
+    }
+
+    if state != QuoteState::Unquoted {
+        return None;
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+    Some(tokens)
+}
+
+/// Check whether a raw shell command line is strictly a single invocation of an allowlisted
+/// `ORCHESTRATOR_TAU_SUBCOMMANDS` command with zero shell chaining, redirection, or command
+/// substitution. Works seamlessly with multiline `--prompt` arguments and `BypassSandbox=true`.
+pub fn is_orchestrator_allowed_tau_command_line(cmd: &str, allowed_tau_exes: &[PathBuf]) -> bool {
+    let Some(argv) = parse_safe_single_shell_command(cmd) else {
+        return false;
+    };
+    if argv.len() < 2 {
+        return false;
+    }
+
+    let bin = argv[0].as_str();
+    let bin_ok = if bin == "tau" {
+        true
+    } else {
+        let p = Path::new(bin);
+        if !p.is_absolute() {
+            false
+        } else if allowed_tau_exes.iter().any(|allowed| allowed == p) {
+            true
+        } else if let Ok(canon) = std::fs::canonicalize(p) {
+            allowed_tau_exes.iter().any(|allowed| allowed == &canon)
+        } else {
+            false
+        }
+    };
+    if !bin_ok {
+        return false;
+    }
+
+    let sub = argv[1].as_str();
+    ORCHESTRATOR_TAU_SUBCOMMANDS.contains(&sub)
+}
+
+/// Extract the command line string from an ACP `session/request_permission` `rawInput` payload.
+pub fn extract_permission_command_line(raw_input: &Value) -> Option<&str> {
+    raw_input
+        .get("CommandLine")
+        .or_else(|| raw_input.get("command"))
+        .or_else(|| raw_input.get("cmd"))
+        .and_then(|v| v.as_str())
+}
+
+/// Evaluate whether an inbound ACP `session/request_permission` in `mode = "orchestrator"`
+/// should be auto-approved (`allow_once`) as an allowlisted `tau` CLI subcommand — including
+/// when `BypassSandbox = true` or when `--prompt` spans multiple lines.
+pub fn is_orchestrator_allowed_tau_permission_request(
+    tool_name: &str,
+    tool_kind: &str,
+    raw_input: &Value,
+    allowed_tau_exes: &[PathBuf],
+) -> bool {
+    let kind_lower = tool_kind.trim().to_ascii_lowercase();
+    let name_lower = tool_name.trim().to_ascii_lowercase();
+    let is_exec_tool = (kind_lower == "execute"
+        || (kind_lower.is_empty() && name_lower == "run_command"))
+        && !matches!(
+            name_lower.as_str(),
+            "write_file" | "edit_file" | "read_file" | "delete_file" | "multi_edit"
+        );
+    if !is_exec_tool {
+        return false;
+    }
+    let Some(cmd) = extract_permission_command_line(raw_input) else {
+        return false;
+    };
+    is_orchestrator_allowed_tau_command_line(cmd, allowed_tau_exes)
+}
+
 impl ManagedAgyPlan {
     /// Construct the effective argv for spawning `agy acp` without duplicating flags:
     /// - `Trusted`: removes `--sandbox`, ensures `--dangerously-skip-permissions`.
-    /// - `Managed` / `Locked`: removes `--dangerously-skip-permissions`, ensures `--sandbox`.
+    /// - `Managed` / `Locked` / `Orchestrator`: removes `--dangerously-skip-permissions`,
+    ///   and includes `--sandbox` iff `enable_terminal_sandbox` is `true` (removing it otherwise).
     /// - Ensures `--cli_dir_name <cli_dir_name>` appears once (updating in-place if overridden).
     /// - Appends repeatable `--add-dir <dir>` for each `extra_dirs` entry not already present.
     pub fn build_effective_args(&self, base_args: &[String]) -> Vec<String> {
@@ -147,7 +399,7 @@ impl ManagedAgyPlan {
 
             // Handle trust-tier mutually exclusive flags
             if arg == "--sandbox" {
-                if self.mode == AgyPermissionMode::Trusted {
+                if self.mode == AgyPermissionMode::Trusted || !self.enable_terminal_sandbox {
                     i += 1;
                     continue;
                 }
@@ -233,7 +485,7 @@ impl ManagedAgyPlan {
             AgyPermissionMode::Managed
             | AgyPermissionMode::Locked
             | AgyPermissionMode::Orchestrator => {
-                if !has_sandbox {
+                if self.enable_terminal_sandbox && !has_sandbox {
                     out.push("--sandbox".to_string());
                 }
             }
@@ -653,41 +905,68 @@ fn build_plan_from_sources(
     )?;
 
     // Resolve target user's $HOME (respecting `run_as_user` when set)
-    let target_home: Option<PathBuf> = match profile.run_as_user.as_deref() {
-        Some(user) => lookup_user_home(user),
-        None => std::env::var("HOME").ok().map(PathBuf::from),
-    };
+    let target_home: Option<PathBuf> = resolve_target_home(profile.run_as_user.as_deref());
 
     // Determine boolean defaults based on mode
-    let (auto_add_state_dir, seed_tau_commands, allow_memory_writes) = match mode {
-        AgyPermissionMode::Locked => {
-            let src = p_perms.or(b_perms);
-            (
-                src.and_then(|s| s.auto_add_state_dir).unwrap_or(false),
-                src.and_then(|s| s.seed_tau_commands).unwrap_or(false),
+    let (auto_add_state_dir, seed_tau_commands, allow_memory_writes, enable_terminal_sandbox) =
+        match mode {
+            AgyPermissionMode::Locked => {
+                let src = p_perms.or(b_perms);
+                (
+                    src.and_then(|s| s.auto_add_state_dir).unwrap_or(false),
+                    src.and_then(|s| s.seed_tau_commands).unwrap_or(false),
+                    false,
+                    // Locked mode ALWAYS enforces OS terminal sandbox.
+                    true,
+                )
+            }
+            AgyPermissionMode::Orchestrator => {
+                let src = p_perms.or_else(|| {
+                    if b_perms.and_then(|b| b.mode) == Some(AgyPermissionMode::Orchestrator) {
+                        b_perms
+                    } else {
+                        None
+                    }
+                });
+                (
+                    src.and_then(|s| s.auto_add_state_dir).unwrap_or(false),
+                    src.and_then(|s| s.seed_tau_commands).unwrap_or(true),
+                    src.and_then(|s| s.allow_memory_writes).unwrap_or(true),
+                    // Default to `false` in orchestrator mode so allowlisted `tau` CLI commands
+                    // execute in a single fast hop (no sandbox EPERM on ~/.config/tau or localhost
+                    // HTTP) while `toolPermission = "request-review"`, `allowNonWorkspaceAccess = false`,
+                    // `permissions.deny`, and `tau`'s ACP permission gate block everything else.
+                    src.and_then(|s| s.sandbox).unwrap_or(false),
+                )
+            }
+            AgyPermissionMode::Managed => (
+                p_perms
+                    .and_then(|p| p.auto_add_state_dir)
+                    .or_else(|| b_perms.and_then(|b| b.auto_add_state_dir))
+                    .unwrap_or(true),
+                p_perms
+                    .and_then(|p| p.seed_tau_commands)
+                    .or_else(|| b_perms.and_then(|b| b.seed_tau_commands))
+                    .unwrap_or(true),
                 false,
-            )
-        }
-        AgyPermissionMode::Orchestrator => {
-            let src = p_perms.or(b_perms);
-            (
-                src.and_then(|s| s.auto_add_state_dir).unwrap_or(false),
-                src.and_then(|s| s.seed_tau_commands).unwrap_or(true),
-                src.and_then(|s| s.allow_memory_writes).unwrap_or(true),
-            )
-        }
-        AgyPermissionMode::Managed | AgyPermissionMode::Trusted => (
-            p_perms
-                .and_then(|p| p.auto_add_state_dir)
-                .or_else(|| b_perms.and_then(|b| b.auto_add_state_dir))
-                .unwrap_or(true),
-            p_perms
-                .and_then(|p| p.seed_tau_commands)
-                .or_else(|| b_perms.and_then(|b| b.seed_tau_commands))
-                .unwrap_or(true),
-            false,
-        ),
-    };
+                p_perms
+                    .and_then(|p| p.sandbox)
+                    .or_else(|| b_perms.and_then(|b| b.sandbox))
+                    .unwrap_or(true),
+            ),
+            AgyPermissionMode::Trusted => (
+                p_perms
+                    .and_then(|p| p.auto_add_state_dir)
+                    .or_else(|| b_perms.and_then(|b| b.auto_add_state_dir))
+                    .unwrap_or(true),
+                p_perms
+                    .and_then(|p| p.seed_tau_commands)
+                    .or_else(|| b_perms.and_then(|b| b.seed_tau_commands))
+                    .unwrap_or(true),
+                false,
+                false,
+            ),
+        };
 
     // In `Locked` or `Orchestrator` mode, NEVER inherit permissive allowlists or extra_dirs
     // from a shared backend.
@@ -805,10 +1084,14 @@ fn build_plan_from_sources(
         };
         for sub in subs {
             if mode == AgyPermissionMode::Orchestrator {
-                // Seed both POSIX word-prefix (`agy` v1.5+ schema) and glob-prefix forms.
+                // Seed both POSIX word-prefix (`agy` v1.5+ schema) and glob-prefix forms,
+                // plus `unsandboxed(...)` so `tau` CLI works smoothly when sandbox blocks
+                // `~/.config/tau/config.toml` or localhost HTTP.
                 push_unique(&mut allow_rules, format!("command(tau {sub})"));
+                push_unique(&mut allow_rules, format!("unsandboxed(tau {sub})"));
             }
             push_unique(&mut allow_rules, format!("command(tau {sub}*)"));
+            push_unique(&mut allow_rules, format!("unsandboxed(tau {sub}*)"));
         }
         if let Some(ref exe) = detected_exe {
             let exe_str = exe.display().to_string();
@@ -816,8 +1099,10 @@ fn build_plan_from_sources(
                 for sub in subs {
                     if mode == AgyPermissionMode::Orchestrator {
                         push_unique(&mut allow_rules, format!("command({exe_str} {sub})"));
+                        push_unique(&mut allow_rules, format!("unsandboxed({exe_str} {sub})"));
                     }
                     push_unique(&mut allow_rules, format!("command({exe_str} {sub}*)"));
+                    push_unique(&mut allow_rules, format!("unsandboxed({exe_str} {sub}*)"));
                 }
             }
         }
@@ -904,6 +1189,7 @@ fn build_plan_from_sources(
         ask_rules,
         deny_rules,
         strict_orchestrator_settings: mode == AgyPermissionMode::Orchestrator,
+        enable_terminal_sandbox,
     })
 }
 
@@ -940,6 +1226,7 @@ pub fn sync_all_managed_permissions(
             &plan.ask_rules,
             &plan.deny_rules,
             plan.strict_orchestrator_settings,
+            plan.enable_terminal_sandbox,
         ) {
             Ok(()) => {
                 info!(
@@ -988,14 +1275,21 @@ pub fn merge_settings_json(
     managed_ask: &[String],
     managed_deny: &[String],
 ) -> Result<String> {
-    merge_settings_json_with_options(existing, managed_allow, managed_ask, managed_deny, false)
+    merge_settings_json_with_options(
+        existing,
+        managed_allow,
+        managed_ask,
+        managed_deny,
+        false,
+        true,
+    )
 }
 
 /// Merge managed permission rules into `settings.json`.
 ///
 /// When `strict_orchestrator` is `true` (`mode = "orchestrator"`), writes schema-valid `agy`
 /// top-level guardrails (`agentMode = ""`, `toolPermission = "request-review"`,
-/// `allowNonWorkspaceAccess = false`, `enableTerminalSandbox = true`) and replaces
+/// `allowNonWorkspaceAccess = false`, `enableTerminalSandbox = enable_terminal_sandbox`) and replaces
 /// `permissions.{allow,ask,deny}` cleanly with the exact managed lists so stale permissive
 /// grants cannot persist while still preserving unrelated keys (`$schema`, `theme`, etc.).
 pub fn merge_settings_json_with_options(
@@ -1004,6 +1298,7 @@ pub fn merge_settings_json_with_options(
     managed_ask: &[String],
     managed_deny: &[String],
     strict_orchestrator: bool,
+    enable_terminal_sandbox: bool,
 ) -> Result<String> {
     let mut root: Map<String, Value> = match existing {
         Some(raw) if !raw.trim().is_empty() => {
@@ -1024,7 +1319,10 @@ pub fn merge_settings_json_with_options(
             Value::String("request-review".to_string()),
         );
         root.insert("allowNonWorkspaceAccess".to_string(), Value::Bool(false));
-        root.insert("enableTerminalSandbox".to_string(), Value::Bool(true));
+        root.insert(
+            "enableTerminalSandbox".to_string(),
+            Value::Bool(enable_terminal_sandbox),
+        );
     }
 
     let perms_entry = root
@@ -1078,7 +1376,14 @@ pub fn sync_settings_file(
     managed_ask: &[String],
     managed_deny: &[String],
 ) -> Result<()> {
-    sync_settings_file_with_options(path, managed_allow, managed_ask, managed_deny, false)
+    sync_settings_file_with_options(
+        path,
+        managed_allow,
+        managed_ask,
+        managed_deny,
+        false,
+        true,
+    )
 }
 
 /// Atomically read-merge-write a managed `settings.json` file with optional strict orchestrator
@@ -1089,6 +1394,7 @@ pub fn sync_settings_file_with_options(
     managed_ask: &[String],
     managed_deny: &[String],
     strict_orchestrator: bool,
+    enable_terminal_sandbox: bool,
 ) -> Result<()> {
     let parent = path
         .parent()
@@ -1109,6 +1415,7 @@ pub fn sync_settings_file_with_options(
         managed_ask,
         managed_deny,
         strict_orchestrator,
+        enable_terminal_sandbox,
     )
     .with_context(|| format!("failed to merge managed permissions into {}", path.display()))?;
 
@@ -1559,6 +1866,7 @@ primary_backend = "agy"
             ask_rules: vec![],
             deny_rules: vec![],
             strict_orchestrator_settings: false,
+            enable_terminal_sandbox: true,
         };
         let base = vec![
             "acp".into(),
@@ -1589,6 +1897,7 @@ primary_backend = "agy"
         // Trusted mode strips --sandbox and injects --dangerously-skip-permissions
         let mut trusted_plan = managed_plan.clone();
         trusted_plan.mode = AgyPermissionMode::Trusted;
+        trusted_plan.enable_terminal_sandbox = false;
         trusted_plan.cli_dir_name = "tau-trusted".into();
         let eff_trusted = trusted_plan.build_effective_args(&[
             "acp".into(),
@@ -1624,6 +1933,7 @@ primary_backend = "agy"
             ask_rules: vec![],
             deny_rules: vec![],
             strict_orchestrator_settings: false,
+            enable_terminal_sandbox: true,
         };
         let eff_locked = locked_plan.build_effective_args(&[
             "acp".into(),
@@ -2023,9 +2333,22 @@ mode = "orchestrator"
                 "missing command(tau {sub}*)"
             );
             assert!(
+                orch.allow_rules.contains(&format!("unsandboxed(tau {sub})")),
+                "missing unsandboxed(tau {sub})"
+            );
+            assert!(
+                orch.allow_rules.contains(&format!("unsandboxed(tau {sub}*)")),
+                "missing unsandboxed(tau {sub}*)"
+            );
+            assert!(
                 orch.allow_rules
                     .contains(&format!("command(/opt/bin/tau {sub})")),
                 "missing command(/opt/bin/tau {sub})"
+            );
+            assert!(
+                orch.allow_rules
+                    .contains(&format!("unsandboxed(/opt/bin/tau {sub})")),
+                "missing unsandboxed(/opt/bin/tau {sub})"
             );
         }
         for denied in ["bash", "sh", "cargo", "git", "ssh", "python3", "curl"] {
@@ -2035,12 +2358,24 @@ mode = "orchestrator"
             );
         }
 
-        let orch_args = orch.build_effective_args(&cfg.raw.backends["agy"].args);
+        assert!(
+            !orch.enable_terminal_sandbox,
+            "orchestrator defaults to enable_terminal_sandbox = false for single-hop tau CLI"
+        );
+        let orch_args = orch.build_effective_args(&[
+            "acp".into(),
+            "--stdio".into(),
+            "--sandbox".into(),
+            "--dangerously-skip-permissions".into(),
+        ]);
         assert!(
             !orch_args.contains(&"--dangerously-skip-permissions".to_string()),
             "orchestrator must strip --dangerously-skip-permissions; got {orch_args:?}"
         );
-        assert!(orch_args.contains(&"--sandbox".to_string()));
+        assert!(
+            !orch_args.contains(&"--sandbox".to_string()),
+            "default orchestrator omits --sandbox so allowlisted tau CLI runs in one hop; got {orch_args:?}"
+        );
         assert!(
             orch_args
                 .windows(2)
@@ -2188,7 +2523,7 @@ mode = "orchestrator"
         assert_eq!(orch_doc["agentMode"], "");
         assert_eq!(orch_doc["toolPermission"], "request-review");
         assert_eq!(orch_doc["allowNonWorkspaceAccess"], false);
-        assert_eq!(orch_doc["enableTerminalSandbox"], true);
+        assert_eq!(orch_doc["enableTerminalSandbox"], false);
 
         let orch_allow: Vec<&str> = orch_doc["permissions"]["allow"]
             .as_array()
@@ -2198,6 +2533,8 @@ mode = "orchestrator"
             .collect();
         assert!(orch_allow.contains(&"command(tau delegate)"));
         assert!(orch_allow.contains(&"command(tau delegate*)"));
+        assert!(orch_allow.contains(&"unsandboxed(tau delegate)"));
+        assert!(orch_allow.contains(&"unsandboxed(tau delegate*)"));
         assert!(!orch_allow.contains(&"command(cargo test*)"));
         assert!(!orch_allow.contains(&"command(bash *)"));
 
@@ -2576,5 +2913,178 @@ token_env = "TG_11"
         )
         .unwrap()
         .is_none());
+    }
+
+    #[test]
+    fn orchestrator_optional_sandbox_true_reenables_sandbox_flag_and_setting() {
+        let tmp = TempDir::new().unwrap();
+        let gemini_dir = tmp.path().join(".gemini");
+        let cfg = parse_resolved(
+            r#"
+[hub]
+name = "orch-sb"
+state_db = "/tmp/tau-orch-sb/tau.sqlite"
+[security]
+allowed_telegram_user_ids = [123456789]
+[backends.agy]
+kind = "acp"
+command = "/usr/local/bin/agy"
+args = ["acp", "--stdio"]
+[profiles.main]
+enabled = true
+workspace = "/tmp/tau-orch-sb-ws"
+primary_backend = "agy"
+[profiles.main.permissions]
+mode = "orchestrator"
+sandbox = true
+"#,
+        );
+
+        let orch = resolve_managed_plan(
+            &cfg,
+            "main",
+            &cfg.raw.profiles["main"],
+            "agy",
+            &cfg.raw.backends["agy"],
+            Some(&gemini_dir),
+            Some(Path::new("/opt/bin/tau")),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(orch.enable_terminal_sandbox);
+        let eff = orch.build_effective_args(&cfg.raw.backends["agy"].args);
+        assert!(eff.contains(&"--sandbox".to_string()));
+        assert!(!eff.contains(&"--dangerously-skip-permissions".to_string()));
+
+        sync_all_managed_permissions(&cfg, Some(&gemini_dir)).unwrap();
+        let orch_path = gemini_dir.join("antigravity-cli/tau-main-orchestrator/settings.json");
+        let doc: Value =
+            serde_json::from_str(&std::fs::read_to_string(&orch_path).unwrap()).unwrap();
+        assert_eq!(doc["enableTerminalSandbox"], true);
+        assert_eq!(doc["toolPermission"], "request-review");
+        assert_eq!(doc["allowNonWorkspaceAccess"], false);
+    }
+
+    #[test]
+    fn orchestrator_tau_command_allowlist_approves_multiline_and_unsandboxed_and_blocks_injection() {
+        let allowed_exes = vec![
+            PathBuf::from("/opt/bin/tau"),
+            PathBuf::from("/home/alice/.local/bin/tau"),
+        ];
+
+        // 1. All 16 allowlisted subcommands pass
+        for sub in ORCHESTRATOR_TAU_SUBCOMMANDS {
+            let cmd = format!("tau {sub} --help");
+            assert!(
+                is_orchestrator_allowed_tau_command_line(&cmd, &allowed_exes),
+                "expected allowlisted command to pass: {cmd}"
+            );
+            let abs_cmd = format!("/opt/bin/tau {sub} --help");
+            assert!(
+                is_orchestrator_allowed_tau_command_line(&abs_cmd, &allowed_exes),
+                "expected trusted absolute tau path to pass: {abs_cmd}"
+            );
+        }
+
+        // 2. Multiline --prompt inside double quotes, single quotes, and backslash line continuation
+        assert!(is_orchestrator_allowed_tau_command_line(
+            "tau delegate --profile main --prompt \"Line 1\nLine 2: run cargo test && cargo clippy; a | b > c\"",
+            &allowed_exes,
+        ));
+        assert!(is_orchestrator_allowed_tau_command_line(
+            "tau delegate --profile main --prompt 'Line 1\nLine 2 with literal $(not_exec) and `ticks` ; && ||'",
+            &allowed_exes,
+        ));
+        assert!(is_orchestrator_allowed_tau_command_line(
+            "tau delegate --profile main \\\n  --prompt \"hello world\"",
+            &allowed_exes,
+        ));
+        // Escaped dollar and backtick inside double quotes are literal in POSIX shell
+        assert!(is_orchestrator_allowed_tau_command_line(
+            "tau delegate --profile main --prompt \"cost is \\$5 and \\`code\\` and \\$(literal)\"",
+            &allowed_exes,
+        ));
+
+        // 3. Full ACP permission payload with BypassSandbox = true and multiline prompt
+        let raw_multiline_unsandboxed = serde_json::json!({
+            "BypassSandbox": true,
+            "CommandLine": "tau delegate --profile main --prompt \"Fix bug 1\nFix bug 2\"",
+            "WaitMsBeforeAsync": 5000
+        });
+        assert!(is_orchestrator_allowed_tau_permission_request(
+            "run_command",
+            "execute",
+            &raw_multiline_unsandboxed,
+            &allowed_exes,
+        ));
+        let raw_board_unsandboxed = serde_json::json!({
+            "BypassSandbox": true,
+            "CommandLine": "/home/alice/.local/bin/tau board list",
+            "WaitMsBeforeAsync": 5000
+        });
+        assert!(is_orchestrator_allowed_tau_permission_request(
+            "run_command",
+            "execute",
+            &raw_board_unsandboxed,
+            &allowed_exes,
+        ));
+
+        // 4. Strictly reject shell chaining, piping, redirection, subshells, expansion, and unquoted newlines
+        let rejected_cmds = [
+            "tau delegate --prompt hi; rm -rf /",
+            "tau delegate --prompt hi && rm -rf /",
+            "tau delegate --prompt hi || rm -rf /",
+            "tau delegate --prompt hi | sh",
+            "tau delegate --prompt hi &",
+            "tau delegate --prompt `rm -rf /`",
+            "tau delegate --prompt $(rm -rf /)",
+            "tau delegate --prompt \"hi $(rm -rf /)\"",
+            "tau delegate --prompt \"hi \\\\$(rm -rf /)\"",
+            "tau delegate --prompt \"hi `rm -rf /`\"",
+            "tau delegate --prompt \"hi ${IFS}bad\"",
+            "tau delegate --prompt hi\nrm -rf /",
+            "tau status > /tmp/out",
+            "tau status < /etc/passwd",
+            "tau status # comment",
+            "tau delegate --prompt \"unterminated",
+            "tau delegate --prompt 'unterminated",
+            "tau status\\",
+            "(tau status)",
+            "{ tau status; }",
+            // Non-allowlisted tau subcommands
+            "tau update",
+            "tau run",
+            "tau init",
+            "tau trigger --profile main --gate \"rm -rf /\"",
+            "tau --config /tmp/evil.toml status",
+            "tau",
+            // Non-allowlisted binaries, untrusted tau paths, and env overrides
+            "cargo test --locked",
+            "git status",
+            "bash -c \"tau status\"",
+            "/tmp/evil/tau delegate --prompt hi",
+            "./tau status",
+            "PATH=/tmp/evil tau status",
+        ];
+        for bad in rejected_cmds {
+            assert!(
+                !is_orchestrator_allowed_tau_command_line(bad, &allowed_exes),
+                "MUST reject unsafe or non-allowlisted command: {bad:?}"
+            );
+        }
+
+        // 5. Never approve non-execute tools even if rawInput carries a valid CommandLine
+        assert!(!is_orchestrator_allowed_tau_permission_request(
+            "write_file",
+            "edit",
+            &raw_board_unsandboxed,
+            &allowed_exes,
+        ));
+        assert!(!is_orchestrator_allowed_tau_permission_request(
+            "edit_file",
+            "execute",
+            &raw_board_unsandboxed,
+            &allowed_exes,
+        ));
     }
 }

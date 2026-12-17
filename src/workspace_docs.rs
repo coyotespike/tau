@@ -287,7 +287,7 @@ pub fn render_managed_block_for_version(
                 "- **Delegate heavy work:** Use `tau delegate --profile {profile_name} --prompt \"...\"` (workers run in `{worker_mode}` mode) instead of blocking in-process subagents. Steer running jobs via `tau job steer <id> --prompt \"...\"`; inspect via `tau job list|status|logs <id>` or `/jobs`."
             ));
             lines.push(
-                "- **Allowlisted `tau` commands:** `delegate`, `job`, `status`, `search`, `memory`, `board`, `usage`, `peer`, `kv`, `insights`, `review`, `doctor`, `send`, `send-media`, `skills`, `solveit`."
+                "- **Allowlisted `tau` commands:** `delegate`, `job`, `status`, `search`, `memory`, `board`, `usage`, `peer`, `kv`, `insights`, `review`, `doctor`, `send`, `send-media`, `skills`, `solveit`. If a terminal sandbox blocks `~/.config/tau` or localhost HTTP, run allowlisted `tau` commands with `BypassSandbox=true` (auto-approved in orchestrator mode)."
                     .to_string(),
             );
         }

@@ -71,19 +71,67 @@ pub fn find_option_by_kind<'a>(
     options.iter().find(|o| o.kind == kind)
 }
 
-/// Find the best reject option in priority order:
-/// 1. `kind == "reject_once"`
-/// 2. any `kind` containing `"reject"`
-/// 3. `option_id` matching `"deny"` (ASCII case-insensitive)
-pub fn find_reject_option(options: &[PermissionOption]) -> Option<&PermissionOption> {
+/// Find a single-use allow option (`allow_once`), strictly never selecting `allow_always`.
+pub fn find_allow_once_option(options: &[PermissionOption]) -> Option<&PermissionOption> {
     options
         .iter()
-        .find(|o| o.kind == "reject_once")
-        .or_else(|| options.iter().find(|o| o.kind.contains("reject")))
+        .find(|o| o.kind.eq_ignore_ascii_case("allow_once"))
+        .or_else(|| {
+            options.iter().find(|o| {
+                let kind_l = o.kind.to_ascii_lowercase();
+                !kind_l.contains("always")
+                    && !kind_l.contains("reject")
+                    && !kind_l.contains("deny")
+                    && (o.option_id.eq_ignore_ascii_case("allow_once")
+                        || o.option_id.eq_ignore_ascii_case("allow"))
+            })
+        })
+        .or_else(|| {
+            options.iter().find(|o| {
+                let kind_l = o.kind.to_ascii_lowercase();
+                kind_l.contains("allow") && !kind_l.contains("always")
+            })
+        })
+}
+
+/// Find the best reject option in priority order:
+/// 1. `kind == "reject_once"` (case-insensitive)
+/// 2. any non-always `kind` containing `"reject"`
+/// 3. any `kind` containing `"reject"` (e.g. `reject_always`)
+/// 4. `option_id` matching `"reject_once"`, `"reject"`, or `"deny"` (non-allow kind)
+/// 5. `kind` containing `"deny"` or `name` matching `"deny"` / `"reject"` (non-allow kind)
+pub fn find_reject_option(options: &[PermissionOption]) -> Option<&PermissionOption> {
+    let is_allow = |o: &PermissionOption| o.kind.to_ascii_lowercase().contains("allow");
+
+    options
+        .iter()
+        .find(|o| o.kind.eq_ignore_ascii_case("reject_once"))
+        .or_else(|| {
+            options.iter().find(|o| {
+                let kind_l = o.kind.to_ascii_lowercase();
+                kind_l.contains("reject") && !kind_l.contains("always")
+            })
+        })
         .or_else(|| {
             options
                 .iter()
-                .find(|o| o.option_id.eq_ignore_ascii_case("deny"))
+                .find(|o| o.kind.to_ascii_lowercase().contains("reject"))
+        })
+        .or_else(|| {
+            options.iter().find(|o| {
+                !is_allow(o)
+                    && (o.option_id.eq_ignore_ascii_case("reject_once")
+                        || o.option_id.eq_ignore_ascii_case("reject")
+                        || o.option_id.eq_ignore_ascii_case("deny"))
+            })
+        })
+        .or_else(|| {
+            options.iter().find(|o| {
+                !is_allow(o)
+                    && (o.kind.to_ascii_lowercase().contains("deny")
+                        || o.name.trim().eq_ignore_ascii_case("deny")
+                        || o.name.trim().eq_ignore_ascii_case("reject"))
+            })
         })
 }
 

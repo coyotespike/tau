@@ -536,6 +536,15 @@ fn redact_stderr_line(line: &str) -> String {
     line.to_string()
 }
 
+fn wire_reject_or_cancel_outcome(options: &[PermissionOption]) -> wire::PermissionOutcome {
+    match crate::approval::reject_or_cancel_decision(options) {
+        PermissionDecision::Selected { option_id } => {
+            wire::PermissionOutcome::Selected { option_id }
+        }
+        PermissionDecision::Cancelled => wire::PermissionOutcome::Cancelled,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_stdout_demux(
     epoch: u64,
@@ -658,6 +667,7 @@ async fn run_stdout_demux(
                                 }
                                 Some(SessionModeState::Idle) => {
                                     drop(map);
+                                    let fallback_options = params.options.clone();
                                     let obs = idle_observers
                                         .lock()
                                         .await
@@ -700,24 +710,24 @@ async fn run_stdout_demux(
                                         false
                                     };
                                     if !forwarded {
-                                        // No active turn or idle observer; reply cancelled so agent never hangs.
+                                        // No active turn or idle observer; prefer reject_once over cancelled so agent never hangs.
                                         let reply = json!({
                                             "jsonrpc": "2.0",
                                             "id": req_id,
                                             "result": wire::PermissionOutcomeEnvelope {
-                                                outcome: wire::PermissionOutcome::Cancelled,
+                                                outcome: wire_reject_or_cancel_outcome(&fallback_options),
                                             }
                                         });
                                         let _ = stdin_tx.send(format!("{}\n", reply));
                                     }
                                 }
                                 Some(SessionModeState::Loading) | None => {
-                                    // No active turn for this session; reply cancelled so agent never hangs.
+                                    // No active turn for this session; prefer reject_once over cancelled so agent never hangs.
                                     let reply = json!({
                                         "jsonrpc": "2.0",
                                         "id": req_id,
                                         "result": wire::PermissionOutcomeEnvelope {
-                                            outcome: wire::PermissionOutcome::Cancelled,
+                                            outcome: wire_reject_or_cancel_outcome(&params.options),
                                         }
                                     });
                                     let _ = stdin_tx.send(format!("{}\n", reply));

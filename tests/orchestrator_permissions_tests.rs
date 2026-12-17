@@ -215,7 +215,116 @@ for raw in sys.stdin:
             "text": prompt_text,
         })
         perm_outcome = None
-        if "TRIGGER_PERM" in prompt_text:
+        if "TRIGGER_PERM_TAU_MULTILINE" in prompt_text:
+            send({
+                "jsonrpc": "2.0",
+                "id": "perm-tau-multi",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": sid,
+                    "toolCall": {
+                        "toolCallId": "tc-tau-multi",
+                        "name": "run_command",
+                        "kind": "execute",
+                        "title": "tau delegate multiline",
+                        "rawInput": {
+                            "BypassSandbox": True,
+                            "CommandLine": "tau delegate --profile orch --prompt \"Line 1\nLine 2: fix tests && clippy\""
+                        }
+                    },
+                    "options": [
+                        {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                        {"optionId": "always", "name": "Always Allow", "kind": "allow_always"},
+                        {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+                    ]
+                }
+            })
+            resp_line = sys.stdin.readline()
+            resp = json.loads(resp_line)
+            perm_outcome = resp.get("result", {}).get("outcome")
+            record({"event": "perm_response", "case": "tau_multiline", "outcome": perm_outcome})
+        elif "TRIGGER_PERM_TAU_BOARD_UNSANDBOXED" in prompt_text:
+            send({
+                "jsonrpc": "2.0",
+                "id": "perm-tau-board",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": sid,
+                    "toolCall": {
+                        "toolCallId": "tc-tau-board",
+                        "name": "run_command",
+                        "kind": "execute",
+                        "title": "tau board list",
+                        "rawInput": {
+                            "BypassSandbox": True,
+                            "CommandLine": "tau board list"
+                        }
+                    },
+                    "options": [
+                        {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                        {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+                    ]
+                }
+            })
+            resp_line = sys.stdin.readline()
+            resp = json.loads(resp_line)
+            perm_outcome = resp.get("result", {}).get("outcome")
+            record({"event": "perm_response", "case": "tau_board", "outcome": perm_outcome})
+        elif "TRIGGER_PERM_INJECTION" in prompt_text:
+            send({
+                "jsonrpc": "2.0",
+                "id": "perm-inject",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": sid,
+                    "toolCall": {
+                        "toolCallId": "tc-inject",
+                        "name": "run_command",
+                        "kind": "execute",
+                        "title": "tau delegate --prompt hi; rm -rf /",
+                        "rawInput": {
+                            "BypassSandbox": True,
+                            "CommandLine": "tau delegate --prompt hi; rm -rf /"
+                        }
+                    },
+                    "options": [
+                        {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                        {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+                    ]
+                }
+            })
+            resp_line = sys.stdin.readline()
+            resp = json.loads(resp_line)
+            perm_outcome = resp.get("result", {}).get("outcome")
+            record({"event": "perm_response", "case": "injection", "outcome": perm_outcome})
+        elif "TRIGGER_PERM_EMPTY_TURN" in prompt_text:
+            send({
+                "jsonrpc": "2.0",
+                "id": "perm-empty",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": sid,
+                    "toolCall": {
+                        "toolCallId": "tc-empty",
+                        "name": "run_command",
+                        "kind": "execute",
+                        "title": "ls /tmp",
+                        "rawInput": {"CommandLine": "ls /tmp"}
+                    },
+                    "options": [
+                        {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                        {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+                    ]
+                }
+            })
+            resp_line = sys.stdin.readline()
+            resp = json.loads(resp_line)
+            perm_outcome = resp.get("result", {}).get("outcome")
+            record({"event": "perm_response", "case": "empty_turn", "outcome": perm_outcome})
+            # Simulate agy acp v1.6.0 ending the turn immediately with zero text after reject_once
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+            continue
+        elif "TRIGGER_PERM" in prompt_text:
             send({
                 "jsonrpc": "2.0",
                 "id": "perm-1",
@@ -449,8 +558,8 @@ ack_reaction = "none"
         "interactive turn must use orchestrator cli_dir_name; got: {reply1}"
     );
     assert!(
-        reply1.contains("--sandbox"),
-        "interactive orchestrator turn must pass --sandbox; got: {reply1}"
+        !reply1.contains("--sandbox"),
+        "default interactive orchestrator turn omits --sandbox for single-hop tau CLI; got: {reply1}"
     );
     assert!(
         !reply1.contains("--dangerously-skip-permissions"),
@@ -458,7 +567,7 @@ ack_reaction = "none"
     );
     assert!(
         reply1.contains("'optionId': 'deny'"),
-        "interactive orchestrator must auto-deny non-allowlisted permission request; got: {reply1}"
+        "interactive orchestrator must select reject_once ('deny') so model can recover instead of cancelled; got: {reply1}"
     );
 
     // Ensure no Telegram permission prompt was posted
@@ -575,7 +684,7 @@ ack_reaction = "none"
         .iter()
         .find(|a| a.iter().any(|x| x == "tau-orch-orchestrator"))
         .expect("missing orchestrator ACP spawn");
-    assert!(orch_spawn.contains(&"--sandbox".to_string()));
+    assert!(!orch_spawn.contains(&"--sandbox".to_string()));
     assert!(!orch_spawn.contains(&"--dangerously-skip-permissions".to_string()));
     assert!(!orch_spawn.contains(&extra_code_dir.display().to_string()));
 
@@ -636,5 +745,219 @@ ack_reaction = "none"
         !prompts[2].1.contains("[Runtime permissions: orchestrator mode"),
         "worker prompt must not include orchestrator restriction note; got: {}",
         prompts[2].1
+    );
+}
+
+#[tokio::test]
+async fn orchestrator_auto_approves_allowlisted_tau_blocks_injection_and_prevents_no_text_drop() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    let gemini_dir = tmp.path().join(".gemini");
+    let state_db = tmp.path().join("state/tau.sqlite");
+    let log_path = tmp.path().join("mock_acp_perm_cases.jsonl");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(state_db.parent().unwrap()).unwrap();
+
+    let script = write_recording_mock_acp(tmp.path());
+    let python = which_python3();
+
+    let cfg_toml = format!(
+        r#"
+[hub]
+name = "orch-perm-cases"
+state_db = {:?}
+max_warm_processes = 4
+
+[security]
+allowed_telegram_user_ids = [42]
+
+[backends.agy]
+kind = "acp"
+command = {:?}
+args = [{:?}, "acp", "--stdio", "--sandbox"]
+allowed_origins = ["telegram", "delegate"]
+[backends.agy.env]
+MOCK_ACP_LOG = {:?}
+
+[profiles.orch]
+enabled = true
+workspace = {:?}
+primary_backend = "agy"
+approval_policy = "telegram_interactive"
+[profiles.orch.permissions]
+mode = "orchestrator"
+sandbox = true
+[profiles.orch.telegram]
+token_env = "DUMMY_TOKEN"
+stream_edits = false
+default_chat_id = 42
+ack_reaction = "none"
+"#,
+        state_db.display().to_string(),
+        python,
+        script.display().to_string(),
+        log_path.display().to_string(),
+        ws.display().to_string(),
+    );
+
+    let raw: TauConfig = toml::from_str(&cfg_toml).unwrap();
+    let resolved = Arc::new(ResolvedConfig::from_raw(raw).unwrap());
+    sync_all_managed_permissions(&resolved, Some(&gemini_dir)).unwrap();
+
+    // Verify optional `sandbox = true` writes enableTerminalSandbox = true while seeding unsandboxed rules
+    let settings_text = std::fs::read_to_string(
+        gemini_dir.join("antigravity-cli/tau-orch-orchestrator/settings.json"),
+    )
+    .unwrap();
+    let settings_json: Value = serde_json::from_str(&settings_text).unwrap();
+    assert_eq!(settings_json["enableTerminalSandbox"], true);
+
+    let db = Db::open(&resolved.state_db_path).unwrap();
+    let job_mgr = Arc::new(JobManager::new(db.clone(), 2));
+    let tg = MockTelegramHarness::start("orch").await;
+
+    let mut backends: HashMap<String, Arc<dyn AgentBackend>> = HashMap::new();
+    let acp_backend = Arc::new(AcpBackend::new(
+        "agy".to_string(),
+        resolved.raw.backends["agy"].clone(),
+        4,
+    ));
+    backends.insert("agy".to_string(), acp_backend);
+
+    let runner = ProfileRunner::new_with_jobs(
+        "orch".to_string(),
+        resolved.raw.profiles["orch"].clone(),
+        Arc::clone(&resolved),
+        db.clone(),
+        Arc::new(backends),
+        Some(Arc::clone(&tg.client)),
+        Arc::clone(&job_mgr),
+    );
+
+    let make_msg = |id: i64, text: &str| TgMessage {
+        message_id: id,
+        message_thread_id: None,
+        from: Some(TgUser {
+            id: 42,
+            username: Some("owner".to_string()),
+        }),
+        chat: TgChat {
+            id: 42,
+            chat_type: "private".to_string(),
+        },
+        text: Some(text.to_string()),
+        caption: None,
+        photo: None,
+        document: None,
+        voice: None,
+    };
+
+    // 1. Multiline `tau delegate` with BypassSandbox=true -> auto-approved with `allow_once`
+    runner
+        .handle_telegram_message(make_msg(10, "TRIGGER_PERM_TAU_MULTILINE"))
+        .await;
+    let reply_multi = tg
+        .wait_for_sent("'optionId': 'allow'", Duration::from_secs(10))
+        .await;
+    assert!(
+        reply_multi.contains("--sandbox"),
+        "explicit sandbox=true opt-in must pass --sandbox; got: {reply_multi}"
+    );
+
+    // 2. Unsandboxed `tau board list` -> auto-approved with `allow_once`
+    runner
+        .handle_telegram_message(make_msg(11, "TRIGGER_PERM_TAU_BOARD_UNSANDBOXED"))
+        .await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let log_txt = std::fs::read_to_string(&log_path).unwrap_or_default();
+        if log_txt.contains("\"case\": \"tau_board\"") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for tau_board");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 3. Shell injection `tau delegate --prompt hi; rm -rf /` -> auto-denied with `reject_once` ('deny')
+    runner
+        .handle_telegram_message(make_msg(12, "TRIGGER_PERM_INJECTION"))
+        .await;
+    let reply_inj = tg
+        .wait_for_sent("'optionId': 'deny'", Duration::from_secs(10))
+        .await;
+    assert!(
+        reply_inj.contains("'outcome': 'selected'") && reply_inj.contains("'optionId': 'deny'"),
+        "injection must be rejected via reject_once ('deny'), not cancelled; got: {reply_inj}"
+    );
+
+    // 4. Empty turn right after orchestrator denial -> actionable notice, NEVER `(no text response)`!
+    runner
+        .handle_telegram_message(make_msg(13, "TRIGGER_PERM_EMPTY_TURN"))
+        .await;
+    let reply_empty = tg
+        .wait_for_sent("Orchestrator mode auto-denied", Duration::from_secs(10))
+        .await;
+    assert!(
+        reply_empty.contains("<code>run_command</code> (<code>ls /tmp</code>)"),
+        "fallback notice must name denied tool; got: {reply_empty}"
+    );
+    assert!(
+        reply_empty.contains("tau delegate --profile orch --prompt"),
+        "fallback notice must include actionable delegate guidance; got: {reply_empty}"
+    );
+
+    // Confirm zero `(no text response)` and zero Telegram interactive permission prompts across all 4 turns
+    {
+        let sent = tg.sent.lock().unwrap();
+        assert!(
+            !sent.iter().any(|m| m.trim() == "(no text response)"),
+            "must never drop a bare (no text response) after orchestrator denial; sent={sent:?}"
+        );
+        assert!(
+            !sent.iter().any(|m| m.contains("Permission requested")),
+            "orchestrator must never emit Telegram approval buttons; sent={sent:?}"
+        );
+    }
+
+    // Verify exact recorded ACP outcomes and SQLite permission_audit entries
+    let raw_events = std::fs::read_to_string(&log_path).unwrap();
+    let perm_events: Vec<Value> = raw_events
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|e| e["event"] == "perm_response")
+        .collect();
+    assert_eq!(perm_events.len(), 4, "expected 4 perm_response events: {perm_events:?}");
+    assert_eq!(perm_events[0]["case"], "tau_multiline");
+    assert_eq!(perm_events[0]["outcome"]["outcome"], "selected");
+    assert_eq!(perm_events[0]["outcome"]["optionId"], "allow");
+    assert_eq!(perm_events[1]["case"], "tau_board");
+    assert_eq!(perm_events[1]["outcome"]["outcome"], "selected");
+    assert_eq!(perm_events[1]["outcome"]["optionId"], "allow");
+    assert_eq!(perm_events[2]["case"], "injection");
+    assert_eq!(perm_events[2]["outcome"]["outcome"], "selected");
+    assert_eq!(perm_events[2]["outcome"]["optionId"], "deny");
+    assert_eq!(perm_events[3]["case"], "empty_turn");
+    assert_eq!(perm_events[3]["outcome"]["outcome"], "selected");
+    assert_eq!(perm_events[3]["outcome"]["optionId"], "deny");
+
+    let audits: Vec<String> = {
+        let conn = rusqlite::Connection::open(&resolved.state_db_path).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT decision FROM permission_audit WHERE profile_name = 'orch' ORDER BY id ASC")
+            .unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    assert_eq!(
+        audits,
+        vec![
+            "policy_orchestrator_allow_tau",
+            "policy_orchestrator_allow_tau",
+            "policy_orchestrator_deny",
+            "policy_orchestrator_deny",
+        ]
     );
 }
