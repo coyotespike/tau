@@ -47,6 +47,7 @@ use tau::update::{run_update, UpdateOptions, UpdateStatus};
 use tau::usage::{collect_usage_report, format_usage_telegram};
 use tau::usage_card::render_usage_card_png;
 use tau::watch::{render_watch_prompt, run_watch, validate_watch_path, WatchConfig};
+use tau::workspace_docs::sync_all_workspace_docs;
 
 #[derive(Debug, Parser)]
 #[command(name = "tau", version, about = "Compliant Rust ACP control plane")]
@@ -330,6 +331,21 @@ enum Commands {
     },
     /// Read-only operator health audit (config, perms, symlinks, binaries, SQLite, budgets, HTTP)
     Doctor {
+        /// Emit machine-readable JSON report
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        /// Sync stale/missing managed workspace instruction blocks (GEMINI.md / CLAUDE.md) before auditing
+        #[arg(long, default_value_t = false)]
+        sync_docs: bool,
+    },
+    /// Sync version-tagged managed instruction blocks in enabled profile workspaces (GEMINI.md / CLAUDE.md)
+    SyncDocs {
+        /// Restrict sync to a single profile name
+        #[arg(long)]
+        profile: Option<String>,
+        /// Check what would change without writing any files
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
         /// Emit machine-readable JSON report
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -963,6 +979,12 @@ async fn main() -> Result<()> {
                 println!("  {}", p.display());
             }
         }
+        if !summary.synced_workspace_docs.is_empty() {
+            println!("Synced managed workspace instruction docs:");
+            for p in &summary.synced_workspace_docs {
+                println!("  {}", p.display());
+            }
+        }
 
         println!("\nNext steps:");
         println!(
@@ -1004,7 +1026,21 @@ async fn main() -> Result<()> {
     }
 
     // Handle `tau doctor` with best-effort config load so broken configs produce a clean FAIL audit.
-    if let Commands::Doctor { json: as_json } = cli.command {
+    if let Commands::Doctor {
+        json: as_json,
+        sync_docs,
+    } = cli.command
+    {
+        if sync_docs {
+            if let Ok(expanded) = expand_tilde(&cli.config) {
+                if let Ok(cfg) = ResolvedConfig::load(&expanded) {
+                    let sync_report = sync_all_workspace_docs(&cfg, None, false);
+                    if !as_json {
+                        println!("{}\n", sync_report.format_human());
+                    }
+                }
+            }
+        }
         let report = run_doctor(&cli.config).await;
         if as_json {
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1993,6 +2029,24 @@ async fn main() -> Result<()> {
                     Ok(())
                 }
             }
+        }
+        Commands::SyncDocs {
+            profile,
+            dry_run,
+            json: as_json,
+        } => {
+            if let Some(ref prof_name) = profile {
+                if !cfg.raw.profiles.contains_key(prof_name) {
+                    bail!("unknown profile '{prof_name}'");
+                }
+            }
+            let report = sync_all_workspace_docs(&cfg, profile.as_deref(), dry_run);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", report.format_human());
+            }
+            Ok(())
         }
         Commands::Peer { action } => run_peer_command(&cfg, action).await,
         Commands::Init { .. }
@@ -3375,6 +3429,19 @@ async fn run_daemon(cfg: Arc<ResolvedConfig>) -> Result<()> {
     sync_all_managed_permissions(&cfg, None)
         .context("failed to synchronize managed agy permission profiles on startup")?;
 
+    // Sync version-tagged managed instruction blocks in enabled profile workspaces (GEMINI.md / CLAUDE.md).
+    // Best-effort per workspace: missing/read-only/run_as_user workspaces log a warning and never block startup.
+    let doc_sync = sync_all_workspace_docs(&cfg, None, false);
+    info!(
+        version = %doc_sync.version,
+        created = doc_sync.created_count(),
+        updated = doc_sync.updated_count(),
+        unchanged = doc_sync.unchanged_count(),
+        skipped = doc_sync.skipped_count(),
+        warnings = doc_sync.warning_count(),
+        "synchronized workspace instruction docs on startup"
+    );
+
     // Build all configured backends (ACP + HeadlessCli)
     let mut backend_map: HashMap<String, Arc<dyn AgentBackend>> = HashMap::new();
     for (id, bcfg) in &cfg.raw.backends {
@@ -3856,7 +3923,40 @@ mod tests {
         }
 
         let c3 = Cli::try_parse_from(["tau", "doctor", "--json"]).unwrap();
-        assert!(matches!(c3.command, Commands::Doctor { json: true }));
+        assert!(matches!(
+            c3.command,
+            Commands::Doctor {
+                json: true,
+                sync_docs: false
+            }
+        ));
+
+        let c3b = Cli::try_parse_from(["tau", "doctor", "--sync-docs"]).unwrap();
+        assert!(matches!(
+            c3b.command,
+            Commands::Doctor {
+                json: false,
+                sync_docs: true
+            }
+        ));
+
+        let c3c = Cli::try_parse_from([
+            "tau",
+            "sync-docs",
+            "--profile",
+            "default",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c3c.command,
+            Commands::SyncDocs {
+                profile: Some(ref p),
+                dry_run: true,
+                json: true
+            } if p == "default"
+        ));
 
         let c4 = Cli::try_parse_from(["tau", "insights", "--days", "14", "--json"]).unwrap();
         assert!(matches!(

@@ -134,14 +134,13 @@ approval_policy = "telegram_interactive"
 approval_allow_always = "show"
 approval_timeout_secs = 300
 policy_locked = false
+# sync_instruction_docs = true           # auto-sync managed block in GEMINI.md/CLAUDE.md on startup
 env_passthrough = ["HOME", "USER", "TMPDIR", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"]
 
 [profiles.chief.permissions]
-cli_dir_name = "tau-chief"
-mode = "managed" # managed | trusted | locked | orchestrator
-# Optional orchestrator split (fast main chat + full-permission delegated workers):
-# mode = "orchestrator"
-# worker_mode = "trusted"
+# Orchestrator-first default for interactive Telegram profiles: fast main chat + trusted background workers
+mode = "orchestrator" # orchestrator | managed | trusted | locked
+worker_mode = "trusted"
 # cli_dir_name = "tau-chief-orchestrator"
 # worker_cli_dir_name = "tau-chief-worker"
 

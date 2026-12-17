@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::agy_perms::sync_all_managed_permissions;
 use crate::config::{ensure_agent_doc_symlinks, expand_tilde, ResolvedConfig};
+use crate::workspace_docs::sync_all_workspace_docs;
 
 #[derive(Debug, Clone)]
 pub struct InitOptions {
@@ -32,6 +33,7 @@ pub struct InitSummary {
     pub created_files: Vec<PathBuf>,
     pub kept_files: Vec<PathBuf>,
     pub synced_agy_settings: Vec<PathBuf>,
+    pub synced_workspace_docs: Vec<PathBuf>,
 }
 
 /// Auto-detect an installed CLI binary via `which` and standard user/Homebrew bin directories.
@@ -277,13 +279,14 @@ approval_timeout_secs = 300
 policy_locked = false
 env_passthrough = ["HOME", "USER", "TMPDIR"]
 
-# Optional orchestrator mode: lock interactive main chat to fast `tau` commands + workspace reads/memory
-# writes while background workers (`tau delegate`, `/bg`) automatically get full `trusted` permissions:
-# [profiles.default.permissions]
-# mode = "orchestrator"
-# worker_mode = "trusted"
-# # worker_cli_dir_name = "tau-default-worker"  # auto-derived if omitted
-# # allow_memory_writes = true                  # MEMORY.md, STATE.md, memory/*
+# Orchestrator-first permissions: keep interactive main chat fast (workspace reads, memory writes,
+# and fast `tau` commands) while delegated background workers (`tau delegate`, `/bg`) run trusted:
+[profiles.default.permissions]
+mode = "orchestrator"
+worker_mode = "trusted"
+# worker_cli_dir_name = "tau-default-worker"  # auto-derived if omitted
+# allow_memory_writes = true                  # MEMORY.md, STATE.md, memory/*
+# sync_instruction_docs = true                # auto-sync managed block in GEMINI.md/CLAUDE.md on startup
 
 [profiles.default.self_review]
 enabled = true
@@ -411,6 +414,9 @@ Once the user replies:
             .map(|s| s.settings_path)
             .collect();
 
+    // Sync version-tagged managed instruction block using the exact same generator used on daemon startup
+    let synced_workspace_docs = sync_all_workspace_docs(&resolved, None, false).modified_paths();
+
     Ok(InitSummary {
         config_path,
         secrets_path,
@@ -422,6 +428,7 @@ Once the user replies:
         created_files,
         kept_files,
         synced_agy_settings,
+        synced_workspace_docs,
     })
 }
 
@@ -493,6 +500,30 @@ mod tests {
                 && agents_md.contains("cannot open local file paths")
                 && agents_md.contains("treat saved files as backup only"),
             "starter AGENTS.md must include mobile-first reporting rule; got:\n{agents_md}"
+        );
+        assert!(
+            agents_md.contains(&format!(
+                "<!-- tau:managed:start v{} -->",
+                env!("CARGO_PKG_VERSION")
+            )) && agents_md.contains("<!-- tau:managed:end -->"),
+            "tau init must sync version-tagged managed block into workspace docs; got:\n{agents_md}"
+        );
+
+        let resolved = ResolvedConfig::load(&tmp.path().join("config/tau/config.toml"))
+            .expect("generated config must validate");
+        let perms = resolved.raw.profiles["default"]
+            .permissions
+            .as_ref()
+            .expect("tau init must generate [profiles.default.permissions]");
+        assert_eq!(
+            perms.mode,
+            Some(crate::config::AgyPermissionMode::Orchestrator),
+            "tau init interactive default profile must default to mode = orchestrator"
+        );
+        assert_eq!(
+            perms.worker_mode,
+            Some(crate::config::AgyPermissionMode::Trusted),
+            "tau init interactive default profile must default to worker_mode = trusted"
         );
     }
 }

@@ -22,3 +22,4 @@ pub mod update;
 pub mod usage;
 pub mod usage_card;
 pub mod watch;
+pub mod workspace_docs;

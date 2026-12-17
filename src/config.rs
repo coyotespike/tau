@@ -375,6 +375,22 @@ pub struct BackendConfig {
     pub permissions: Option<AgyPermissionsConfig>,
 }
 
+impl BackendConfig {
+    /// Returns `true` when this backend is an ACP backend invoking the official `agy` CLI
+    /// (matched by executable filename `agy` or `agy.exe`, case-insensitive).
+    pub fn is_agy_backend(&self) -> bool {
+        if self.kind != BackendKind::Acp {
+            return false;
+        }
+        Path::new(self.command.trim())
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| {
+                name.eq_ignore_ascii_case("agy") || name.eq_ignore_ascii_case("agy.exe")
+            })
+    }
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalPolicy {
@@ -450,6 +466,11 @@ pub struct ProfileConfig {
     /// How completed delegated background jobs notify the originating chat (`"orchestrator"` | `"direct"`).
     #[serde(default)]
     pub job_completion: JobCompletionMode,
+    /// Automatically sync the version-tagged managed instruction block in workspace
+    /// `GEMINI.md` / `CLAUDE.md` on `tau init`, daemon startup, and `tau sync-docs` (default: `true`).
+    /// Set to `false` for profiles whose workspace is a git repo where you do not want auto-edits.
+    #[serde(default = "default_true")]
+    pub sync_instruction_docs: bool,
 }
 
 impl ProfileConfig {
@@ -480,6 +501,68 @@ impl ProfileConfig {
             .unwrap_or_else(default_flush_min_turns)
     }
 
+    /// Whether this profile is an interactive Telegram profile (has `[profiles.<name>.telegram]`
+    /// and is not a locked `deny_all` profile).
+    pub fn is_interactive_telegram(&self) -> bool {
+        self.telegram.is_some()
+            && !(self.approval_policy == ApprovalPolicy::DenyAll && self.policy_locked)
+    }
+
+    /// Resolve the effective `AgyPermissionMode` for this profile on `backend`, if managed `agy`
+    /// permissions apply.
+    ///
+    /// Precedence:
+    /// 1. Explicit `[profiles.<name>.permissions].mode`
+    /// 2. `approval_policy == "deny_all"` + `policy_locked == true` -> `Locked` (when permissions configured)
+    /// 3. Explicit `[backends.<id>.permissions].mode == "locked"` -> `Locked`
+    /// 4. Interactive Telegram profile (`telegram.is_some()`, non-locked) on an `agy` ACP backend
+    ///    -> `Orchestrator` (so minimal Telegram profiles default to orchestrator-first without config surgery)
+    /// 5. `[backends.<id>.permissions].mode`
+    /// 6. Default `Managed` when either backend or profile configures a `permissions` block on an ACP backend
+    /// 7. `None` otherwise (headless profile without permissions config, or non-ACP backend)
+    pub fn effective_agy_permission_mode(
+        &self,
+        backend: Option<&BackendConfig>,
+    ) -> Option<AgyPermissionMode> {
+        let b = backend?;
+        if b.kind != BackendKind::Acp {
+            return None;
+        }
+        let p_perms = self.permissions.as_ref();
+        let b_perms = b.permissions.as_ref();
+
+        if let Some(mode) = p_perms.and_then(|p| p.mode) {
+            return Some(mode);
+        }
+
+        let locked_by_policy =
+            self.approval_policy == ApprovalPolicy::DenyAll && self.policy_locked;
+        if locked_by_policy {
+            if p_perms.is_some() || b_perms.is_some() {
+                return Some(AgyPermissionMode::Locked);
+            }
+            return None;
+        }
+
+        if b_perms.and_then(|bp| bp.mode) == Some(AgyPermissionMode::Locked) {
+            return Some(AgyPermissionMode::Locked);
+        }
+
+        if self.is_interactive_telegram() && b.is_agy_backend() {
+            return Some(AgyPermissionMode::Orchestrator);
+        }
+
+        if let Some(mode) = b_perms.and_then(|bp| bp.mode) {
+            return Some(mode);
+        }
+
+        if p_perms.is_some() || b_perms.is_some() {
+            return Some(AgyPermissionMode::Managed);
+        }
+
+        None
+    }
+
     /// Resolve effective `AllowAlwaysMode` for this profile (optionally considering its backend's
     /// managed permission mode).
     ///
@@ -490,14 +573,8 @@ impl ProfileConfig {
     ///   while `policy_locked = true` or non-interactive profiles default safely to `AllowAlwaysMode::Hide`.
     pub fn effective_allow_always_mode(&self, backend: Option<&BackendConfig>) -> AllowAlwaysMode {
         let effective_perm_mode = self
-            .permissions
-            .as_ref()
-            .and_then(|p| p.mode)
-            .or_else(|| {
-                backend
-                    .and_then(|b| b.permissions.as_ref())
-                    .and_then(|p| p.mode)
-            });
+            .effective_agy_permission_mode(backend)
+            .or_else(|| self.permissions.as_ref().and_then(|p| p.mode));
 
         if matches!(
             effective_perm_mode,

@@ -16,8 +16,8 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::config::{
-    expand_tilde_str, AgyPermissionMode, AgyPermissionsConfig, ApprovalPolicy, BackendConfig,
-    BackendKind, ProfileConfig, ResolvedConfig,
+    expand_tilde_str, AgyPermissionMode, AgyPermissionsConfig, BackendConfig, BackendKind,
+    ProfileConfig, ResolvedConfig,
 };
 
 const TAU_SEED_SUBCOMMANDS: [&str; 16] = [
@@ -499,34 +499,26 @@ pub fn resolve_managed_plan(
     gemini_dir_override: Option<&Path>,
     tau_exe_override: Option<&Path>,
 ) -> Result<Option<ManagedAgyPlan>> {
-    if backend.kind != BackendKind::Acp {
+    let Some(mode) = profile.effective_agy_permission_mode(Some(backend)) else {
         return Ok(None);
-    }
-    if backend.permissions.is_none() && profile.permissions.is_none() {
-        return Ok(None);
-    }
+    };
 
     let b_perms = backend.permissions.as_ref();
     let p_perms = profile.permissions.as_ref();
 
-    // Determine effective trust mode
-    let mode = p_perms
-        .and_then(|p| p.mode)
-        .or_else(|| b_perms.and_then(|b| b.mode))
-        .unwrap_or_else(|| {
-            if profile.approval_policy == ApprovalPolicy::DenyAll && profile.policy_locked {
-                AgyPermissionMode::Locked
-            } else {
-                AgyPermissionMode::Managed
-            }
-        });
-
     // Determine effective cli_dir_name (auto-derived if omitted so personal settings.json is never touched).
-    // If a profile explicitly opts into `orchestrator`, avoid inheriting a shared backend `cli_dir_name`
-    // that might belong to a non-orchestrator profile.
-    let cli_dir_name = if mode == AgyPermissionMode::Orchestrator && p_perms.is_some() {
+    // In `orchestrator` mode, never inherit a shared non-orchestrator backend `cli_dir_name` that
+    // could collide with headless profiles sharing the same backend.
+    let cli_dir_name = if mode == AgyPermissionMode::Orchestrator {
         p_perms
             .and_then(|p| p.cli_dir_name.clone())
+            .or_else(|| {
+                if b_perms.and_then(|b| b.mode) == Some(AgyPermissionMode::Orchestrator) {
+                    b_perms.and_then(|b| b.cli_dir_name.clone())
+                } else {
+                    None
+                }
+            })
             .unwrap_or_else(|| {
                 format!("tau-{}-orchestrator", sanitize_cli_dir_component(profile_name))
             })
@@ -535,13 +527,7 @@ pub fn resolve_managed_plan(
             .and_then(|p| p.cli_dir_name.clone())
             .or_else(|| b_perms.and_then(|b| b.cli_dir_name.clone()))
             .or_else(|| extract_flag_value(&backend.args, "--cli_dir_name"))
-            .unwrap_or_else(|| {
-                if mode == AgyPermissionMode::Orchestrator {
-                    format!("tau-{}-orchestrator", sanitize_cli_dir_component(profile_name))
-                } else {
-                    format!("tau-{}", sanitize_cli_dir_component(profile_name))
-                }
-            })
+            .unwrap_or_else(|| format!("tau-{}", sanitize_cli_dir_component(profile_name)))
     };
 
     build_plan_from_sources(
@@ -580,10 +566,8 @@ pub fn resolve_worker_managed_plan(
     if backend.kind != BackendKind::Acp {
         return Ok(None);
     }
-    if backend.permissions.is_none()
-        && profile.permissions.is_none()
-        && profile.worker_permissions.is_none()
-    {
+    let main_mode_opt = profile.effective_agy_permission_mode(Some(backend));
+    if main_mode_opt.is_none() && profile.worker_permissions.is_none() {
         return Ok(None);
     }
 
@@ -591,16 +575,7 @@ pub fn resolve_worker_managed_plan(
     let p_perms = profile.permissions.as_ref();
     let w_perms = profile.worker_permissions.as_ref();
 
-    let main_mode = p_perms
-        .and_then(|p| p.mode)
-        .or_else(|| b_perms.and_then(|b| b.mode))
-        .unwrap_or_else(|| {
-            if profile.approval_policy == ApprovalPolicy::DenyAll && profile.policy_locked {
-                AgyPermissionMode::Locked
-            } else {
-                AgyPermissionMode::Managed
-            }
-        });
+    let main_mode = main_mode_opt.unwrap_or(AgyPermissionMode::Managed);
 
     let has_worker_override = w_perms.is_some()
         || p_perms.and_then(|p| p.worker_mode).is_some()
@@ -2280,5 +2255,326 @@ cli_dir_name = "tau-main-worker"
         assert!(note.contains("trusted"));
         crate::kanban::lint_prompt_is_compliant(&note)
             .expect("orchestrator runtime note must pass G1 compliance lint");
+    }
+
+    #[test]
+    fn interactive_telegram_profiles_default_to_orchestrator_while_explicit_and_headless_preserved() {
+        let cfg = parse_resolved(
+            r#"
+[hub]
+name = "default-orch"
+state_db = "/tmp/tau-def-orch/tau.sqlite"
+[security]
+allowed_telegram_user_ids = [123456789]
+
+[backends.agy_bare]
+kind = "acp"
+command = "/usr/local/bin/agy"
+args = ["acp", "--stdio", "--sandbox"]
+
+[backends.agy_managed]
+kind = "acp"
+command = "~/.local/bin/agy"
+args = ["acp", "--stdio", "--sandbox"]
+[backends.agy_managed.permissions]
+mode = "managed"
+cli_dir_name = "tau-shared-backend"
+allowed_commands = ["cargo test*"]
+
+[backends.pi_acp]
+kind = "acp"
+command = "/usr/local/bin/pi"
+args = ["acp", "--stdio"]
+
+[backends.claude_cli]
+kind = "headless_cli"
+protocol = "claude_stream_json"
+command = "/opt/homebrew/bin/claude"
+args = ["-p"]
+
+# 1. Minimal interactive Telegram profile on bare agy (permissions omitted entirely)
+[profiles.tg_minimal]
+enabled = true
+workspace = "/tmp/tau-def-1"
+primary_backend = "agy_bare"
+[profiles.tg_minimal.telegram]
+token_env = "TG_1"
+
+# 2. Interactive Telegram profile on shared managed agy backend (permissions omitted)
+[profiles.tg_shared_backend]
+enabled = true
+workspace = "/tmp/tau-def-2"
+primary_backend = "agy_managed"
+[profiles.tg_shared_backend.telegram]
+token_env = "TG_2"
+
+# 3. Interactive Telegram profile with permissions block present but mode omitted
+[profiles.tg_mode_omitted]
+enabled = true
+workspace = "/tmp/tau-def-3"
+primary_backend = "agy_bare"
+[profiles.tg_mode_omitted.permissions]
+allow_memory_writes = false
+[profiles.tg_mode_omitted.telegram]
+token_env = "TG_3"
+
+# 4. Interactive Telegram profiles with explicit overrides (trusted / managed / locked)
+[profiles.tg_explicit_trusted]
+enabled = true
+workspace = "/tmp/tau-def-4"
+primary_backend = "agy_bare"
+[profiles.tg_explicit_trusted.permissions]
+mode = "trusted"
+[profiles.tg_explicit_trusted.telegram]
+token_env = "TG_4"
+
+[profiles.tg_explicit_managed]
+enabled = true
+workspace = "/tmp/tau-def-5"
+primary_backend = "agy_bare"
+[profiles.tg_explicit_managed.permissions]
+mode = "managed"
+[profiles.tg_explicit_managed.telegram]
+token_env = "TG_5"
+
+[profiles.tg_explicit_locked]
+enabled = true
+workspace = "/tmp/tau-def-6"
+primary_backend = "agy_bare"
+[profiles.tg_explicit_locked.permissions]
+mode = "locked"
+[profiles.tg_explicit_locked.telegram]
+token_env = "TG_6"
+
+# 5. Headless profiles (telegram omitted): must stay completely unchanged!
+[profiles.headless_bare]
+enabled = true
+workspace = "/tmp/tau-def-7"
+primary_backend = "agy_bare"
+
+[profiles.headless_managed]
+enabled = true
+workspace = "/tmp/tau-def-8"
+primary_backend = "agy_managed"
+
+[profiles.headless_gmail]
+enabled = true
+workspace = "/tmp/tau-def-9"
+primary_backend = "agy_managed"
+approval_policy = "deny_all"
+policy_locked = true
+[profiles.headless_gmail.permissions]
+cli_dir_name = "tau-gmail"
+mode = "locked"
+
+# 6. Interactive Telegram profile on non-agy ACP backend & headless CLI -> not forced to agy orchestrator
+[profiles.tg_non_agy_acp]
+enabled = true
+workspace = "/tmp/tau-def-10"
+primary_backend = "pi_acp"
+[profiles.tg_non_agy_acp.telegram]
+token_env = "TG_10"
+
+[profiles.tg_headless_cli]
+enabled = true
+workspace = "/tmp/tau-def-11"
+primary_backend = "claude_cli"
+[profiles.tg_headless_cli.telegram]
+token_env = "TG_11"
+"#,
+        );
+
+        let agy_bare = &cfg.raw.backends["agy_bare"];
+        let agy_managed = &cfg.raw.backends["agy_managed"];
+        let pi_acp = &cfg.raw.backends["pi_acp"];
+        let claude_cli = &cfg.raw.backends["claude_cli"];
+
+        // 1. Minimal Telegram profile -> Orchestrator + Trusted worker
+        let p1 = resolve_managed_plan(
+            &cfg,
+            "tg_minimal",
+            &cfg.raw.profiles["tg_minimal"],
+            "agy_bare",
+            agy_bare,
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("minimal Telegram profile on agy must resolve to managed Orchestrator plan");
+        assert_eq!(p1.mode, AgyPermissionMode::Orchestrator);
+        assert_eq!(p1.cli_dir_name, "tau-tg_minimal-orchestrator");
+        assert_eq!(
+            cfg.raw.profiles["tg_minimal"].effective_allow_always_mode(Some(agy_bare)),
+            AllowAlwaysMode::Hide
+        );
+
+        let w1 = resolve_worker_managed_plan(
+            &cfg,
+            "tg_minimal",
+            &cfg.raw.profiles["tg_minimal"],
+            "agy_bare",
+            agy_bare,
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("minimal Telegram profile must resolve to isolated Trusted worker plan");
+        assert!(w1.is_worker);
+        assert_eq!(w1.mode, AgyPermissionMode::Trusted);
+        assert_eq!(w1.cli_dir_name, "tau-tg_minimal-worker");
+
+        // 2. Interactive Telegram profile sharing a managed backend -> Orchestrator with isolated cli_dir_name
+        let p2 = resolve_managed_plan(
+            &cfg,
+            "tg_shared_backend",
+            &cfg.raw.profiles["tg_shared_backend"],
+            "agy_managed",
+            agy_managed,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(p2.mode, AgyPermissionMode::Orchestrator);
+        assert_eq!(p2.cli_dir_name, "tau-tg_shared_backend-orchestrator");
+        let w2 = resolve_worker_managed_plan(
+            &cfg,
+            "tg_shared_backend",
+            &cfg.raw.profiles["tg_shared_backend"],
+            "agy_managed",
+            agy_managed,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(w2.is_worker);
+        assert_eq!(w2.mode, AgyPermissionMode::Trusted);
+        assert!(w2.allow_rules.contains(&"command(cargo test*)".to_string()));
+
+        // 3. Permissions block present with mode omitted -> Orchestrator honoring allow_memory_writes=false
+        let p3 = resolve_managed_plan(
+            &cfg,
+            "tg_mode_omitted",
+            &cfg.raw.profiles["tg_mode_omitted"],
+            "agy_bare",
+            agy_bare,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(p3.mode, AgyPermissionMode::Orchestrator);
+        assert!(!p3.allow_rules.iter().any(|r| r.starts_with("write_file(")));
+
+        // 4. Explicit overrides preserved
+        let p4 = resolve_managed_plan(
+            &cfg,
+            "tg_explicit_trusted",
+            &cfg.raw.profiles["tg_explicit_trusted"],
+            "agy_bare",
+            agy_bare,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(p4.mode, AgyPermissionMode::Trusted);
+        assert_eq!(
+            cfg.raw.profiles["tg_explicit_trusted"].effective_allow_always_mode(Some(agy_bare)),
+            AllowAlwaysMode::Show
+        );
+
+        let p5 = resolve_managed_plan(
+            &cfg,
+            "tg_explicit_managed",
+            &cfg.raw.profiles["tg_explicit_managed"],
+            "agy_bare",
+            agy_bare,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(p5.mode, AgyPermissionMode::Managed);
+
+        let p6 = resolve_managed_plan(
+            &cfg,
+            "tg_explicit_locked",
+            &cfg.raw.profiles["tg_explicit_locked"],
+            "agy_bare",
+            agy_bare,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(p6.mode, AgyPermissionMode::Locked);
+
+        // 5. Headless profiles remain unchanged
+        assert!(
+            resolve_managed_plan(
+                &cfg,
+                "headless_bare",
+                &cfg.raw.profiles["headless_bare"],
+                "agy_bare",
+                agy_bare,
+                None,
+                None,
+            )
+            .unwrap()
+            .is_none(),
+            "headless profile without permissions must stay None"
+        );
+        let p8 = resolve_managed_plan(
+            &cfg,
+            "headless_managed",
+            &cfg.raw.profiles["headless_managed"],
+            "agy_managed",
+            agy_managed,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(p8.mode, AgyPermissionMode::Managed);
+        assert_eq!(p8.cli_dir_name, "tau-shared-backend");
+
+        let p9 = resolve_managed_plan(
+            &cfg,
+            "headless_gmail",
+            &cfg.raw.profiles["headless_gmail"],
+            "agy_managed",
+            agy_managed,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(p9.mode, AgyPermissionMode::Locked);
+
+        // 6. Non-agy ACP and headless CLI backends are NOT forced into agy Orchestrator
+        assert!(resolve_managed_plan(
+            &cfg,
+            "tg_non_agy_acp",
+            &cfg.raw.profiles["tg_non_agy_acp"],
+            "pi_acp",
+            pi_acp,
+            None,
+            None,
+        )
+        .unwrap()
+        .is_none());
+        assert!(resolve_managed_plan(
+            &cfg,
+            "tg_headless_cli",
+            &cfg.raw.profiles["tg_headless_cli"],
+            "claude_cli",
+            claude_cli,
+            None,
+            None,
+        )
+        .unwrap()
+        .is_none());
     }
 }

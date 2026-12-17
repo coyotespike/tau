@@ -13,6 +13,7 @@ use crate::config::{
 };
 use crate::db::{unix_now, Db, TurnMetricRow};
 use crate::memory::{inspect_workspace_budgets, resolve_optional_board_db};
+use crate::workspace_docs::{audit_workspace_docs, ManagedBlockAuditStatus};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "UPPERCASE")]
@@ -141,6 +142,9 @@ pub async fn run_doctor(config_path: &Path) -> DoctorReport {
 
     // 3. Workspace symlinks (GEMINI.md/CLAUDE.md -> AGENTS.md) & forbidden-prefix check
     checks.push(check_workspaces(&cfg));
+
+    // 3b. Managed workspace instruction blocks (GEMINI.md / CLAUDE.md) version & capability freshness
+    checks.push(check_workspace_docs(&cfg));
 
     // 4. Vendor CLI binaries reachable (agy, claude, codex as configured)
     checks.push(check_backend_binaries(&cfg));
@@ -325,6 +329,70 @@ fn check_workspaces(cfg: &ResolvedConfig) -> DoctorCheck {
             name: "workspaces".to_string(),
             status: CheckStatus::Pass,
             detail: format!("{checked} enabled profile workspace(s) verified"),
+        }
+    }
+}
+
+fn check_workspace_docs(cfg: &ResolvedConfig) -> DoctorCheck {
+    let audits = audit_workspace_docs(cfg);
+    let mut warns = Vec::new();
+    let mut ok_count = 0usize;
+
+    for a in &audits {
+        match &a.status {
+            ManagedBlockAuditStatus::UpToDate => ok_count += 1,
+            ManagedBlockAuditStatus::Missing => {
+                warns.push(format!(
+                    "{}: {} missing managed block (run `tau sync-docs` or `tau doctor --sync-docs`)",
+                    a.profile, a.entry_name
+                ));
+            }
+            ManagedBlockAuditStatus::Stale {
+                found_version,
+                expected_version,
+            } => {
+                let ver_info = match found_version {
+                    Some(v) if v != expected_version => {
+                        format!("v{v} != v{expected_version}")
+                    }
+                    Some(v) => format!("v{v} config drift"),
+                    None => format!("unversioned != v{expected_version}"),
+                };
+                warns.push(format!(
+                    "{}: {} stale managed block ({ver_info}; run `tau sync-docs` or `tau doctor --sync-docs`)",
+                    a.profile, a.entry_name
+                ));
+            }
+            ManagedBlockAuditStatus::Unterminated => {
+                warns.push(format!(
+                    "{}: {} has unterminated tau:managed:start marker",
+                    a.profile, a.entry_name
+                ));
+            }
+        }
+    }
+
+    if !warns.is_empty() {
+        DoctorCheck {
+            name: "workspace_docs".to_string(),
+            status: CheckStatus::Warn,
+            detail: warns.join("; "),
+        }
+    } else if audits.is_empty() {
+        DoctorCheck {
+            name: "workspace_docs".to_string(),
+            status: CheckStatus::Pass,
+            detail: "no managed workspace docs active (all profiles opted out or missing)"
+                .to_string(),
+        }
+    } else {
+        DoctorCheck {
+            name: "workspace_docs".to_string(),
+            status: CheckStatus::Pass,
+            detail: format!(
+                "{ok_count} workspace instruction target(s) up to date (v{})",
+                env!("CARGO_PKG_VERSION")
+            ),
         }
     }
 }
@@ -951,11 +1019,37 @@ primary_backend = "mock_backend"
 
         let cfg_path = write_test_config(dir.path(), &ws, &secrets_path, &bin_path, &state_db);
 
-        // Clean setup: all checks PASS
+        // Before syncing managed blocks, doctor warns on workspace_docs
+        let pre_sync = run_doctor(&cfg_path).await;
+        assert!(pre_sync.ok);
+        assert!(pre_sync
+            .checks
+            .iter()
+            .any(|c| c.name == "workspace_docs" && c.status == CheckStatus::Warn));
+
+        // Sync managed workspace docs, then verify clean setup: all checks PASS
+        let loaded = ResolvedConfig::load(&cfg_path).unwrap();
+        crate::workspace_docs::sync_all_workspace_docs(&loaded, None, false);
+
         let clean = run_doctor(&cfg_path).await;
         assert!(clean.ok, "expected clean doctor report, got: {clean:?}");
         assert_eq!(clean.fail, 0);
         assert_eq!(clean.warn, 0);
+
+        // Stale managed block version -> WARN workspace_docs
+        std::fs::write(
+            ws.join("AGENTS.md"),
+            "# Workspace Rules\nKeep concise.\n\n<!-- tau:managed:start v0.3.0 -->\nold\n<!-- tau:managed:end -->\n",
+        )
+        .unwrap();
+        let stale_warn = run_doctor(&cfg_path).await;
+        assert!(stale_warn.ok);
+        assert!(stale_warn
+            .checks
+            .iter()
+            .any(|c| c.name == "workspace_docs" && c.status == CheckStatus::Warn && c.detail.contains("v0.3.0")));
+        // Re-sync so subsequent checks start clean
+        crate::workspace_docs::sync_all_workspace_docs(&loaded, None, false);
 
         // Overflow MEMORY.md (> 4 KiB) -> WARN
         std::fs::write(ws.join("MEMORY.md"), "a".repeat(5_000)).unwrap();

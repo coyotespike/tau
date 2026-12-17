@@ -105,8 +105,12 @@ fn config_mac_example_parses_and_validates() {
     assert!(resolved.allowed_users.contains(&123456789));
     let agy = resolved.raw.backends.get("agy_neon_high");
     assert_eq!(
+        resolved.raw.profiles["antigravity"].effective_agy_permission_mode(agy),
+        Some(tau::config::AgyPermissionMode::Orchestrator)
+    );
+    assert_eq!(
         resolved.raw.profiles["antigravity"].effective_allow_always_mode(agy),
-        AllowAlwaysMode::Show
+        AllowAlwaysMode::Hide
     );
 }
 
@@ -118,8 +122,16 @@ fn config_pi_example_parses_and_validates() {
     let chief_backend = resolved.raw.backends.get("agy_neon_high");
     let gmail_backend = resolved.raw.backends.get("agy_hydrogen_low");
     assert_eq!(
+        resolved.raw.profiles["chief"].effective_agy_permission_mode(chief_backend),
+        Some(tau::config::AgyPermissionMode::Orchestrator)
+    );
+    assert_eq!(
         resolved.raw.profiles["chief"].effective_allow_always_mode(chief_backend),
-        AllowAlwaysMode::Show
+        AllowAlwaysMode::Hide
+    );
+    assert_eq!(
+        resolved.raw.profiles["gmail"].effective_agy_permission_mode(gmail_backend),
+        Some(tau::config::AgyPermissionMode::Locked)
     );
     assert_eq!(
         resolved.raw.profiles["gmail"].effective_allow_always_mode(gmail_backend),
@@ -749,18 +761,25 @@ fn init_scaffolds_valid_config_secrets_and_workspace() {
     assert!(ws_path.join("GEMINI.md").exists());
     assert!(ws_path.join("CLAUDE.md").exists());
     if summary.primary_backend == "agy_default" {
-        let managed_settings = gemini_dir.join("antigravity-cli/tau-default/settings.json");
+        let orch_settings =
+            gemini_dir.join("antigravity-cli/tau-default-orchestrator/settings.json");
+        let worker_settings = gemini_dir.join("antigravity-cli/tau-default-worker/settings.json");
         assert!(
-            managed_settings.exists(),
-            "tau init must sync isolated managed settings.json"
+            orch_settings.exists(),
+            "tau init must sync isolated orchestrator settings.json"
         );
-        assert!(summary.synced_agy_settings.contains(&managed_settings));
+        assert!(
+            worker_settings.exists(),
+            "tau init must sync isolated worker settings.json"
+        );
+        assert!(summary.synced_agy_settings.contains(&orch_settings));
+        assert!(summary.synced_agy_settings.contains(&worker_settings));
         assert!(
             !gemini_dir.join("antigravity-cli/settings.json").exists(),
             "tau init must never touch personal global settings.json"
         );
         let parsed: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&managed_settings).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(&orch_settings).unwrap()).unwrap();
         let allow = parsed["permissions"]["allow"].as_array().unwrap();
         assert!(allow.iter().any(|v| v.as_str() == Some("command(tau board*)")));
     }
@@ -792,8 +811,22 @@ fn init_scaffolds_valid_config_secrets_and_workspace() {
     assert!(resolved.allowed_users.contains(&987_654_321));
     assert_eq!(
         resolved.raw.profiles["default"]
+            .permissions
+            .as_ref()
+            .and_then(|p| p.mode),
+        Some(tau::config::AgyPermissionMode::Orchestrator)
+    );
+    assert_eq!(
+        resolved.raw.profiles["default"]
+            .permissions
+            .as_ref()
+            .and_then(|p| p.worker_mode),
+        Some(tau::config::AgyPermissionMode::Trusted)
+    );
+    assert_eq!(
+        resolved.raw.profiles["default"]
             .effective_allow_always_mode(resolved.raw.backends.get(&summary.primary_backend)),
-        AllowAlwaysMode::Show
+        AllowAlwaysMode::Hide
     );
 
     // Re-running without --force must refuse to overwrite existing config

@@ -112,8 +112,8 @@ tau solveit --profile <p> --task "<what to get done>" [--url <url>] [--done "<do
 
 Backend default (when `--backend` is omitted): the profile's `solveit_backend`, else the first configured backend (alphabetical config key order) whose name contains `sonnet` (e.g. `agy_claude_sonnet`), else the profile's `worker_backend`, else the daemon's normal delegate default (primary backend). The chosen backend's `allowed_origins` must still admit `delegate`/`trigger` (CLI) or `telegram` (`/solveit`). Telegram: `/solveit <task>` works like `/bg` with the preamble and the same backend default.
 
-### Orchestrator Permission Mode (`mode = "orchestrator"`)
-Keep interactive Telegram main chat fast and structurally unable to run heavy shell/code work inline, while detached background workers (`tau delegate`, `/bg`, `tau solveit`, isolated triggers, self-review) automatically run with full permissions in a separate `agy` `--cli_dir_name`:
+### Orchestrator Permission Mode (`mode = "orchestrator"`, Default for Interactive Telegram Profiles)
+Interactive Telegram profiles (`[profiles.<name>.telegram]`, non-locked) on an `agy` ACP backend automatically default to `mode = "orchestrator"` + `worker_mode = "trusted"` — both in `tau init` / example configs and at runtime when `[profiles.<name>.permissions]` (or `permissions.mode`) is omitted. Set an explicit `mode = "trusted" | "managed" | "locked"` on the profile to override, while headless profiles (without `[profiles.<name>.telegram]`, e.g. `gmail`/workers) remain unchanged:
 
 ```toml
 [profiles.antigravity.permissions]
@@ -126,6 +126,14 @@ worker_mode = "trusted"          # default when mode = "orchestrator" (also supp
 
 - **Interactive main chat (`tau-<profile>-orchestrator`):** spawns `agy acp --sandbox` (never `--dangerously-skip-permissions`), forces `agentMode = ""` / `toolPermission = "request-review"` / `allowNonWorkspaceAccess = false`, allowlists fast `tau` subcommands (`delegate`, `job`, `status`, `search`, `memory`, `board`, `usage`, `peer`, `kv`, `insights`, `review`, `doctor`, `send`, `send-media`, `skills`, `solveit`) + workspace read-only + memory file writes, explicitly denies heavy binaries (`bash`, `sh`, `cargo`, `git`, `ssh`, `python`, `node`, `curl`, etc.), and auto-denies any non-allowlisted inbound ACP permission request fail-closed.
 - **Background workers (`tau-<profile>-worker`):** automatically spawn with `worker_mode` (`trusted` by default → `--dangerously-skip-permissions`, or customizable via `[profiles.<name>.worker_permissions]`).
+
+### Automatic Workspace Instruction Sync (`GEMINI.md` / `CLAUDE.md`)
+On `tau init`, daemon startup (`tau run`, including right after `tau update` / `/update` restarts), `tau sync-docs`, and `tau doctor --sync-docs`, `tau` keeps a compact, version-tagged managed block (`<!-- tau:managed:start vX.Y.Z -->` … `<!-- tau:managed:end -->`) in each enabled profile workspace synchronized with the installed `tau` version and that profile's active mode & capabilities:
+
+- **Non-destructive & zero-write idempotent:** Only the text between the managed markers is updated; all user rules above/below remain untouched, and matching files are never rewritten (preserving mtimes and git status).
+- **Symlink-safe & deduplicated:** Symlinks (`GEMINI.md -> AGENTS.md`, `CLAUDE.md -> AGENTS.md`, `CLAUDE.md -> GEMINI.md`) are resolved to their canonical target and updated at most once without breaking symlinks.
+- **Safe opt-out & read-only guard:** Set `sync_instruction_docs = false` on a profile to disable auto-sync (e.g. git-repo workspaces). Missing or unwritable (`run_as_user`) workspaces log a warning and are skipped cleanly.
+- **`tau doctor` audit:** Reports stale or missing managed blocks as a warning (`workspace_docs`) and fixes them on demand with `tau doctor --sync-docs` or `tau sync-docs [--dry-run] [--profile <name>] [--json]`.
 
 ---
 
@@ -142,6 +150,8 @@ worker_mode = "trusted"          # default when mode = "orchestrator" (also supp
 ```bash
 tau init --telegram-user-id 123456789
 tau check-config
+tau doctor --sync-docs
+tau sync-docs --dry-run
 tau run
 tau status
 tau usage --json
