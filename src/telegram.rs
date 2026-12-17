@@ -354,6 +354,21 @@ impl TelegramClient {
     }
 
     pub async fn register_commands(&self) -> Result<()> {
+        for scope in [
+            "all_private_chats",
+            "all_group_chats",
+            "all_chat_administrators",
+        ] {
+            let body = json!({ "scope": { "type": scope } });
+            if let Err(err) = self.call::<Value>("deleteMyCommands", &body).await {
+                warn!(
+                    bot_id = %self.bot_id,
+                    scope,
+                    error = %err,
+                    "Failed to clear overriding Telegram command scope; continuing"
+                );
+            }
+        }
         let cmds = json!({
             "commands": [
                 { "command": "new", "description": "Start a fresh conversation (use --flush to save memories)" },
@@ -1257,6 +1272,160 @@ mod tests {
             .and_then(|v| v.as_str())
             .unwrap()
             .contains("<b>Done!</b>"));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn register_commands_clears_overriding_scopes_and_sets_default_commands() {
+        let calls: Arc<StdMutex<Vec<(String, Value)>>> = Arc::new(StdMutex::new(Vec::new()));
+        let del_log = Arc::clone(&calls);
+        let set_log = Arc::clone(&calls);
+
+        let app = Router::new()
+            .route(
+                "/botMOCK_TOKEN/deleteMyCommands",
+                post(move |Json(body): Json<Value>| {
+                    let del_log = Arc::clone(&del_log);
+                    async move {
+                        del_log
+                            .lock()
+                            .unwrap()
+                            .push(("deleteMyCommands".to_string(), body));
+                        Json(json!({ "ok": true, "result": true }))
+                    }
+                }),
+            )
+            .route(
+                "/botMOCK_TOKEN/setMyCommands",
+                post(move |Json(body): Json<Value>| {
+                    let set_log = Arc::clone(&set_log);
+                    async move {
+                        set_log
+                            .lock()
+                            .unwrap()
+                            .push(("setMyCommands".to_string(), body));
+                        Json(json!({ "ok": true, "result": true }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = TelegramClient::with_base_url(
+            "testbot".to_string(),
+            "MOCK_TOKEN".to_string(),
+            format!("http://{addr}"),
+        )
+        .unwrap();
+
+        client
+            .register_commands()
+            .await
+            .expect("register_commands should succeed");
+
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 4);
+        assert_eq!(recorded[0].0, "deleteMyCommands");
+        assert_eq!(recorded[0].1, json!({ "scope": { "type": "all_private_chats" } }));
+        assert_eq!(recorded[1].0, "deleteMyCommands");
+        assert_eq!(recorded[1].1, json!({ "scope": { "type": "all_group_chats" } }));
+        assert_eq!(recorded[2].0, "deleteMyCommands");
+        assert_eq!(
+            recorded[2].1,
+            json!({ "scope": { "type": "all_chat_administrators" } })
+        );
+
+        assert_eq!(recorded[3].0, "setMyCommands");
+        assert!(
+            recorded[3].1.get("scope").is_none(),
+            "setMyCommands should target Telegram default scope"
+        );
+        let cmds = recorded[3].1["commands"]
+            .as_array()
+            .expect("commands array");
+        let names: Vec<&str> = cmds
+            .iter()
+            .filter_map(|c| c.get("command").and_then(|v| v.as_str()))
+            .collect();
+        assert!(names.contains(&"jobs"), "expected /jobs in {names:?}");
+        assert!(names.contains(&"update"), "expected /update in {names:?}");
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn register_commands_continues_when_scope_delete_fails() {
+        let delete_scopes: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let set_calls: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let d_log = Arc::clone(&delete_scopes);
+        let s_log = Arc::clone(&set_calls);
+
+        let app = Router::new()
+            .route(
+                "/botMOCK_TOKEN/deleteMyCommands",
+                post(move |Json(body): Json<Value>| {
+                    let d_log = Arc::clone(&d_log);
+                    async move {
+                        let scope = body["scope"]["type"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string();
+                        d_log.lock().unwrap().push(scope.clone());
+                        if scope == "all_group_chats" {
+                            return Json(json!({
+                                "ok": false,
+                                "error_code": 400,
+                                "description": "Bad Request: simulated scope delete failure"
+                            }));
+                        }
+                        Json(json!({ "ok": true, "result": true }))
+                    }
+                }),
+            )
+            .route(
+                "/botMOCK_TOKEN/setMyCommands",
+                post(move |Json(body): Json<Value>| {
+                    let s_log = Arc::clone(&s_log);
+                    async move {
+                        s_log.lock().unwrap().push(body);
+                        Json(json!({ "ok": true, "result": true }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = TelegramClient::with_base_url(
+            "testbot".to_string(),
+            "MOCK_TOKEN".to_string(),
+            format!("http://{addr}"),
+        )
+        .unwrap();
+
+        client
+            .register_commands()
+            .await
+            .expect("scope delete error must be non-fatal");
+
+        let scopes = delete_scopes.lock().unwrap();
+        assert_eq!(
+            *scopes,
+            vec![
+                "all_private_chats".to_string(),
+                "all_group_chats".to_string(),
+                "all_chat_administrators".to_string(),
+            ]
+        );
+        assert_eq!(set_calls.lock().unwrap().len(), 1);
 
         srv.abort();
     }
