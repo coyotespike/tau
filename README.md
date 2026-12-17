@@ -135,6 +135,24 @@ On `tau init`, daemon startup (`tau run`, including right after `tau update` / `
 - **Safe opt-out & read-only guard:** Set `sync_instruction_docs = false` on a profile to disable auto-sync (e.g. git-repo workspaces). Missing or unwritable (`run_as_user`) workspaces log a warning and are skipped cleanly.
 - **`tau doctor` audit:** Reports stale or missing managed blocks as a warning (`workspace_docs`) and fixes them on demand with `tau doctor --sync-docs` or `tau sync-docs [--dry-run] [--profile <name>] [--json]`.
 
+### Crash-Proof Background Job Delivery & 3-Layer Agent Persistence (`v0.5.5+`)
+- **Shutdown-aware workers & empty-output guard:** Detached workers observe daemon shutdown so jobs killed during restarts are always marked `interrupted` (never `completed`), and empty/`(no text response)` exits automatically retry once on a fresh session when `tool_calls == 0` (failing loudly with a side-effect warning when `tool_calls > 0`).
+- **Crash-proof delivery & startup replay:** `injected_to_context` and `delivered_to_chat` are persisted only after delivery succeeds (in-flight synthetic turns are tracked in memory), empty synthetic replies and `failed`/`timed_out`/`interrupted` alerts are never swallowed by `NO_REPLY`, and startup reconciliation replays any recent (24h) undelivered `notify = 1` terminal jobs while preserving `thread_id`.
+- **Fresh-session compact job context:** When opening a fresh interactive session (`/new`, idle reset, backend switch, or restart), `tau` injects a strictly factual summary of active + last-2h jobs (0 tokens when idle, excluding already-bridged jobs).
+- **3-layer persistence (`[profiles.<name>.persistence]`):**
+  - **Worker layer:** Compact autonomous execution preamble (`worker_preamble = true`), explicit stop tags (`[NEEDS_HUMAN: spend|destructive|ambiguous]`, `[ESCALATE_SOLVEIT: reason]`, `[EXHAUSTED: summary]`), and bounded warm-session nudges (`--verify "<cmd>"`, `--done-when "<criteria>"`, `--max-nudges <0..=3>`).
+  - **Orchestrator layer:** `--retry-of <job_id>` lineage tracking (`parent_job_id` + `attempt`) with actionable completion cues that immediately re-delegate soft failures with a distinct approach (or escalate CAPTCHA/browser gates straight to `tau solveit`) up to `max_orchestrator_retries` (hard cap `3`).
+  - **Anti-thrash watchdog:** Sliding-window loop detector in background workers catches both repeated identical calls (`4x`) and `A-B-A-B-A-B` ping-pong cycles (`3x`), auto-steering once onto a distinct approach before cleanly aborting with `loop_detected`.
+
+```toml
+[profiles.antigravity.persistence]
+worker_preamble = true
+max_worker_nudges = 2          # hard cap: 3
+max_orchestrator_retries = 2   # hard cap: 3
+# job_total_timeout_secs = 1800
+require_distinct_approach = true
+```
+
 ---
 
 ## Architecture & Documents

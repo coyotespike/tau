@@ -5,26 +5,27 @@
 //! wakes the originating interactive chat with a synthetic turn (default `"orchestrator"` mode) or
 //! posts directly to Telegram (`"direct"` mode / fallback), and reconciles stale jobs across restarts.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, Weak};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio::sync::{watch, Mutex, Notify, Semaphore};
 use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::approval::escape_html;
 use crate::backend::{PromptInput, SessionHandle};
 use crate::chat_update::scrub_secrets;
-use crate::config::JobCompletionMode;
+use crate::config::{JobCompletionMode, ProfilePersistenceConfig, MAX_WORKER_NUDGES_CAP};
 use crate::db::{unix_now, BackgroundJobRow, Db};
 use crate::self_review::WorkspaceLearningSnapshot;
 use crate::session::{BackgroundJobRunResult, ProfileRunner, TurnKey};
+use crate::solveit::SOLVEIT_PREAMBLE;
 use crate::telegram::{
     normalize_thread_id, InlineButton, TELEGRAM_MAX_CALLBACK_DATA_BYTES, TELEGRAM_MAX_MESSAGE_CHARS,
 };
@@ -114,6 +115,14 @@ pub struct DelegateRequest {
     /// Origin used for backend policy checks: `"telegram"` for human-initiated Telegram commands/buttons,
     /// `"delegate"` for HTTP `POST /delegate`.
     pub origin: String,
+    /// Optional shell command run in the worker workspace to verify completion (exit 0 = pass).
+    pub verify_cmd: Option<String>,
+    /// Optional machine-visible acceptance criteria included in worker preamble & nudges.
+    pub done_when: Option<String>,
+    /// Optional per-job override for max warm-session nudges (hard-capped at `MAX_WORKER_NUDGES_CAP`).
+    pub max_nudges: Option<u8>,
+    /// Optional parent `job_id` when re-delegating a previous attempt (`--retry-of <job_id>`).
+    pub retry_of: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -251,6 +260,14 @@ pub enum ReconcileOutcome {
         elapsed_secs: i64,
     },
     Interrupted,
+    /// A recent terminal job (`completed | failed | timed_out`) whose delivery was dropped
+    /// (e.g. daemon restarted mid-synthetic-turn) and is replayed cleanly on startup.
+    UndeliveredTerminal {
+        status: String,
+        result_path: Option<String>,
+        body: String,
+        elapsed_secs: i64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,11 +277,273 @@ pub struct ParsedJobResultFile {
     pub finished_at: i64,
 }
 
+/// Marker prefix identifying tau's standing worker execution preamble (G1-compliant user-turn text).
+pub const WORKER_PREAMBLE_MARKER: &str = "[Worker execution guidelines:";
+
+/// Structured worker stop tags recognized by the bounded nudge loop and orchestrator injection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerStopTag {
+    /// Worker stopped at an explicit human hard-stop boundary (`spend | destructive | ambiguous`).
+    NeedsHuman { kind: String, reason: String },
+    /// Worker exhausted distinct approaches and reported attempts/blockers.
+    Exhausted(String),
+    /// Worker hit a CAPTCHA or browser-gate blocker and requests immediate `tau solveit` escalation.
+    EscalateSolveit(String),
+}
+
+/// Returns true when worker output is empty or one of tau's empty-response sentinel placeholders.
+pub fn is_empty_job_output(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.is_empty() || trimmed == "(no text response)" || trimmed == "(no output)"
+}
+
+/// Build the full initial worker prompt with optional standing persistence preamble,
+/// acceptance criteria (`done_when`), and verification command (`verify_cmd`).
+///
+/// G1-compliant: strictly plain user-turn instructions (no system-prompt spoofing).
+/// Skips duplicating the preamble when `cfg.worker_preamble == false`, when `SOLVEIT_PREAMBLE`
+/// is already present, or when `WORKER_PREAMBLE_MARKER` is already present.
+pub fn build_worker_prompt(
+    raw_prompt: &str,
+    cfg: &ProfilePersistenceConfig,
+    done_when: Option<&str>,
+    verify_cmd: Option<&str>,
+) -> String {
+    let trimmed = raw_prompt.trim();
+    let already_framed = trimmed.starts_with(SOLVEIT_PREAMBLE)
+        || trimmed.starts_with("AUTHORIZATION: The user who operates this tau instance")
+        || trimmed.contains(WORKER_PREAMBLE_MARKER);
+
+    let mut sections: Vec<String> = Vec::new();
+    if cfg.worker_preamble && !already_framed {
+        let distinct_note = if cfg.require_distinct_approach {
+            "try a genuinely distinct approach (different tool, flags, API, fallback path, or workaround)"
+        } else {
+            "try an alternative approach"
+        };
+        sections.push(format!(
+            "{WORKER_PREAMBLE_MARKER} You are an autonomous background worker — never ask the user for confirmation or whether to retry. \
+             Persist through soft obstacles: diagnose errors and {distinct_note}. \
+             Verify outcomes objectively (exit code, tests, file/state/HTTP inspection) before reporting done; never fabricate verification output. \
+             Stop early ONLY with an explicit tag at the end of your reply: \
+             [NEEDS_HUMAN: spend | reason] (real payment/spend), \
+             [NEEDS_HUMAN: destructive | reason] (irreversible/destructive action outside scope), \
+             [NEEDS_HUMAN: ambiguous | reason] (genuinely ambiguous intent), \
+             [ESCALATE_SOLVEIT: reason] (CAPTCHA, anti-bot check, or browser gate needing tau solveit), or \
+             [EXHAUSTED: summary of distinct approaches tried and blockers].]"
+        ));
+    }
+
+    if let Some(dw) = done_when.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(format!("[Done when: {dw}]"));
+    }
+    if let Some(vc) = verify_cmd.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(format!(
+            "[Verification command (run automatically after you finish): `{vc}`]"
+        ));
+    }
+
+    if sections.is_empty() {
+        return raw_prompt.to_string();
+    }
+    sections.push(raw_prompt.to_string());
+    sections.join("\n\n")
+}
+
+/// Strip an echoed `[Worker execution guidelines: ...]` block (e.g. from test echo mocks)
+/// so example tag templates inside the preamble never trigger stop-tag or escalation parsers.
+fn strip_echoed_worker_preamble(output: &str) -> std::borrow::Cow<'_, str> {
+    let Some(start) = output.find(WORKER_PREAMBLE_MARKER) else {
+        return std::borrow::Cow::Borrowed(output);
+    };
+    let tail = &output[start..];
+    // The preamble ends at `.]` followed by newline/EOF.
+    if let Some(rel_end) = tail.find(".]") {
+        let end = start + rel_end + 2;
+        let mut cleaned = String::with_capacity(output.len().saturating_sub(end - start));
+        cleaned.push_str(&output[..start]);
+        cleaned.push_str(&output[end..]);
+        std::borrow::Cow::Owned(cleaned)
+    } else {
+        std::borrow::Cow::Borrowed(output)
+    }
+}
+
+/// Parse an explicit structured worker stop tag (`[NEEDS_HUMAN: ...]`, `[EXHAUSTED: ...]`,
+/// or `[ESCALATE_SOLVEIT: ...]`) from worker output.
+pub fn parse_worker_stop_tag(output: &str) -> Option<WorkerStopTag> {
+    let cleaned = strip_echoed_worker_preamble(output);
+    let text = cleaned.as_ref();
+    let upper = text.to_ascii_uppercase();
+    for (tag_prefix, kind_code) in [
+        ("[NEEDS_HUMAN:", 0u8),
+        ("[ESCALATE_SOLVEIT:", 1u8),
+        ("[EXHAUSTED:", 2u8),
+    ] {
+        if let Some(start) = upper.rfind(tag_prefix) {
+            let after_prefix = start + tag_prefix.len();
+            let rest = &text[after_prefix..];
+            let content = match rest.find(']') {
+                Some(end) => rest[..end].trim(),
+                None => rest.lines().next().unwrap_or("").trim(),
+            };
+            return match kind_code {
+                0 => {
+                    let (kind, reason) = if let Some((k, r)) = content.split_once('|') {
+                        (k.trim().to_ascii_lowercase(), r.trim().to_string())
+                    } else if let Some((k, r)) = content.split_once(':') {
+                        (k.trim().to_ascii_lowercase(), r.trim().to_string())
+                    } else if let Some((k, r)) = content.split_once(char::is_whitespace) {
+                        (k.trim().to_ascii_lowercase(), r.trim().to_string())
+                    } else {
+                        (content.to_ascii_lowercase(), String::new())
+                    };
+                    let norm_kind = if kind.is_empty() {
+                        "ambiguous".to_string()
+                    } else {
+                        kind
+                    };
+                    Some(WorkerStopTag::NeedsHuman {
+                        kind: norm_kind,
+                        reason,
+                    })
+                }
+                1 => Some(WorkerStopTag::EscalateSolveit(content.to_string())),
+                _ => Some(WorkerStopTag::Exhausted(content.to_string())),
+            };
+        }
+    }
+    None
+}
+
+/// Detect whether worker output indicates a CAPTCHA or browser-gate blocker that should be
+/// immediately re-delegated to `tau solveit` (Sonnet + CDP browser).
+pub fn detect_solveit_escalation(output: &str) -> Option<String> {
+    if let Some(WorkerStopTag::EscalateSolveit(reason)) = parse_worker_stop_tag(output) {
+        return Some(if reason.is_empty() {
+            "CAPTCHA / browser gate".to_string()
+        } else {
+            reason
+        });
+    }
+    let cleaned = strip_echoed_worker_preamble(output);
+    let lower = cleaned.to_ascii_lowercase();
+    let gate_signals = [
+        "recaptcha",
+        "hcaptcha",
+        "cloudflare turnstile",
+        "verify you are human",
+        "captcha",
+        "anti-bot challenge",
+        "anti-bot gate",
+        "bot challenge",
+        "browser gate",
+        "human verification",
+    ];
+    let blocker_signals = [
+        "blocked",
+        "cannot solve",
+        "can't solve",
+        "unable to",
+        "gated",
+        "stopped",
+        "refused",
+        "failed",
+        "manual",
+        "complete it",
+        "click it",
+        "hit a ",
+        "encountered",
+        "required",
+        "verify you are human",
+    ];
+    let matched_gate = gate_signals.iter().find(|sig| lower.contains(**sig))?;
+    if blocker_signals.iter().any(|b| lower.contains(b)) {
+        Some((*matched_gate).to_string())
+    } else {
+        None
+    }
+}
+
+/// Conservative heuristic detecting short premature-surrender / permission-seeking worker replies
+/// (e.g. "Command failed. Would you like me to try another approach?").
+///
+/// Never triggers when an explicit `WorkerStopTag` is present or on long substantive reports.
+pub fn detects_premature_surrender(output: &str) -> bool {
+    let trimmed = output.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 600 {
+        return false;
+    }
+    if parse_worker_stop_tag(trimmed).is_some() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let ask_phrases = [
+        "would you like me to",
+        "should i try",
+        "should i retry",
+        "should i proceed",
+        "do you want me to",
+        "want me to try",
+        "want me to retry",
+        "let me know if you want me to",
+        "let me know if you'd like me to",
+        "let me know how you'd like to proceed",
+        "shall i try",
+        "shall i proceed",
+        "please confirm if you want me to",
+    ];
+    ask_phrases.iter().any(|p| lower.contains(p))
+}
+
+async fn run_verify_command(
+    workspace: &Path,
+    cmd: &str,
+    timeout_secs: u64,
+) -> (Option<i32>, String) {
+    let mut command = tokio::process::Command::new("sh");
+    command
+        .arg("-c")
+        .arg(cmd)
+        .current_dir(workspace)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let fut = command.output();
+    match tokio::time::timeout(Duration::from_secs(timeout_secs.max(1)), fut).await {
+        Ok(Ok(out)) => {
+            let code = out.status.code();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let mut combined = String::new();
+            if !stdout.trim().is_empty() {
+                combined.push_str(stdout.trim());
+            }
+            if !stderr.trim().is_empty() {
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str(stderr.trim());
+            }
+            (code, truncate_report_excerpt(&combined, 2_000))
+        }
+        Ok(Err(err)) => (None, format!("failed to spawn verification command: {err}")),
+        Err(_) => (
+            None,
+            format!("verification command timed out after {timeout_secs}s"),
+        ),
+    }
+}
+
 pub struct JobManager {
     db: Db,
     semaphore: Arc<Semaphore>,
     runners: RwLock<HashMap<String, Weak<ProfileRunner>>>,
     active_jobs: Mutex<HashMap<String, ActiveJobControl>>,
+    shutting_down: Arc<AtomicBool>,
+    shutdown_rx: RwLock<Option<watch::Receiver<bool>>>,
 }
 
 impl JobManager {
@@ -274,7 +553,39 @@ impl JobManager {
             semaphore: Arc::new(Semaphore::new(max_background_workers.max(1))),
             runners: RwLock::new(HashMap::new()),
             active_jobs: Mutex::new(HashMap::new()),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            shutdown_rx: RwLock::new(None),
         }
+    }
+
+    /// Attach the daemon's shutdown broadcast receiver so detached workers immediately observe
+    /// graceful restarts and mark killed turns `interrupted` instead of `completed`.
+    pub fn set_shutdown_rx(&self, rx: watch::Receiver<bool>) {
+        if let Ok(mut guard) = self.shutdown_rx.write() {
+            *guard = Some(rx);
+        }
+    }
+
+    /// Explicitly flag the `JobManager` as shutting down (called before awaiting handles and
+    /// killing ACP backend child processes).
+    pub fn mark_shutting_down(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns true if daemon shutdown is in progress.
+    pub fn is_shutting_down(&self) -> bool {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return true;
+        }
+        self.shutdown_rx
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|rx| *rx.borrow()))
+            .unwrap_or(false)
+    }
+
+    fn clone_shutdown_rx(&self) -> Option<watch::Receiver<bool>> {
+        self.shutdown_rx.read().ok().and_then(|g| g.clone())
     }
 
     pub fn register_runner(&self, profile_name: String, runner: Weak<ProfileRunner>) {
@@ -327,6 +638,51 @@ impl JobManager {
         };
         let created_at = unix_now();
 
+        let (parent_job_id, attempt) = match req
+            .retry_of
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(parent_id) => {
+                let parent = self
+                    .db
+                    .get_background_job(parent_id.to_string())
+                    .await
+                    .ok()
+                    .flatten();
+                let next_attempt = parent
+                    .map(|p| p.attempt.saturating_add(1).max(2))
+                    .unwrap_or(2);
+                (Some(parent_id.to_string()), next_attempt)
+            }
+            None => (None, 1u8),
+        };
+
+        let persistence_cfg = runner.profile_cfg.persistence.clone();
+        let verify_cmd = req
+            .verify_cmd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let done_when = req
+            .done_when
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let effective_max_nudges = req
+            .max_nudges
+            .unwrap_or(persistence_cfg.max_worker_nudges)
+            .min(MAX_WORKER_NUDGES_CAP);
+        let prepared_prompt = build_worker_prompt(
+            &req.prompt,
+            &persistence_cfg,
+            done_when.as_deref(),
+            verify_cmd.as_deref(),
+        );
+
         let mut initial_events = VecDeque::with_capacity(MAX_JOB_PROGRESS_EVENTS);
         initial_events.push_back(JobProgressEvent {
             ts: created_at,
@@ -335,7 +691,7 @@ impl JobManager {
         });
         let state = Arc::new(Mutex::new(ActiveJobState {
             status: "queued".to_string(),
-            queued_prompt: Some(req.prompt),
+            queued_prompt: Some(prepared_prompt),
             prompt_preview: prompt_preview.clone(),
             pending_steer: None,
             cancel_reason: CancelReason::None,
@@ -382,6 +738,9 @@ impl JobManager {
                 created_at,
                 started_at: None,
                 finished_at: None,
+                notify: req.notify,
+                parent_job_id,
+                attempt,
             })
             .await
         {
@@ -396,9 +755,39 @@ impl JobManager {
         let notify = req.notify;
         let origin = req.origin;
         let profile_name = req.profile_name;
+        let mut shutdown_rx_bg = self.clone_shutdown_rx();
 
         tokio::spawn(async move {
+            let wait_shutdown = async {
+                if manager.is_shutting_down() {
+                    return;
+                }
+                match shutdown_rx_bg.as_mut() {
+                    Some(rx) => loop {
+                        if *rx.borrow() {
+                            return;
+                        }
+                        if rx.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    },
+                    None => std::future::pending::<()>().await,
+                }
+            };
+
             let permit = tokio::select! {
+                _ = wait_shutdown => {
+                    let _ = manager.db.finish_background_job(
+                        job_id_bg.clone(),
+                        "interrupted".to_string(),
+                        None,
+                        Some("⚠️ Interrupted by a tau restart.".to_string()),
+                        false,
+                        unix_now(),
+                    ).await;
+                    manager.active_jobs.lock().await.remove(&job_id_bg);
+                    return;
+                }
                 _ = cancel_notify.notified() => {
                     let is_user_cancel = {
                         let st = state.lock().await;
@@ -434,6 +823,23 @@ impl JobManager {
                     }
                 }
             };
+
+            if manager.is_shutting_down() {
+                drop(permit);
+                let _ = manager
+                    .db
+                    .finish_background_job(
+                        job_id_bg.clone(),
+                        "interrupted".to_string(),
+                        None,
+                        Some("⚠️ Interrupted by a tau restart.".to_string()),
+                        false,
+                        unix_now(),
+                    )
+                    .await;
+                manager.active_jobs.lock().await.remove(&job_id_bg);
+                return;
+            }
 
             let started_at = unix_now();
             let (initial_text, mut current_preview) = {
@@ -490,6 +896,7 @@ impl JobManager {
                 job_id = %job_id_bg,
                 backend = %backend_id,
                 workspace = %workspace.display(),
+                attempt,
                 "starting detached background worker job"
             );
 
@@ -500,15 +907,41 @@ impl JobManager {
                     .unwrap_or_default()
             };
 
-            let mut current_input = PromptInput {
+            let initial_input = PromptInput {
                 text: initial_text,
                 attachments: initial_attachments,
             };
+            let mut current_input = initial_input.clone();
             let mut warm_session: Option<SessionHandle> = None;
             let mut job_tool_calls: u32 = 0;
             let mut used_backend = backend_id.clone();
+            let mut retried_empty = false;
+            let mut nudges_used: u8 = 0;
+            let watchdog_pivoted = Arc::new(AtomicBool::new(false));
+            let total_timeout_secs = persistence_cfg
+                .effective_job_total_timeout_secs(runner.profile_cfg.turn_timeout_secs);
+            let job_deadline = Instant::now() + Duration::from_secs(total_timeout_secs);
 
-            let (final_status, full_body) = loop {
+            let (final_status, full_body, skip_delivery) = loop {
+                let remaining_secs = job_deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs();
+                if remaining_secs == 0 {
+                    let mut st = state.lock().await;
+                    st.pending_steer = None;
+                    st.status = "finishing".to_string();
+                    break (
+                        "timed_out".to_string(),
+                        format!(
+                            "⏱ Background job exceeded total wall-clock budget ({total_timeout_secs}s)."
+                        ),
+                        false,
+                    );
+                }
+                let turn_timeout_cap = remaining_secs
+                    .min(runner.profile_cfg.turn_timeout_secs)
+                    .max(1);
+
                 let run_res = runner
                     .execute_background_job_turn(
                         &job_id_bg,
@@ -516,10 +949,12 @@ impl JobManager {
                         &origin,
                         &backend_id,
                         &workspace,
-                        current_input,
+                        current_input.clone(),
                         warm_session.clone(),
                         Arc::clone(&interrupt_flag),
                         Arc::clone(&steer_notify),
+                        Some(turn_timeout_cap),
+                        Arc::clone(&watchdog_pivoted),
                     )
                     .await;
 
@@ -529,6 +964,8 @@ impl JobManager {
                         timed_out,
                         cancelled: turn_cancelled,
                         failed,
+                        empty_output,
+                        loop_detected,
                         backend_id: used_b,
                         tool_calls,
                         session,
@@ -539,14 +976,60 @@ impl JobManager {
                             warm_session = Some(sess);
                         }
 
-                        // Atomically inspect cancel/steer state and either pivot on the warm
-                        // session or latch `status = "finishing"` so no late steer is lost.
-                        let next_steer: Option<(String, String)> = {
+                        let body_raw = output.unwrap_or_default();
+                        let is_empty = empty_output || is_empty_job_output(&body_raw);
+
+                        // Part A(1): If daemon shutdown started while this worker was running,
+                        // never mark an empty/cancelled/errored exit as `completed` — persist
+                        // `interrupted` with delivered=false/injected=false and skip in-process
+                        // delivery so startup reconciliation delivers cleanly after restart.
+                        if manager.is_shutting_down()
+                            && (is_empty || failed || turn_cancelled || timed_out || loop_detected)
+                        {
                             let mut st = state.lock().await;
-                            if st.cancel_reason == CancelReason::UserCancel || timed_out || failed {
+                            st.pending_steer = None;
+                            st.status = "finishing".to_string();
+                            warn!(
+                                profile = %profile_name,
+                                job_id = %job_id_bg,
+                                is_empty,
+                                failed,
+                                turn_cancelled,
+                                timed_out,
+                                "background worker ended during tau shutdown; marking interrupted"
+                            );
+                            break (
+                                "interrupted".to_string(),
+                                "⚠️ Interrupted by a tau restart.".to_string(),
+                                true,
+                            );
+                        }
+
+                        // Part B(4): Active anti-thrash hard abort (`loop_detected`).
+                        if loop_detected {
+                            let mut st = state.lock().await;
+                            st.pending_steer = None;
+                            st.status = "finishing".to_string();
+                            let msg = if is_empty {
+                                "⚠️ Worker aborted (loop_detected): repeated tool loop after pivot steer.".to_string()
+                            } else {
+                                body_raw
+                            };
+                            break ("failed".to_string(), msg, false);
+                        }
+
+                        // Atomically inspect cancel/steer state and pivot on the warm session
+                        // when a human/orchestrator/watchdog steer arrived.
+                        let (user_cancelled, next_steer): (bool, Option<(String, String)>) = {
+                            let mut st = state.lock().await;
+                            if st.cancel_reason == CancelReason::UserCancel {
                                 st.pending_steer = None;
                                 st.status = "finishing".to_string();
-                                None
+                                (true, None)
+                            } else if timed_out || failed {
+                                st.pending_steer = None;
+                                st.status = "finishing".to_string();
+                                (false, None)
                             } else if let Some(steer_msg) = st.pending_steer.take() {
                                 st.cancel_reason = CancelReason::None;
                                 interrupt_flag.store(false, Ordering::SeqCst);
@@ -562,10 +1045,9 @@ impl JobManager {
                                     format!("steered: {}", make_prompt_preview(&steer_msg, 64)),
                                     false,
                                 );
-                                Some((steer_msg, updated_preview))
+                                (false, Some((steer_msg, updated_preview)))
                             } else {
-                                st.status = "finishing".to_string();
-                                None
+                                (false, None)
                             }
                         };
 
@@ -591,34 +1073,253 @@ impl JobManager {
                             continue;
                         }
 
-                        let user_cancelled = {
-                            state.lock().await.cancel_reason == CancelReason::UserCancel
-                        };
-                        let st = if user_cancelled || turn_cancelled {
-                            "cancelled"
-                        } else if timed_out {
-                            "timed_out"
-                        } else if failed {
-                            "failed"
-                        } else {
-                            "completed"
-                        };
-                        let body = output.unwrap_or_else(|| "(no output)".to_string());
-                        break (st.to_string(), body);
+                        if user_cancelled || turn_cancelled {
+                            let mut st = state.lock().await;
+                            st.status = "finishing".to_string();
+                            let body = if is_empty {
+                                "🚫 Turn cancelled.".to_string()
+                            } else {
+                                body_raw
+                            };
+                            break ("cancelled".to_string(), body, false);
+                        }
+                        if timed_out {
+                            let body = if is_empty {
+                                "⏱ Turn timed out and was cancelled.".to_string()
+                            } else {
+                                body_raw
+                            };
+                            break ("timed_out".to_string(), body, false);
+                        }
+                        if failed {
+                            let body = if is_empty {
+                                "⚠️ Worker failed with no output.".to_string()
+                            } else {
+                                body_raw
+                            };
+                            break ("failed".to_string(), body, false);
+                        }
+
+                        // Part A(1): Empty-output guard — NEVER mark empty / "(no text response)"
+                        // worker output as `completed`.
+                        if is_empty {
+                            let remaining_after = job_deadline
+                                .saturating_duration_since(Instant::now())
+                                .as_secs();
+                            if job_tool_calls == 0
+                                && !retried_empty
+                                && !manager.is_shutting_down()
+                                && remaining_after >= 30
+                            {
+                                retried_empty = true;
+                                warn!(
+                                    profile = %profile_name,
+                                    job_id = %job_id_bg,
+                                    "worker exited with empty output and 0 tool calls; retrying once on a fresh session"
+                                );
+                                if let Some(ref sess) = warm_session.take() {
+                                    runner.close_background_job_session(sess).await;
+                                }
+                                {
+                                    let mut st = state.lock().await;
+                                    st.current_activity =
+                                        Some("retrying after empty response".to_string());
+                                    st.push_event(
+                                        unix_now(),
+                                        "lifecycle",
+                                        "empty output (0 tools); retrying once on fresh session"
+                                            .to_string(),
+                                        false,
+                                    );
+                                }
+                                current_input = initial_input.clone();
+                                continue;
+                            }
+
+                            let mut st = state.lock().await;
+                            st.status = "finishing".to_string();
+                            let diag = if job_tool_calls == 0 {
+                                "⚠️ Worker exited with no text response after retry (0 tool calls)."
+                                    .to_string()
+                            } else {
+                                format!(
+                                    "⚠️ Worker exited with no text response after {job_tool_calls} tool call(s). Verify whether partial side effects occurred before retrying."
+                                )
+                            };
+                            break ("failed".to_string(), diag, false);
+                        }
+
+                        // Explicit stop tags bypass nudges immediately so genuine human gates,
+                        // solveit escalations, or exhausted runs never thrash.
+                        if parse_worker_stop_tag(&body_raw).is_some() {
+                            let mut st = state.lock().await;
+                            st.status = "finishing".to_string();
+                            break ("completed".to_string(), body_raw, false);
+                        }
+
+                        // Part B(2): Optional automated `--verify` command gate.
+                        if let Some(ref vc) = verify_cmd {
+                            let remaining_before_verify = job_deadline
+                                .saturating_duration_since(Instant::now())
+                                .as_secs();
+                            {
+                                let mut st = state.lock().await;
+                                st.current_activity = Some(format!(
+                                    "verifying: {}",
+                                    make_prompt_preview(vc, 50)
+                                ));
+                                st.push_event(
+                                    unix_now(),
+                                    "lifecycle",
+                                    format!("running verify: {}", make_prompt_preview(vc, 50)),
+                                    false,
+                                );
+                            }
+                            let verify_timeout = remaining_before_verify.clamp(5, 120);
+                            let (exit_code, verify_out) =
+                                run_verify_command(&workspace, vc, verify_timeout).await;
+                            if exit_code == Some(0) {
+                                let mut st = state.lock().await;
+                                st.push_event(
+                                    unix_now(),
+                                    "lifecycle",
+                                    "verification passed (exit 0)".to_string(),
+                                    false,
+                                );
+                                st.status = "finishing".to_string();
+                                break ("completed".to_string(), body_raw, false);
+                            }
+
+                            let code_label = exit_code
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| "timeout/spawn-error".to_string());
+                            let remaining_after_verify = job_deadline
+                                .saturating_duration_since(Instant::now())
+                                .as_secs();
+                            let cancelled_during_verify = {
+                                state.lock().await.cancel_reason == CancelReason::UserCancel
+                            };
+                            if nudges_used < effective_max_nudges
+                                && remaining_after_verify >= 60
+                                && !manager.is_shutting_down()
+                                && !cancelled_during_verify
+                            {
+                                nudges_used += 1;
+                                {
+                                    let mut st = state.lock().await;
+                                    st.current_activity = Some(format!(
+                                        "retrying after verify fail ({nudges_used}/{effective_max_nudges})"
+                                    ));
+                                    st.push_event(
+                                        unix_now(),
+                                        "lifecycle",
+                                        format!(
+                                            "verify failed (exit {code_label}); nudge {nudges_used}/{effective_max_nudges}"
+                                        ),
+                                        false,
+                                    );
+                                }
+                                let distinct_clause = if persistence_cfg.require_distinct_approach {
+                                    "Do not repeat the exact same fix; diagnose the root cause and try a genuinely distinct approach, then re-verify."
+                                } else {
+                                    "Diagnose the root cause, fix it, and re-verify."
+                                };
+                                let done_clause = done_when
+                                    .as_deref()
+                                    .map(|d| format!("\nDone when: {d}"))
+                                    .unwrap_or_default();
+                                let nudge_text = format!(
+                                    "Verification failed (`{vc}`, exit {code_label}) [nudge {nudges_used}/{effective_max_nudges}].\n\
+                                     Output:\n{verify_out}{done_clause}\n\n\
+                                     {distinct_clause} If you hit a real hard-stop boundary or dead end, stop explicitly with `[NEEDS_HUMAN: spend|destructive|ambiguous | <reason>]`, `[ESCALATE_SOLVEIT: <reason>]`, or `[EXHAUSTED: <summary>]`."
+                                );
+                                current_input = PromptInput {
+                                    text: nudge_text,
+                                    attachments: Vec::new(),
+                                };
+                                continue;
+                            }
+
+                            let mut st = state.lock().await;
+                            st.status = "finishing".to_string();
+                            let failed_body = format!(
+                                "{body_raw}\n\n---\n⚠️ Verification command `{vc}` failed (exit {code_label}) after {nudges_used} nudge(s):\n{verify_out}"
+                            );
+                            break ("failed".to_string(), failed_body, false);
+                        }
+
+                        // Part B(2): Premature-surrender / permission-seeking continuation nudge.
+                        let remaining_after = job_deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_secs();
+                        if detects_premature_surrender(&body_raw)
+                            && nudges_used < effective_max_nudges
+                            && remaining_after >= 60
+                            && !manager.is_shutting_down()
+                        {
+                            nudges_used += 1;
+                            {
+                                let mut st = state.lock().await;
+                                st.current_activity = Some(format!(
+                                    "continuing autonomously ({nudges_used}/{effective_max_nudges})"
+                                ));
+                                st.push_event(
+                                    unix_now(),
+                                    "lifecycle",
+                                    format!(
+                                        "premature stop detected; nudge {nudges_used}/{effective_max_nudges}"
+                                    ),
+                                    false,
+                                );
+                            }
+                            let distinct_clause = if persistence_cfg.require_distinct_approach {
+                                "Take a genuinely different approach to resolve the blocker and verify the result"
+                            } else {
+                                "Continue resolving the blocker and verify the result"
+                            };
+                            let done_clause = done_when
+                                .as_deref()
+                                .map(|d| format!(" Done when: {d}."))
+                                .unwrap_or_default();
+                            let nudge_text = format!(
+                                "You are an autonomous background worker — do not ask the user for confirmation on routine retries [nudge {nudges_used}/{effective_max_nudges}]. \
+                                 {distinct_clause}.{done_clause} \
+                                 Only stop early if you hit a hard-stop boundary (`[NEEDS_HUMAN: spend|destructive|ambiguous | <reason>]`), a CAPTCHA/browser gate (`[ESCALATE_SOLVEIT: <reason>]`), or exhausted distinct approaches (`[EXHAUSTED: <summary>]`)."
+                            );
+                            current_input = PromptInput {
+                                text: nudge_text,
+                                attachments: Vec::new(),
+                            };
+                            continue;
+                        }
+
+                        let mut st = state.lock().await;
+                        st.status = "finishing".to_string();
+                        break ("completed".to_string(), body_raw, false);
                     }
                     Err(err) => {
-                        let user_cancelled = {
+                        let (is_shutdown, user_cancelled) = {
                             let mut st = state.lock().await;
                             st.pending_steer = None;
                             st.status = "finishing".to_string();
-                            st.cancel_reason == CancelReason::UserCancel
+                            (
+                                manager.is_shutting_down(),
+                                st.cancel_reason == CancelReason::UserCancel,
+                            )
                         };
+                        if is_shutdown {
+                            break (
+                                "interrupted".to_string(),
+                                "⚠️ Interrupted by a tau restart.".to_string(),
+                                true,
+                            );
+                        }
                         let st = if user_cancelled {
                             "cancelled"
                         } else {
                             "failed"
                         };
-                        break (st.to_string(), format!("Error: {err}"));
+                        break (st.to_string(), format!("Error: {err}"), false);
                     }
                 }
             };
@@ -651,6 +1352,35 @@ impl JobManager {
             };
 
             let result_preview = make_prompt_preview(&full_body, 300);
+
+            if skip_delivery {
+                let _ = manager
+                    .db
+                    .finish_background_job(
+                        job_id_bg.clone(),
+                        final_status.clone(),
+                        result_path.clone(),
+                        Some(result_preview),
+                        false,
+                        finished_at,
+                    )
+                    .await;
+                let _ = manager
+                    .db
+                    .set_background_job_injected(job_id_bg.clone(), false)
+                    .await;
+                manager.active_jobs.lock().await.remove(&job_id_bg);
+                info!(
+                    profile = %profile_name,
+                    job_id = %job_id_bg,
+                    status = %final_status,
+                    elapsed_secs,
+                    "background worker interrupted by shutdown; deferred delivery to startup reconciliation"
+                );
+                return;
+            }
+
+            let max_orch_retries = persistence_cfg.effective_max_orchestrator_retries();
 
             if notify && chat_id != 0 && runner.profile_cfg.job_completion == JobCompletionMode::Direct {
                 let direct_msg = format_job_completion_telegram(
@@ -700,13 +1430,16 @@ impl JobManager {
                 manager.active_jobs.lock().await.remove(&job_id_bg);
 
                 if notify && chat_id != 0 {
-                    let synthetic_prompt = format_job_completion_injection(
+                    let synthetic_prompt = format_job_completion_injection_with_meta(
+                        &profile_name,
                         &job_id_bg,
                         &final_status,
                         elapsed_secs,
                         &current_preview,
                         result_path.as_deref(),
                         &full_body,
+                        attempt,
+                        max_orch_retries,
                     );
                     let direct_msg = format_job_completion_telegram(
                         &job_id_bg,
@@ -1209,15 +1942,21 @@ impl JobManager {
         row
     }
 
-    /// Phase 1 of startup reconciliation: update every non-terminal DB row that has no live
-    /// worker in memory (fast, synchronous-friendly before HTTP/Telegram loops accept traffic).
+    /// Phase 1 of startup reconciliation:
+    /// 1. Update every non-terminal DB row that has no live worker in memory (fast, synchronous-friendly
+    ///    before HTTP/Telegram loops accept traffic).
+    /// 2. Collect recent undelivered terminal jobs (`notify = 1`, `chat_id != 0`, `delivered_to_chat = 0`,
+    ///    within the last 24h, excluding `cancelled`) and reset `injected_to_context = 0` so crashes
+    ///    mid-synthetic-turn never silently drop notifications.
     pub async fn reconcile_stale_jobs_db(&self) -> Result<Vec<ReconciledJob>> {
         let stale_rows = self.db.list_non_terminal_background_jobs().await?;
         let mut reconciled = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
         for mut row in stale_rows {
             if self.active_jobs.lock().await.contains_key(&row.job_id) {
                 continue;
             }
+            seen_ids.insert(row.job_id.clone());
             let result_file = resolve_job_result_path(&row);
             if let Some(parsed) = parse_job_result_file(&result_file) {
                 let rp = result_file.display().to_string();
@@ -1234,9 +1973,13 @@ impl JobManager {
                         parsed.finished_at,
                     )
                     .await?;
+                self.db
+                    .set_background_job_injected(row.job_id.clone(), false)
+                    .await?;
                 row.status = parsed.status.clone();
                 row.result_path = Some(rp.clone());
                 row.result_preview = Some(preview);
+                row.injected_to_context = false;
                 row.finished_at = Some(parsed.finished_at);
                 info!(
                     job_id = %row.job_id,
@@ -1266,8 +2009,12 @@ impl JobManager {
                         now,
                     )
                     .await?;
+                self.db
+                    .set_background_job_injected(row.job_id.clone(), false)
+                    .await?;
                 row.status = "interrupted".to_string();
                 row.result_preview = Some(preview);
+                row.injected_to_context = false;
                 row.finished_at = Some(now);
                 warn!(
                     job_id = %row.job_id,
@@ -1280,6 +2027,71 @@ impl JobManager {
                 });
             }
         }
+
+        // Also recover recent undelivered terminal jobs (24h window) where notify=1.
+        let since_24h = unix_now() - 86_400;
+        let undelivered = self
+            .db
+            .list_undelivered_recent_terminal_jobs(since_24h)
+            .await?;
+        for mut row in undelivered {
+            if seen_ids.contains(&row.job_id) {
+                continue;
+            }
+            if self.active_jobs.lock().await.contains_key(&row.job_id) {
+                continue;
+            }
+            seen_ids.insert(row.job_id.clone());
+            self.db
+                .set_background_job_injected(row.job_id.clone(), false)
+                .await?;
+            row.injected_to_context = false;
+
+            if row.status == "interrupted" {
+                info!(
+                    job_id = %row.job_id,
+                    profile = %row.profile_name,
+                    "recovering undelivered interrupted background job on startup"
+                );
+                reconciled.push(ReconciledJob {
+                    row,
+                    outcome: ReconcileOutcome::Interrupted,
+                });
+                continue;
+            }
+
+            let result_file = resolve_job_result_path(&row);
+            let (rp_opt, body) = if let Some(parsed) = parse_job_result_file(&result_file) {
+                (Some(result_file.display().to_string()), parsed.body)
+            } else {
+                (
+                    row.result_path.clone(),
+                    row.result_preview
+                        .clone()
+                        .unwrap_or_else(|| "(no output)".to_string()),
+                )
+            };
+            let elapsed_secs =
+                (row.finished_at.unwrap_or(row.created_at) - row.started_at.unwrap_or(row.created_at))
+                    .max(0);
+            let status = row.status.clone();
+            info!(
+                job_id = %row.job_id,
+                profile = %row.profile_name,
+                status = %status,
+                "recovering undelivered recent terminal background job on startup"
+            );
+            reconciled.push(ReconciledJob {
+                row,
+                outcome: ReconcileOutcome::UndeliveredTerminal {
+                    status,
+                    result_path: rp_opt,
+                    body,
+                    elapsed_secs,
+                },
+            });
+        }
+
         Ok(reconciled)
     }
 
@@ -1287,7 +2099,7 @@ impl JobManager {
     /// through the same orchestrator-or-direct path used by live job completions.
     pub async fn deliver_reconciled_jobs(self: &Arc<Self>, reconciled: &[ReconciledJob]) {
         for rec in reconciled {
-            if rec.row.chat_id == 0 {
+            if !rec.row.notify || rec.row.chat_id == 0 {
                 continue;
             }
             let Ok(runner) = self.resolve_runner(&rec.row.profile_name) else {
@@ -1298,6 +2110,10 @@ impl JobManager {
                 );
                 continue;
             };
+            let max_orch_retries = runner
+                .profile_cfg
+                .persistence
+                .effective_max_orchestrator_retries();
             let (synthetic_prompt, direct_msg) = match &rec.outcome {
                 ReconcileOutcome::RecoveredFromFile {
                     status,
@@ -1305,13 +2121,41 @@ impl JobManager {
                     body,
                     elapsed_secs,
                 } => (
-                    format_job_completion_injection(
+                    format_job_completion_injection_with_meta(
+                        &rec.row.profile_name,
                         &rec.row.job_id,
                         status,
                         *elapsed_secs,
                         &rec.row.prompt_preview,
                         Some(result_path.as_str()),
                         body,
+                        rec.row.attempt,
+                        max_orch_retries,
+                    ),
+                    format_job_completion_telegram(
+                        &rec.row.job_id,
+                        status,
+                        *elapsed_secs,
+                        &rec.row.prompt_preview,
+                        body,
+                    ),
+                ),
+                ReconcileOutcome::UndeliveredTerminal {
+                    status,
+                    result_path,
+                    body,
+                    elapsed_secs,
+                } => (
+                    format_job_completion_injection_with_meta(
+                        &rec.row.profile_name,
+                        &rec.row.job_id,
+                        status,
+                        *elapsed_secs,
+                        &rec.row.prompt_preview,
+                        result_path.as_deref(),
+                        body,
+                        rec.row.attempt,
+                        max_orch_retries,
                     ),
                     format_job_completion_telegram(
                         &rec.row.job_id,
@@ -1438,13 +2282,124 @@ pub fn format_job_completion_injection(
     result_path: Option<&str>,
     full_body: &str,
 ) -> String {
+    format_job_completion_injection_with_meta(
+        "",
+        job_id,
+        status,
+        elapsed_secs,
+        prompt_preview,
+        result_path,
+        full_body,
+        1,
+        2,
+    )
+}
+
+/// Format the synthetic turn injected into main chat when a delegated job reaches a terminal state,
+/// enriched with attempt lineage and actionable persistence/escalation cues (G1-compliant user turn).
+#[allow(clippy::too_many_arguments)]
+pub fn format_job_completion_injection_with_meta(
+    profile_name: &str,
+    job_id: &str,
+    status: &str,
+    elapsed_secs: i64,
+    prompt_preview: &str,
+    result_path: Option<&str>,
+    full_body: &str,
+    attempt: u8,
+    max_orchestrator_retries: u8,
+) -> String {
     let report_path = result_path.unwrap_or("(no file)");
     let excerpt = truncate_report_excerpt(full_body, MAX_INJECTED_REPORT_EXCERPT_CHARS);
-    format!(
+    let mut out = format!(
         "[Background job {job_id} {status} in {elapsed_secs}s] {prompt_preview}\n\
          Report: {report_path}\n\
          {excerpt}"
-    )
+    );
+
+    let eff_attempt = attempt.max(1);
+    let eff_max_retries = max_orchestrator_retries.min(MAX_WORKER_NUDGES_CAP);
+    let max_attempts = eff_max_retries.saturating_add(1);
+    let retries_used = eff_attempt.saturating_sub(1);
+    let profile_flag = if profile_name.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" --profile {profile_name}")
+    };
+
+    if let Some(WorkerStopTag::NeedsHuman { kind, .. }) = parse_worker_stop_tag(full_body) {
+        out.push_str(&format!(
+            "\n[Action: worker stopped at hard-stop boundary ({kind}). Report concisely to the user and ask for confirmation or clarification.]"
+        ));
+    } else if let Some(reason) = detect_solveit_escalation(full_body) {
+        if retries_used < eff_max_retries {
+            out.push_str(&format!(
+                "\n[Action: CAPTCHA/browser-gate blocker ({reason}) on attempt {eff_attempt}/{max_attempts}. Do NOT stop or ask the user — immediately re-delegate via `tau solveit{profile_flag} --task \"...\" --retry-of {job_id}` (Sonnet backend + CDP Chrome).]"
+            ));
+        } else {
+            out.push_str(&format!(
+                "\n[Action: retry budget exhausted ({eff_attempt}/{max_attempts}) after CAPTCHA/browser-gate escalation. Report concise root cause, approaches tried, and next options to the user.]"
+            ));
+        }
+    } else if matches!(status, "failed" | "timed_out" | "interrupted")
+        || is_empty_job_output(full_body)
+        || matches!(
+            parse_worker_stop_tag(full_body),
+            Some(WorkerStopTag::Exhausted(_))
+        )
+    {
+        if retries_used < eff_max_retries {
+            out.push_str(&format!(
+                "\n[Action: {status} on attempt {eff_attempt}/{max_attempts}. Unless this hit a hard-stop boundary (spend/destructive/ambiguous), diagnose the failure and immediately re-delegate with a distinct approach or alternate backend using `tau delegate{profile_flag} --retry-of {job_id} --prompt '...'` — do not ask the user whether to retry.]"
+            ));
+        } else {
+            out.push_str(&format!(
+                "\n[Action: retry budget exhausted ({eff_attempt}/{max_attempts}). Report concise root cause, what distinct approaches were tried, and next options to the user.]"
+            ));
+        }
+    }
+
+    out
+}
+
+/// Format a compact, strictly factual active + recent-2h background job summary injected once on
+/// fresh interactive sessions (`opened_fresh == true`). Returns `None` when `jobs` is empty
+/// (0 token overhead when idle).
+pub fn format_fresh_session_job_context(jobs: &[BackgroundJobRow], now: i64) -> Option<String> {
+    if jobs.is_empty() {
+        return None;
+    }
+    let mut lines: Vec<String> = Vec::with_capacity(jobs.len() + 2);
+    lines.push("[Recent background jobs (active + last 2h):".to_string());
+    for j in jobs {
+        let preview = make_prompt_preview(&j.prompt_preview, 72);
+        if is_non_terminal_job_status(&j.status) {
+            let elapsed = format_elapsed_compact((now - j.started_at.unwrap_or(j.created_at)).max(0));
+            lines.push(format!("- {} | {} ({elapsed}) | \"{preview}\"", j.job_id, j.status));
+        } else {
+            let finished = j.finished_at.unwrap_or(j.created_at);
+            let ago = format_elapsed_compact((now - finished).max(0));
+            let dur = format_elapsed_compact((finished - j.started_at.unwrap_or(j.created_at)).max(0));
+            let undeliv = if j.notify && !j.delivered_to_chat {
+                ", undelivered"
+            } else {
+                ""
+            };
+            let result_part = j
+                .result_preview
+                .as_deref()
+                .map(|r| make_prompt_preview(r, 80))
+                .filter(|r| !r.is_empty())
+                .map(|r| format!(" -> {r}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "- {} | {} ({ago} ago, {dur}{undeliv}) | \"{preview}\"{result_part}",
+                j.job_id, j.status
+            ));
+        }
+    }
+    lines.push("Inspect full output via `tau job status <id>` or `.tau-jobs/<id>.md`.]".to_string());
+    Some(lines.join("\n"))
 }
 
 /// Canonical interruption notice text.
@@ -2115,6 +3070,9 @@ mod tests {
             created_at: 100,
             started_at: Some(101),
             finished_at: Some(110),
+            notify: true,
+            parent_job_id: None,
+            attempt: 1,
         }];
         let rendered = format_context_bridge_lines(&jobs);
         assert_eq!(
@@ -2141,6 +3099,9 @@ mod tests {
             created_at: 1000,
             started_at: Some(1005),
             finished_at: None,
+            notify: true,
+            parent_job_id: None,
+            attempt: 1,
         }];
         for i in 0..7 {
             jobs.push(BackgroundJobRow {
@@ -2159,6 +3120,9 @@ mod tests {
                 created_at: 900 - i,
                 started_at: Some(901 - i),
                 finished_at: Some(910 - i),
+                notify: true,
+                parent_job_id: None,
+                attempt: 1,
             });
         }
         let formatted = format_jobs_telegram(&jobs, 1020);
@@ -2431,6 +3395,9 @@ mod tests {
                 created_at: 1000,
                 started_at: Some(1000),
                 finished_at: None,
+                notify: true,
+                parent_job_id: None,
+                attempt: 1,
             },
             BackgroundJobRow {
                 job_id: "job-q9w8e7r6".into(),
@@ -2448,6 +3415,9 @@ mod tests {
                 created_at: 1225,
                 started_at: None,
                 finished_at: None,
+                notify: true,
+                parent_job_id: None,
+                attempt: 1,
             },
         ];
         for i in 0..7 {
@@ -2467,6 +3437,9 @@ mod tests {
                 created_at: 900 - i,
                 started_at: Some(901 - i),
                 finished_at: Some(915 - i),
+                notify: true,
+                parent_job_id: None,
+                attempt: 1,
             });
         }
 
@@ -2551,6 +3524,9 @@ mod tests {
             created_at: 1000,
             started_at: Some(1000),
             finished_at: None,
+            notify: true,
+            parent_job_id: None,
+            attempt: 1,
         };
         let events: Vec<JobProgressEvent> = (0..10)
             .map(|i| JobProgressEvent {

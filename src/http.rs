@@ -119,6 +119,14 @@ pub struct DelegatePayload {
     pub thread_id: Option<i64>,
     #[serde(default = "default_true")]
     pub notify: bool,
+    #[serde(default)]
+    pub verify_cmd: Option<String>,
+    #[serde(default)]
+    pub done_when: Option<String>,
+    #[serde(default)]
+    pub max_nudges: Option<u8>,
+    #[serde(default)]
+    pub retry_of: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -703,6 +711,10 @@ async fn handle_delegate(
             backend_override: payload.backend,
             notify: payload.notify,
             origin: "delegate".to_string(),
+            verify_cmd: payload.verify_cmd,
+            done_when: payload.done_when,
+            max_nudges: payload.max_nudges,
+            retry_of: payload.retry_of,
         })
         .await
     {

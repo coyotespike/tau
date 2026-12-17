@@ -412,6 +412,9 @@ default_chat_id = 123456789
         created_at: now - 60,
         started_at: Some(now - 55),
         finished_at: None,
+        notify: true,
+        parent_job_id: None,
+        attempt: 1,
     })
     .await
     .unwrap();

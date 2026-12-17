@@ -427,6 +427,10 @@ async fn live_job_progress_http_endpoints_and_ring_buffer_updates() {
             backend_override: None,
             notify: false,
             origin: "delegate".to_string(),
+            verify_cmd: None,
+            done_when: None,
+            max_nudges: None,
+            retry_of: None,
         })
         .await
         .unwrap();
@@ -579,6 +583,9 @@ async fn telegram_jobs_card_peek_refresh_back_and_cancel_callbacks() {
         created_at: unix_now() - 120,
         started_at: Some(unix_now() - 119),
         finished_at: Some(unix_now() - 105),
+        notify: true,
+        parent_job_id: None,
+        attempt: 1,
     })
     .await
     .unwrap();
@@ -596,6 +603,10 @@ async fn telegram_jobs_card_peek_refresh_back_and_cancel_callbacks() {
             backend_override: None,
             notify: false,
             origin: "telegram".to_string(),
+            verify_cmd: None,
+            done_when: None,
+            max_nudges: None,
+            retry_of: None,
         })
         .await
         .unwrap();
@@ -774,6 +785,10 @@ async fn telegram_jobs_callbacks_enforce_auth_and_chat_scoping() {
             backend_override: None,
             notify: false,
             origin: "telegram".to_string(),
+            verify_cmd: None,
+            done_when: None,
+            max_nudges: None,
+            retry_of: None,
         })
         .await
         .unwrap();

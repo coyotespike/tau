@@ -157,11 +157,22 @@ def main():
             text = (params.get("prompt") or [{}])[0].get("text", "")
             sess = SESSIONS.setdefault(sid, {"config": {}, "history": []})
             sess["history"].append(text)
-            # Match mock TRIGGER_* directives only against non-context-bridge lines
+            # Match mock TRIGGER_* directives only against non-context-bridge / non-preamble lines
             # while still preserving full `text` for the default ECHO response.
-            trigger_text = "\n".join(
-                ln for ln in text.splitlines() if not ln.startswith("[Background job ")
-            )
+            trigger_lines = []
+            in_recent_jobs = False
+            for ln in text.splitlines():
+                if ln.startswith("[Recent background jobs "):
+                    in_recent_jobs = True
+                    continue
+                if in_recent_jobs:
+                    if ln.endswith("]"):
+                        in_recent_jobs = False
+                    continue
+                if ln.startswith("[Background job ") or ln.startswith("[Worker execution guidelines:") or ln.startswith("[Runtime permissions:") or ln.startswith("[Done when:") or ln.startswith("[Verification command"):
+                    continue
+                trigger_lines.append(ln)
+            trigger_text = "\n".join(trigger_lines)
 
             # Emit an unknown future sessionUpdate variant to verify serde tolerance
             send({

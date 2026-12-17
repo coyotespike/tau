@@ -173,6 +173,18 @@ enum Commands {
             action = ArgAction::Set
         )]
         notify: bool,
+        /// Optional shell verification command run in worker workspace after turn finishes (exit 0 = pass)
+        #[arg(long = "verify")]
+        verify_cmd: Option<String>,
+        /// Optional acceptance criteria included in worker prompt and continuation nudges
+        #[arg(long = "done-when")]
+        done_when: Option<String>,
+        /// Optional per-job max warm-session nudges override (capped at 3)
+        #[arg(long = "max-nudges")]
+        max_nudges: Option<u8>,
+        /// Optional parent job_id when re-delegating a failed/stalled attempt
+        #[arg(long = "retry-of")]
+        retry_of: Option<String>,
         /// Poll `/jobs/{job_id}` until the background job finishes
         #[arg(long, default_value_t = false)]
         wait: bool,
@@ -198,6 +210,9 @@ enum Commands {
         /// Done condition (e.g. "g-recaptcha-response length > 0 and page advanced")
         #[arg(long)]
         done: Option<String>,
+        /// Optional parent job_id when escalating a blocked job to `tau solveit`
+        #[arg(long = "retry-of")]
+        retry_of: Option<String>,
         #[arg(long)]
         workspace: Option<PathBuf>,
         #[arg(long)]
@@ -1519,6 +1534,10 @@ async fn main() -> Result<()> {
             backend,
             chat_id,
             notify,
+            verify_cmd,
+            done_when,
+            max_nudges,
+            retry_of,
             wait,
             token_name,
             token_env,
@@ -1532,6 +1551,10 @@ async fn main() -> Result<()> {
                     backend,
                     chat_id,
                     notify,
+                    verify_cmd,
+                    done_when,
+                    max_nudges,
+                    retry_of,
                     wait,
                     token_name,
                     token_env,
@@ -1544,6 +1567,7 @@ async fn main() -> Result<()> {
             task,
             url,
             done,
+            retry_of,
             workspace,
             backend,
             chat_id,
@@ -1563,6 +1587,10 @@ async fn main() -> Result<()> {
                     backend,
                     chat_id,
                     notify,
+                    verify_cmd: None,
+                    done_when: done,
+                    max_nudges: None,
+                    retry_of,
                     wait,
                     token_name,
                     token_env,
@@ -2244,6 +2272,10 @@ struct DelegateCall {
     backend: Option<String>,
     chat_id: Option<i64>,
     notify: bool,
+    verify_cmd: Option<String>,
+    done_when: Option<String>,
+    max_nudges: Option<u8>,
+    retry_of: Option<String>,
     wait: bool,
     token_name: Option<String>,
     token_env: Option<String>,
@@ -2257,6 +2289,10 @@ async fn run_delegate(cfg: &ResolvedConfig, call: DelegateCall) -> Result<()> {
         backend,
         chat_id,
         notify,
+        verify_cmd,
+        done_when,
+        max_nudges,
+        retry_of,
         wait,
         token_name,
         token_env,
@@ -2304,6 +2340,10 @@ async fn run_delegate(cfg: &ResolvedConfig, call: DelegateCall) -> Result<()> {
         "backend": backend,
         "chat_id": chat_id,
         "notify": notify,
+        "verify_cmd": verify_cmd,
+        "done_when": done_when,
+        "max_nudges": max_nudges,
+        "retry_of": retry_of,
     });
     let resp = client
         .post(&url)
@@ -3490,6 +3530,7 @@ async fn run_daemon(cfg: Arc<ResolvedConfig>) -> Result<()> {
         db.clone(),
         cfg.raw.hub.max_background_workers,
     ));
+    job_manager.set_shutdown_rx(shutdown_rx.clone());
 
     // Build runners for all enabled profiles (Telegram-interactive + headless webhook/Kanban profiles)
     let mut runners_map: HashMap<String, Arc<ProfileRunner>> = HashMap::new();
@@ -3605,6 +3646,7 @@ async fn run_daemon(cfg: Arc<ResolvedConfig>) -> Result<()> {
     wait_for_shutdown_signal().await;
 
     info!("shutting down tau...");
+    job_manager.mark_shutting_down();
     let _ = shutdown_tx.send(true);
     for h in handles {
         let _ = h.await;
@@ -4316,6 +4358,7 @@ mod tests {
                 task,
                 url,
                 done,
+                retry_of,
                 workspace,
                 backend,
                 chat_id,
@@ -4328,6 +4371,7 @@ mod tests {
                 assert_eq!(task, "register for the example portal");
                 assert_eq!(url.as_deref(), Some("https://example.com/register"));
                 assert_eq!(done.as_deref(), Some("g-recaptcha-response length > 0"));
+                assert_eq!(retry_of, None);
                 assert_eq!(workspace, None);
                 assert_eq!(backend.as_deref(), Some("agy_claude_sonnet"));
                 assert_eq!(chat_id, Some(42));
@@ -4359,5 +4403,59 @@ mod tests {
             other => panic!("expected Solveit subcommand, got {other:?}"),
         }
         assert!(Cli::try_parse_from(["tau", "solveit", "--profile", "p"]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_delegate_persistence_and_retry_flags() {
+        let cli = Cli::try_parse_from([
+            "tau",
+            "delegate",
+            "--profile",
+            "default",
+            "--prompt",
+            "fix parser",
+            "--verify",
+            "cargo test --locked",
+            "--done-when",
+            "all tests pass",
+            "--max-nudges",
+            "3",
+            "--retry-of",
+            "job-12345678",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Delegate {
+                verify_cmd,
+                done_when,
+                max_nudges,
+                retry_of,
+                ..
+            } => {
+                assert_eq!(verify_cmd.as_deref(), Some("cargo test --locked"));
+                assert_eq!(done_when.as_deref(), Some("all tests pass"));
+                assert_eq!(max_nudges, Some(3));
+                assert_eq!(retry_of.as_deref(), Some("job-12345678"));
+            }
+            other => panic!("expected Delegate, got {other:?}"),
+        }
+
+        let solve = Cli::try_parse_from([
+            "tau",
+            "solveit",
+            "--profile",
+            "default",
+            "--task",
+            "complete reservation",
+            "--retry-of",
+            "job-abcdef12",
+        ])
+        .unwrap();
+        match solve.command {
+            Commands::Solveit { retry_of, .. } => {
+                assert_eq!(retry_of.as_deref(), Some("job-abcdef12"));
+            }
+            other => panic!("expected Solveit, got {other:?}"),
+        }
     }
 }

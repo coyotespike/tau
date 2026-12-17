@@ -234,21 +234,26 @@ impl AgentBackend for HeadlessCliBackend {
         let mut tool_latched = false;
         let mut rate_limited_msg: Option<String> = None;
 
+        let is_plain_text = self.config.protocol.as_deref() == Some("plain_text");
         while let Ok(n) = reader.read_line(&mut line).await {
             if n == 0 {
                 break;
             }
-            let trimmed = line.trim();
-            if trimmed.starts_with('{') {
-                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                    parse_headless_event(
-                        &val,
-                        &mut text,
-                        &mut final_result,
-                        &mut tool_latched,
-                        &mut rate_limited_msg,
-                        &sink,
-                    );
+            if is_plain_text {
+                text.push_str(&line);
+            } else {
+                let trimmed = line.trim();
+                if trimmed.starts_with('{') {
+                    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                        parse_headless_event(
+                            &val,
+                            &mut text,
+                            &mut final_result,
+                            &mut tool_latched,
+                            &mut rate_limited_msg,
+                            &sink,
+                        );
+                    }
                 }
             }
             line.clear();

@@ -518,6 +518,9 @@ fn self_review_prompt_passes_section_6b_compliance_lint_even_with_hostile_histor
         created_at: 1000,
         started_at: Some(1001),
         finished_at: Some(1010),
+        notify: true,
+        parent_job_id: None,
+        attempt: 1,
     }];
 
     let prompt = build_self_review_prompt(&SelfReviewPromptInput {

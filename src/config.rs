@@ -424,6 +424,67 @@ pub enum JobCompletionMode {
     Direct,
 }
 
+/// Hard upper bound on warm-session worker nudges per job.
+pub const MAX_WORKER_NUDGES_CAP: u8 = 3;
+/// Hard upper bound on orchestrator retry lineage per task.
+pub const MAX_ORCHESTRATOR_RETRIES_CAP: u8 = 3;
+
+fn default_max_worker_nudges() -> u8 {
+    2
+}
+
+fn default_max_orchestrator_retries() -> u8 {
+    2
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ProfilePersistenceConfig {
+    /// Prepend a compact worker persistence/verification/hard-stop preamble to delegated jobs (default: `true`).
+    #[serde(default = "default_true")]
+    pub worker_preamble: bool,
+    /// Maximum automatic warm-session continuation nudges per worker job (default: `2`, hard-capped at `3`).
+    #[serde(default = "default_max_worker_nudges")]
+    pub max_worker_nudges: u8,
+    /// Maximum orchestrator auto-re-delegation retries across `--retry-of` lineage (default: `2`, hard-capped at `3`).
+    #[serde(default = "default_max_orchestrator_retries")]
+    pub max_orchestrator_retries: u8,
+    /// Overall wall-clock cap (seconds) across initial turn + all warm-session nudges.
+    /// Defaults to `max(turn_timeout_secs, 900)` when omitted.
+    #[serde(default)]
+    pub job_total_timeout_secs: Option<u64>,
+    /// Require workers and orchestrator retries to switch to a genuinely distinct approach (default: `true`).
+    #[serde(default = "default_true")]
+    pub require_distinct_approach: bool,
+}
+
+impl Default for ProfilePersistenceConfig {
+    fn default() -> Self {
+        Self {
+            worker_preamble: true,
+            max_worker_nudges: default_max_worker_nudges(),
+            max_orchestrator_retries: default_max_orchestrator_retries(),
+            job_total_timeout_secs: None,
+            require_distinct_approach: true,
+        }
+    }
+}
+
+impl ProfilePersistenceConfig {
+    pub fn effective_max_worker_nudges(&self) -> u8 {
+        self.max_worker_nudges.min(MAX_WORKER_NUDGES_CAP)
+    }
+
+    pub fn effective_max_orchestrator_retries(&self) -> u8 {
+        self.max_orchestrator_retries.min(MAX_ORCHESTRATOR_RETRIES_CAP)
+    }
+
+    pub fn effective_job_total_timeout_secs(&self, turn_timeout_secs: u64) -> u64 {
+        self.job_total_timeout_secs
+            .unwrap_or_else(|| turn_timeout_secs.max(900))
+            .max(60)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProfileConfig {
     #[serde(default = "default_true")]
@@ -470,6 +531,9 @@ pub struct ProfileConfig {
     pub memory: Option<ProfileMemoryConfig>,
     #[serde(default)]
     pub self_review: ProfileSelfReviewConfig,
+    /// Layered worker + orchestrator persistence settings (`[profiles.<name>.persistence]`).
+    #[serde(default)]
+    pub persistence: ProfilePersistenceConfig,
     /// How completed delegated background jobs notify the originating chat (`"orchestrator"` | `"direct"`).
     #[serde(default)]
     pub job_completion: JobCompletionMode,

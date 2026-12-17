@@ -363,6 +363,10 @@ async fn orchestrator_job_completion_wakes_main_chat_in_same_topic_sets_tau_job_
             backend_override: None,
             notify: true,
             origin: "telegram".into(),
+            verify_cmd: None,
+            done_when: None,
+            max_nudges: None,
+            retry_of: None,
         })
         .await
         .unwrap();
@@ -428,6 +432,10 @@ async fn orchestrator_job_completion_wakes_main_chat_in_same_topic_sets_tau_job_
             backend_override: None,
             notify: true,
             origin: "delegate".into(),
+            verify_cmd: None,
+            done_when: None,
+            max_nudges: None,
+            retry_of: None,
         })
         .await
         .unwrap();
@@ -499,6 +507,10 @@ async fn orchestrator_synthetic_turn_queues_behind_in_flight_user_turn_without_i
             backend_override: None,
             notify: true,
             origin: "delegate".into(),
+            verify_cmd: None,
+            done_when: None,
+            max_nudges: None,
+            retry_of: None,
         })
         .await
         .unwrap();
@@ -556,6 +568,10 @@ async fn orchestrator_falls_back_to_direct_post_when_main_session_unavailable() 
             backend_override: None,
             notify: true,
             origin: "delegate".into(),
+            verify_cmd: None,
+            done_when: None,
+            max_nudges: None,
+            retry_of: None,
         })
         .await
         .unwrap();
@@ -567,7 +583,8 @@ async fn orchestrator_falls_back_to_direct_post_when_main_session_unavailable() 
     assert_eq!(fallback_msg.thread_id, Some(77));
     assert!(
         fallback_msg.text.contains("Background job")
-            && fallback_msg.text.contains("ECHO:delegate job needing direct fallback"),
+            && fallback_msg.text.contains("ECHO:")
+            && fallback_msg.text.contains("delegate job needing direct fallback"),
         "fallback must post direct completion report to Telegram; got: {}",
         fallback_msg.text
     );
@@ -667,6 +684,9 @@ async fn startup_reconciliation_delivers_finished_file_and_notifies_interrupted_
         created_at: now - 30,
         started_at: Some(now - 25),
         finished_at: None,
+        notify: true,
+        parent_job_id: None,
+        attempt: 1,
     })
     .await
     .unwrap();
@@ -688,6 +708,9 @@ async fn startup_reconciliation_delivers_finished_file_and_notifies_interrupted_
         created_at: now - 20,
         started_at: Some(now - 18),
         finished_at: None,
+        notify: true,
+        parent_job_id: None,
+        attempt: 1,
     })
     .await
     .unwrap();
@@ -709,6 +732,9 @@ async fn startup_reconciliation_delivers_finished_file_and_notifies_interrupted_
         created_at: now - 10,
         started_at: Some(now - 9),
         finished_at: None,
+        notify: true,
+        parent_job_id: None,
+        attempt: 1,
     })
     .await
     .unwrap();
@@ -787,6 +813,9 @@ async fn stale_running_jobs_reconciled_by_http_jobs_list_get_and_steer() {
         created_at: now - 100,
         started_at: Some(now - 95),
         finished_at: None,
+        notify: true,
+        parent_job_id: None,
+        attempt: 1,
     })
     .await
     .unwrap();
@@ -818,6 +847,9 @@ async fn stale_running_jobs_reconciled_by_http_jobs_list_get_and_steer() {
         created_at: now - 50,
         started_at: Some(now - 45),
         finished_at: None,
+        notify: true,
+        parent_job_id: None,
+        attempt: 1,
     })
     .await
     .unwrap();

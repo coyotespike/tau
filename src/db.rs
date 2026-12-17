@@ -109,6 +109,14 @@ pub struct PermissionAuditEntry {
     pub decided_at: i64,
 }
 
+fn default_true_bool() -> bool {
+    true
+}
+
+fn default_attempt_one() -> u8 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackgroundJobRow {
     pub job_id: String,
@@ -127,6 +135,12 @@ pub struct BackgroundJobRow {
     pub created_at: i64,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
+    #[serde(default = "default_true_bool")]
+    pub notify: bool,
+    #[serde(default)]
+    pub parent_job_id: Option<String>,
+    #[serde(default = "default_attempt_one")]
+    pub attempt: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -855,8 +869,8 @@ impl Db {
                 "INSERT INTO background_jobs
                  (job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview, status,
                   result_path, result_preview, delivered_to_chat, injected_to_context,
-                  created_at, started_at, finished_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                  created_at, started_at, finished_at, notify, parent_job_id, attempt)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                 params![
                     row.job_id,
                     row.profile_name,
@@ -873,6 +887,9 @@ impl Db {
                     row.created_at,
                     row.started_at,
                     row.finished_at,
+                    if row.notify { 1 } else { 0 },
+                    row.parent_job_id,
+                    i64::from(row.attempt.max(1)),
                 ],
             )?;
             Ok(())
@@ -993,7 +1010,7 @@ impl Db {
             let mut stmt = conn.prepare(
                 "SELECT job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview,
                         status, result_path, result_preview, delivered_to_chat, injected_to_context,
-                        created_at, started_at, finished_at
+                        created_at, started_at, finished_at, notify, parent_job_id, attempt
                  FROM background_jobs
                  WHERE status IN ('running', 'queued', 'finishing', 'steering')
                  ORDER BY created_at ASC",
@@ -1006,13 +1023,77 @@ impl Db {
         .await
     }
 
+    /// Return recent terminal jobs (`completed | failed | timed_out | interrupted`) that requested
+    /// notifications (`notify = 1`, `chat_id != 0`) but were never delivered to chat (e.g. daemon
+    /// crashed or restarted mid-synthetic-turn). Excludes `cancelled` jobs and rows older than `since_ts`.
+    pub async fn list_undelivered_recent_terminal_jobs(
+        &self,
+        since_ts: i64,
+    ) -> Result<Vec<BackgroundJobRow>> {
+        self.exec(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview,
+                        status, result_path, result_preview, delivered_to_chat, injected_to_context,
+                        created_at, started_at, finished_at, notify, parent_job_id, attempt
+                 FROM background_jobs
+                 WHERE status IN ('completed', 'failed', 'timed_out', 'interrupted')
+                   AND notify = 1
+                   AND chat_id != 0
+                   AND delivered_to_chat = 0
+                   AND COALESCE(finished_at, created_at) >= ?1
+                 ORDER BY COALESCE(finished_at, created_at) ASC, created_at ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![since_ts], map_background_job_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// Return active (`running`/`queued`/`finishing`/`steering`) + recent terminal jobs
+    /// (`COALESCE(finished_at, created_at) >= since_ts`) for `(profile_name, chat_id)`,
+    /// ordered active-first then newest-first, capped at `limit`.
+    pub async fn list_session_context_jobs(
+        &self,
+        profile_name: String,
+        chat_id: i64,
+        since_ts: i64,
+        limit: usize,
+    ) -> Result<Vec<BackgroundJobRow>> {
+        let cap = limit.clamp(1, 50) as i64;
+        self.exec(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview,
+                        status, result_path, result_preview, delivered_to_chat, injected_to_context,
+                        created_at, started_at, finished_at, notify, parent_job_id, attempt
+                 FROM background_jobs
+                 WHERE profile_name = ?1
+                   AND chat_id = ?2
+                   AND (
+                     status IN ('running', 'queued', 'finishing', 'steering')
+                     OR COALESCE(finished_at, created_at) >= ?3
+                   )
+                 ORDER BY CASE WHEN status IN ('running', 'queued', 'finishing', 'steering') THEN 0 ELSE 1 END,
+                          COALESCE(finished_at, created_at) DESC,
+                          created_at DESC
+                 LIMIT ?4",
+            )?;
+            let rows = stmt
+                .query_map(params![profile_name, chat_id, since_ts, cap], map_background_job_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
     pub async fn get_background_job(&self, job_id: String) -> Result<Option<BackgroundJobRow>> {
         self.exec(move |conn| {
             let row = conn
                 .query_row(
                     "SELECT job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview,
                             status, result_path, result_preview, delivered_to_chat, injected_to_context,
-                            created_at, started_at, finished_at
+                            created_at, started_at, finished_at, notify, parent_job_id, attempt
                      FROM background_jobs WHERE job_id = ?1",
                     params![job_id],
                     map_background_job_row,
@@ -1037,7 +1118,7 @@ impl Db {
                     let mut stmt = conn.prepare(
                         "SELECT job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview,
                                 status, result_path, result_preview, delivered_to_chat, injected_to_context,
-                                created_at, started_at, finished_at
+                                created_at, started_at, finished_at, notify, parent_job_id, attempt
                          FROM background_jobs
                          WHERE profile_name = ?1 AND chat_id = ?2
                          ORDER BY CASE WHEN status IN ('running', 'queued', 'finishing', 'steering') THEN 0 ELSE 1 END,
@@ -1053,7 +1134,7 @@ impl Db {
                     let mut stmt = conn.prepare(
                         "SELECT job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview,
                                 status, result_path, result_preview, delivered_to_chat, injected_to_context,
-                                created_at, started_at, finished_at
+                                created_at, started_at, finished_at, notify, parent_job_id, attempt
                          FROM background_jobs
                          WHERE profile_name = ?1
                          ORDER BY CASE WHEN status IN ('running', 'queued', 'finishing', 'steering') THEN 0 ELSE 1 END,
@@ -1069,7 +1150,7 @@ impl Db {
                     let mut stmt = conn.prepare(
                         "SELECT job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview,
                                 status, result_path, result_preview, delivered_to_chat, injected_to_context,
-                                created_at, started_at, finished_at
+                                created_at, started_at, finished_at, notify, parent_job_id, attempt
                          FROM background_jobs
                          WHERE chat_id = ?1
                          ORDER BY CASE WHEN status IN ('running', 'queued', 'finishing', 'steering') THEN 0 ELSE 1 END,
@@ -1085,7 +1166,7 @@ impl Db {
                     let mut stmt = conn.prepare(
                         "SELECT job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview,
                                 status, result_path, result_preview, delivered_to_chat, injected_to_context,
-                                created_at, started_at, finished_at
+                                created_at, started_at, finished_at, notify, parent_job_id, attempt
                          FROM background_jobs
                          ORDER BY CASE WHEN status IN ('running', 'queued', 'finishing', 'steering') THEN 0 ELSE 1 END,
                                   created_at DESC
@@ -1150,12 +1231,27 @@ impl Db {
         profile_name: String,
         chat_id: i64,
     ) -> Result<Vec<BackgroundJobRow>> {
+        self.take_uninjected_completed_jobs_excluding(profile_name, chat_id, Vec::new())
+            .await
+    }
+
+    /// Atomically returns all finished background jobs for `(profile_name, chat_id)` not yet
+    /// bridged into interactive context—excluding any `job_id` in `exclude_ids` (e.g. currently
+    /// queued/running in-flight synthetic completion turns)—and marks returned rows
+    /// `injected_to_context = 1` in the same transaction.
+    pub async fn take_uninjected_completed_jobs_excluding(
+        &self,
+        profile_name: String,
+        chat_id: i64,
+        exclude_ids: Vec<String>,
+    ) -> Result<Vec<BackgroundJobRow>> {
         self.exec(move |conn| {
+            let excluded: std::collections::HashSet<String> = exclude_ids.into_iter().collect();
             let tx = conn.transaction()?;
             let mut stmt = tx.prepare(
                 "SELECT job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview,
                         status, result_path, result_preview, delivered_to_chat, injected_to_context,
-                        created_at, started_at, finished_at
+                        created_at, started_at, finished_at, notify, parent_job_id, attempt
                  FROM background_jobs
                  WHERE profile_name = ?1
                    AND chat_id = ?2
@@ -1165,7 +1261,10 @@ impl Db {
             )?;
             let mut rows: Vec<BackgroundJobRow> = stmt
                 .query_map(params![profile_name, chat_id], map_background_job_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .filter(|r| !excluded.contains(&r.job_id))
+                .collect();
             drop(stmt);
 
             for row in &mut rows {
@@ -1817,6 +1916,32 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
         }
         conn.execute_batch("PRAGMA user_version = 6;")?;
     }
+    if version < 7 {
+        let cols: std::collections::HashSet<String> = conn
+            .prepare("PRAGMA table_info(background_jobs)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .collect();
+        if !cols.contains("notify") {
+            conn.execute(
+                "ALTER TABLE background_jobs ADD COLUMN notify INTEGER NOT NULL DEFAULT 1",
+                [],
+            )?;
+        }
+        if !cols.contains("parent_job_id") {
+            conn.execute(
+                "ALTER TABLE background_jobs ADD COLUMN parent_job_id TEXT",
+                [],
+            )?;
+        }
+        if !cols.contains("attempt") {
+            conn.execute(
+                "ALTER TABLE background_jobs ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1",
+                [],
+            )?;
+        }
+        conn.execute_batch("PRAGMA user_version = 7;")?;
+    }
     Ok(())
 }
 
@@ -1860,6 +1985,7 @@ fn map_pending_rule_proposal_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Pend
 }
 
 fn map_background_job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BackgroundJobRow> {
+    let attempt_raw: i64 = r.get(17)?;
     Ok(BackgroundJobRow {
         job_id: r.get(0)?,
         profile_name: r.get(1)?,
@@ -1876,6 +2002,9 @@ fn map_background_job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BackgroundJ
         created_at: r.get(12)?,
         started_at: r.get(13)?,
         finished_at: r.get(14)?,
+        notify: r.get::<_, i64>(15)? != 0,
+        parent_job_id: r.get(16)?,
+        attempt: attempt_raw.clamp(1, u8::MAX as i64) as u8,
     })
 }
 
@@ -1937,6 +2066,9 @@ mod tests {
             created_at: now,
             started_at: None,
             finished_at: None,
+            notify: true,
+            parent_job_id: None,
+            attempt: 1,
         })
         .await
         .unwrap();

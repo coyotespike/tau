@@ -1,6 +1,6 @@
 //! SessionManager: per-(profile, chat) prompt queue, control-plane bypass, approval broker wiring, and slash commands.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -38,9 +38,9 @@ use crate::db::{
 };
 use crate::http::{is_no_reply, quiet_hours_defer_until};
 use crate::jobs::{
-    decode_job_callback_data, format_context_bridge_lines, render_job_peek_telegram,
-    render_jobs_card_telegram, short_job_id, ActiveJobSummary, DelegateRequest, JobCallbackAction,
-    JobManager, SteerError,
+    decode_job_callback_data, format_context_bridge_lines, format_fresh_session_job_context,
+    is_empty_job_output, render_job_peek_telegram, render_jobs_card_telegram, short_job_id,
+    ActiveJobSummary, DelegateRequest, JobCallbackAction, JobManager, SteerError,
 };
 use crate::markdown::truncate_streaming_preview;
 use crate::memory::{
@@ -99,6 +99,8 @@ pub struct BackgroundJobRunResult {
     pub timed_out: bool,
     pub cancelled: bool,
     pub failed: bool,
+    pub empty_output: bool,
+    pub loop_detected: bool,
     pub backend_id: String,
     pub tool_calls: u32,
     pub session: Option<SessionHandle>,
@@ -182,6 +184,9 @@ struct TurnOptions {
     interrupt_flag: Option<Arc<AtomicBool>>,
     interrupt_notify: Option<Arc<Notify>>,
     use_worker_permissions: bool,
+    inject_fresh_job_context: bool,
+    already_bridged_job_ids: Vec<String>,
+    watchdog_pivoted: Option<Arc<AtomicBool>>,
 }
 
 struct ActiveTurnMeta {
@@ -309,8 +314,22 @@ type IdleObserverMap = HashMap<String, (u64, tokio::task::JoinHandle<()>)>;
 
 /// Consecutive identical tool or approval calls within one turn before posting a loop warning.
 pub const LOOP_WATCHDOG_THRESHOLD: u32 = 5;
+/// Worker anti-thrash soft threshold: consecutive identical calls before auto-pivoting.
+pub const WORKER_LOOP_SOFT_IDENTICAL: u32 = 4;
+/// Worker anti-thrash ping-pong threshold: repeated A-B cycles (`A,B,A,B,A,B`) in the sliding window.
+pub const WORKER_LOOP_PING_PONG_CYCLES: usize = 3;
+const WORKER_LOOP_WINDOW_CAP: usize = 10;
 /// Minimum new assistant text bytes between observations that counts as forward progress.
 const LOOP_WATCHDOG_PROGRESS_TEXT_DELTA: usize = 200;
+
+/// Action emitted by the active anti-thrash watchdog for background workers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchdogAction {
+    /// Soft trigger: auto-steer the warm worker session onto a distinct approach (max 1 per job).
+    SoftPivot { label: String, reason: String },
+    /// Hard trigger: worker kept looping after pivot steer; abort cleanly with `loop_detected`.
+    HardAbort { label: String, reason: String },
+}
 
 #[derive(Debug, Default, Clone)]
 struct StreakState {
@@ -338,15 +357,53 @@ impl StreakState {
     }
 }
 
-/// Per-turn ACP stuck-loop detector: tracks consecutive identical tool labels and identical
-/// approval targets independently, alerting at most once per turn without auto-cancelling.
+fn push_sliding_window(window: &mut VecDeque<(String, String)>, sig: String, label: String) {
+    if window.len() >= WORKER_LOOP_WINDOW_CAP {
+        window.pop_front();
+    }
+    window.push_back((sig, label));
+}
+
+/// Detect `cycles` consecutive alternating `A, B, A, B, ...` pairs (with `A != B`) at the tail
+/// of `window`. Returns `Some((label_a, label_b))` when detected.
+fn detect_ping_pong_cycle(
+    window: &VecDeque<(String, String)>,
+    cycles: usize,
+) -> Option<(String, String)> {
+    let needed = cycles.saturating_mul(2);
+    if cycles < 2 || window.len() < needed {
+        return None;
+    }
+    let start = window.len() - needed;
+    let (sig_a, lbl_a) = &window[start];
+    let (sig_b, lbl_b) = &window[start + 1];
+    if sig_a == sig_b {
+        return None;
+    }
+    for i in 0..needed {
+        let expected = if i % 2 == 0 { sig_a } else { sig_b };
+        if &window[start + i].0 != expected {
+            return None;
+        }
+    }
+    Some((lbl_a.clone(), lbl_b.clone()))
+}
+
+/// Per-turn ACP stuck-loop detector:
+/// - Interactive turns: tracks consecutive identical tool/approval calls and alerts Telegram once.
+/// - Background workers: sliding-window detector catching both repeated identical calls (`4x`)
+///   and `A-B-A-B-A-B` ping-pong cycles (`3x`), emitting `WatchdogAction::SoftPivot` (max 1)
+///   followed by `WatchdogAction::HardAbort` (`loop_detected`).
 #[derive(Debug, Clone)]
 pub struct TurnLoopWatchdog {
     threshold: u32,
     tool_streak: StreakState,
     approval_streak: StreakState,
+    tool_window: VecDeque<(String, String)>,
+    approval_window: VecDeque<(String, String)>,
     last_text_len: usize,
     alerted: bool,
+    worker_pivoted: bool,
 }
 
 impl Default for TurnLoopWatchdog {
@@ -361,9 +418,20 @@ impl TurnLoopWatchdog {
             threshold: threshold.max(2),
             tool_streak: StreakState::default(),
             approval_streak: StreakState::default(),
+            tool_window: VecDeque::with_capacity(WORKER_LOOP_WINDOW_CAP),
+            approval_window: VecDeque::with_capacity(WORKER_LOOP_WINDOW_CAP),
             last_text_len: 0,
             alerted: false,
+            worker_pivoted: false,
         }
+    }
+
+    /// Construct an active anti-thrash watchdog for a background worker turn.
+    /// Pass `pivoted_already = true` on turns running after the 1-shot soft pivot steer.
+    pub fn new_worker(pivoted_already: bool) -> Self {
+        let mut wd = Self::new(WORKER_LOOP_SOFT_IDENTICAL);
+        wd.worker_pivoted = pivoted_already;
+        wd
     }
 
     fn check_text_progress(&mut self, current_text_len: usize) {
@@ -371,9 +439,9 @@ impl TurnLoopWatchdog {
         {
             self.tool_streak.reset();
             self.approval_streak.reset();
+            self.tool_window.clear();
+            self.approval_window.clear();
             self.last_text_len = current_text_len;
-        } else if current_text_len > self.last_text_len {
-            // Track baseline upward only when progress resets; ignore tiny retry blurbs.
         }
     }
 
@@ -403,11 +471,68 @@ impl TurnLoopWatchdog {
         }
         let clean_label = truncate_watchdog_label(label.trim(), 60);
         let count = self.tool_streak.record(&sig, &clean_label);
+        push_sliding_window(&mut self.tool_window, sig, clean_label);
         if !self.alerted && count >= self.threshold {
             self.alerted = true;
             return Some((self.tool_streak.last_label.clone(), count));
         }
         None
+    }
+
+    /// Active anti-thrash observer for background worker tool calls.
+    /// Detects both repeated identical calls (`>= WORKER_LOOP_SOFT_IDENTICAL`) and `A-B-A-B-A-B`
+    /// ping-pong cycles (`WORKER_LOOP_PING_PONG_CYCLES`). Emits `SoftPivot` on first trigger
+    /// (resetting streak/window) and `HardAbort` if the worker loops again after pivoting.
+    pub fn observe_worker_tool_with_signature(
+        &mut self,
+        label: &str,
+        signature: Option<&str>,
+        current_text_len: usize,
+    ) -> Option<WatchdogAction> {
+        self.check_text_progress(current_text_len);
+        let sig = signature
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| label.trim().to_ascii_lowercase());
+        if sig.is_empty() {
+            return None;
+        }
+        let clean_label = truncate_watchdog_label(label.trim(), 60);
+        let count = self.tool_streak.record(&sig, &clean_label);
+        push_sliding_window(&mut self.tool_window, sig, clean_label);
+
+        let triggered = if count >= self.threshold {
+            Some((
+                self.tool_streak.last_label.clone(),
+                format!("repeated identical call {count}x"),
+            ))
+        } else if let Some((la, lb)) =
+            detect_ping_pong_cycle(&self.tool_window, WORKER_LOOP_PING_PONG_CYCLES)
+        {
+            Some((
+                format!("{la} <-> {lb}"),
+                format!("A-B ping-pong cycle ({WORKER_LOOP_PING_PONG_CYCLES}x)"),
+            ))
+        } else {
+            None
+        };
+
+        let (trig_label, reason) = triggered?;
+        self.tool_streak.reset();
+        self.tool_window.clear();
+        if !self.worker_pivoted {
+            self.worker_pivoted = true;
+            Some(WatchdogAction::SoftPivot {
+                label: trig_label,
+                reason,
+            })
+        } else {
+            Some(WatchdogAction::HardAbort {
+                label: trig_label,
+                reason,
+            })
+        }
     }
 
     /// Observe an approval request target `(tool_name, title, raw_input)`.
@@ -425,11 +550,61 @@ impl TurnLoopWatchdog {
             return None;
         }
         let count = self.approval_streak.record(&sig, &clean_label);
+        push_sliding_window(&mut self.approval_window, sig, clean_label);
         if !self.alerted && count >= self.threshold {
             self.alerted = true;
             return Some((self.approval_streak.last_label.clone(), count));
         }
         None
+    }
+
+    /// Active anti-thrash observer for background worker approval requests.
+    pub fn observe_worker_approval(
+        &mut self,
+        tool_name: &str,
+        title: &str,
+        raw_input: &serde_json::Value,
+        current_text_len: usize,
+    ) -> Option<WatchdogAction> {
+        self.check_text_progress(current_text_len);
+        let (sig, clean_label) = approval_watchdog_signature(tool_name, title, raw_input);
+        if sig.is_empty() {
+            return None;
+        }
+        let count = self.approval_streak.record(&sig, &clean_label);
+        push_sliding_window(&mut self.approval_window, sig, clean_label);
+
+        let triggered = if count >= self.threshold {
+            Some((
+                self.approval_streak.last_label.clone(),
+                format!("repeated approval request {count}x"),
+            ))
+        } else if let Some((la, lb)) =
+            detect_ping_pong_cycle(&self.approval_window, WORKER_LOOP_PING_PONG_CYCLES)
+        {
+            Some((
+                format!("{la} <-> {lb}"),
+                format!("A-B approval ping-pong cycle ({WORKER_LOOP_PING_PONG_CYCLES}x)"),
+            ))
+        } else {
+            None
+        };
+
+        let (trig_label, reason) = triggered?;
+        self.approval_streak.reset();
+        self.approval_window.clear();
+        if !self.worker_pivoted {
+            self.worker_pivoted = true;
+            Some(WatchdogAction::SoftPivot {
+                label: trig_label,
+                reason,
+            })
+        } else {
+            Some(WatchdogAction::HardAbort {
+                label: trig_label,
+                reason,
+            })
+        }
     }
 
     pub fn has_alerted(&self) -> bool {
@@ -1143,6 +1318,7 @@ pub struct ProfileRunner {
     idle_observers: Arc<Mutex<IdleObserverMap>>,
     idle_flush_debounce_ms: Arc<AtomicU64>,
     seen_callback_updates: Mutex<HashSet<i64>>,
+    in_flight_synthetic_jobs: Arc<Mutex<HashSet<String>>>,
     turn_seq: AtomicI64,
 }
 
@@ -1206,6 +1382,7 @@ impl ProfileRunner {
             idle_observers: Arc::new(Mutex::new(HashMap::new())),
             idle_flush_debounce_ms: Arc::new(AtomicU64::new(2000)),
             seen_callback_updates: Mutex::new(HashSet::new()),
+            in_flight_synthetic_jobs: Arc::new(Mutex::new(HashSet::new())),
             turn_seq: AtomicI64::new(1),
         });
         jobs.register_runner(profile_name, Arc::downgrade(&runner));
@@ -1880,6 +2057,10 @@ impl ProfileRunner {
                         backend_override,
                         notify: true,
                         origin: "telegram".to_string(),
+                        verify_cmd: None,
+                        done_when: None,
+                        max_nudges: None,
+                        retry_of: None,
                     })
                     .await
                 {
@@ -2997,6 +3178,9 @@ impl ProfileRunner {
                     interrupt_flag: None,
                     interrupt_notify: None,
                     use_worker_permissions: false,
+                    inject_fresh_job_context: false,
+                    already_bridged_job_ids: Vec::new(),
+                    watchdog_pivoted: None,
                 },
                 PromptInput {
                     text: prompt,
@@ -4091,6 +4275,10 @@ impl ProfileRunner {
                             backend_override: None,
                             notify: true,
                             origin: "telegram".to_string(),
+                            verify_cmd: None,
+                            done_when: None,
+                            max_nudges: None,
+                            retry_of: None,
                         })
                         .await
                     {
@@ -4400,6 +4588,9 @@ impl ProfileRunner {
                     interrupt_flag: None,
                     interrupt_notify: None,
                     use_worker_permissions: is_isolated,
+                    inject_fresh_job_context: false,
+                    already_bridged_job_ids: Vec::new(),
+                    watchdog_pivoted: None,
                 },
                 prompt_input,
                 &session_row,
@@ -4479,6 +4670,9 @@ impl ProfileRunner {
                 interrupt_flag: None,
                 interrupt_notify: None,
                 use_worker_permissions: true,
+                inject_fresh_job_context: false,
+                already_bridged_job_ids: Vec::new(),
+                watchdog_pivoted: None,
             },
             prompt_input,
             &session_row,
@@ -4488,9 +4682,8 @@ impl ProfileRunner {
     }
 
     /// Execute one turn of a detached background job while keeping the isolated worker
-    /// `SessionHandle` warm (`close_session_on_finish = false`) so mid-flight steers can
-    /// interrupt via ACP `session/cancel` and send a follow-up `session/prompt` on the exact
-    /// same `SessionHandle`.
+    /// `SessionHandle` warm (`close_session_on_finish = false`) so mid-flight steers and
+    /// bounded continuation nudges can run on the exact same `SessionHandle`.
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_background_job_turn(
         self: &Arc<Self>,
@@ -4503,6 +4696,8 @@ impl ProfileRunner {
         reuse_session: Option<SessionHandle>,
         interrupt_flag: Arc<AtomicBool>,
         interrupt_notify: Arc<Notify>,
+        timeout_secs_override: Option<u64>,
+        watchdog_pivoted: Arc<AtomicBool>,
     ) -> Result<BackgroundJobRunResult> {
         let session_row = self.load_or_default_session(chat_id).await?;
         let ws_buf = workspace.to_path_buf();
@@ -4528,11 +4723,14 @@ impl ProfileRunner {
                 close_session_on_finish: false,
                 job_id: Some(job_id.to_string()),
                 allow_mode_override,
-                timeout_secs_override: None,
+                timeout_secs_override,
                 reuse_session,
                 interrupt_flag: Some(interrupt_flag),
                 interrupt_notify: Some(interrupt_notify),
                 use_worker_permissions: true,
+                inject_fresh_job_context: false,
+                already_bridged_job_ids: Vec::new(),
+                watchdog_pivoted: Some(watchdog_pivoted),
             },
             prompt_input,
             &session_row,
@@ -4676,10 +4874,14 @@ impl ProfileRunner {
             return done_rx;
         }
 
-        // Mark injected_to_context now so an intervening user turn won't double-bridge this job
-        // while the synthetic turn is queued. If the synthetic turn later falls back to direct post,
-        // `send_direct_job_fallbacks` resets `injected_to_context = false`.
-        let _ = self.db.set_background_job_injected(job_id.clone(), true).await;
+        // Track in-flight synthetic job IDs strictly in memory (NEVER flip `injected_to_context = 1`
+        // in SQLite before delivery succeeds!) so intervening user turns do not double-bridge while
+        // a crash or restart mid-turn leaves `injected_to_context = 0, delivered_to_chat = 0` for
+        // startup reconciliation.
+        self.in_flight_synthetic_jobs
+            .lock()
+            .await
+            .insert(job_id.clone());
 
         let start_now = {
             let mut map = self.chat_queues.lock().await;
@@ -4861,6 +5063,9 @@ impl ProfileRunner {
                     interrupt_flag: None,
                     interrupt_notify: None,
                     use_worker_permissions: false,
+                    inject_fresh_job_context: false,
+                    already_bridged_job_ids: Vec::new(),
+                    watchdog_pivoted: None,
                 },
                 PromptInput {
                     text: item.text.clone(),
@@ -4876,21 +5081,54 @@ impl ProfileRunner {
         let outcome = match run_attempt {
             Ok(res) if !res.failed && !res.timed_out && !res.cancelled => {
                 let reply_text = res.output.unwrap_or_default();
-                if is_no_reply(&reply_text) || reply_text.trim() == "(no text response)" {
-                    info!(
+                if res.empty_output || is_empty_job_output(&reply_text) {
+                    warn!(
                         profile = %self.profile_name,
                         chat_id,
                         thread_id = ?thread_id,
                         jobs = ?item.job_ids,
-                        "suppressed NO_REPLY from background-job orchestrator turn"
+                        "orchestrator synthetic turn returned empty text response; falling back to direct Telegram post"
                     );
-                    for jid in &item.job_ids {
-                        let _ = self
-                            .db
-                            .update_background_job_delivery(jid.clone(), true, true)
+                    let delivered = self
+                        .send_direct_job_fallbacks(target, &item.job_ids, &item.fallback_messages)
+                        .await;
+                    SyntheticTurnOutcome::FallbackDirect { delivered }
+                } else if is_no_reply(&reply_text) {
+                    let has_alert_job = self
+                        .synthetic_batch_has_failure_alert(&item.job_ids, &item.text)
+                        .await;
+                    if has_alert_job {
+                        warn!(
+                            profile = %self.profile_name,
+                            chat_id,
+                            thread_id = ?thread_id,
+                            jobs = ?item.job_ids,
+                            "overriding NO_REPLY from synthetic turn because batch contains failed/timed_out/interrupted job; posting direct Telegram alert"
+                        );
+                        let delivered = self
+                            .send_direct_job_fallbacks(
+                                target,
+                                &item.job_ids,
+                                &item.fallback_messages,
+                            )
                             .await;
+                        SyntheticTurnOutcome::FallbackDirect { delivered }
+                    } else {
+                        info!(
+                            profile = %self.profile_name,
+                            chat_id,
+                            thread_id = ?thread_id,
+                            jobs = ?item.job_ids,
+                            "suppressed NO_REPLY from background-job orchestrator turn"
+                        );
+                        for jid in &item.job_ids {
+                            let _ = self
+                                .db
+                                .update_background_job_delivery(jid.clone(), true, true)
+                                .await;
+                        }
+                        SyntheticTurnOutcome::SuppressedNoReply
                     }
-                    SyntheticTurnOutcome::SuppressedNoReply
                 } else if let Some(ref tg) = self.tg {
                     match tg
                         .send_long_message_in_thread(chat_id, &reply_text, None, None, thread_id)
@@ -4956,9 +5194,35 @@ impl ProfileRunner {
             }
         };
 
+        {
+            let mut in_flight = self.in_flight_synthetic_jobs.lock().await;
+            for jid in &item.job_ids {
+                in_flight.remove(jid);
+            }
+        }
+
         for tx in item.done_txs {
             let _ = tx.send(outcome);
         }
+    }
+
+    async fn synthetic_batch_has_failure_alert(&self, job_ids: &[String], synthetic_text: &str) -> bool {
+        for jid in job_ids {
+            if let Ok(Some(row)) = self.db.get_background_job(jid.clone()).await {
+                if matches!(row.status.as_str(), "failed" | "timed_out" | "interrupted") {
+                    return true;
+                }
+            }
+        }
+        // Fallback header scan for tests or synthetic turns whose DB row wasn't pre-inserted.
+        synthetic_text.lines().any(|line| {
+            let trimmed = line.trim();
+            trimmed.starts_with("[Background job ")
+                && (trimmed.contains(" failed in ")
+                    || trimmed.contains(" timed_out in ")
+                    || trimmed.contains(" interrupted]")
+                    || trimmed.contains(" interrupted in "))
+        })
     }
 
     async fn send_direct_job_fallbacks(
@@ -5058,13 +5322,27 @@ impl ProfileRunner {
         }
 
         // Context bridge: atomically prepend strictly factual user-voice data lines for any
-        // newly completed background jobs for this (profile, chat_id).
+        // newly completed background jobs for this (profile, chat_id), excluding any job IDs
+        // currently queued/running in an in-flight synthetic turn so we never double-bridge.
+        let in_flight_ids: Vec<String> = self
+            .in_flight_synthetic_jobs
+            .lock()
+            .await
+            .iter()
+            .cloned()
+            .collect();
+        let mut already_bridged_job_ids: Vec<String> = Vec::new();
         if let Ok(completed_jobs) = self
             .db
-            .take_uninjected_completed_jobs(self.profile_name.clone(), chat_id)
+            .take_uninjected_completed_jobs_excluding(
+                self.profile_name.clone(),
+                chat_id,
+                in_flight_ids,
+            )
             .await
         {
             if !completed_jobs.is_empty() {
+                already_bridged_job_ids = completed_jobs.iter().map(|j| j.job_id.clone()).collect();
                 let prefix = format_context_bridge_lines(&completed_jobs);
                 prompt_input.text = format!("{prefix}\n{}", prompt_input.text);
             }
@@ -5108,6 +5386,9 @@ impl ProfileRunner {
                     interrupt_flag: None,
                     interrupt_notify: None,
                     use_worker_permissions: false,
+                    inject_fresh_job_context: true,
+                    already_bridged_job_ids,
+                    watchdog_pivoted: None,
                 },
                 prompt_input,
                 &session_row,
@@ -5485,6 +5766,9 @@ impl ProfileRunner {
                     interrupt_flag: None,
                     interrupt_notify: None,
                     use_worker_permissions: true,
+                    inject_fresh_job_context: false,
+                    already_bridged_job_ids: Vec::new(),
+                    watchdog_pivoted: None,
                 },
                 PromptInput {
                     text: prompt,
@@ -5690,6 +5974,8 @@ impl ProfileRunner {
                 timed_out: false,
                 cancelled: false,
                 failed: true,
+                empty_output: false,
+                loop_detected: false,
                 backend_id: preferred_backend.to_string(),
                 tool_calls: 0,
                 session: None,
@@ -5842,6 +6128,8 @@ impl ProfileRunner {
                     timed_out: false,
                     cancelled: true,
                     failed: false,
+                    empty_output: false,
+                    loop_detected: false,
                     backend_id: backend_id.clone(),
                     tool_calls: 0,
                     session: if opts.close_session_on_finish {
@@ -5906,6 +6194,32 @@ impl ProfileRunner {
             let placeholder_id: Arc<Mutex<Option<i64>>> = Arc::new(Mutex::new(None));
 
             let mut attempt_input = prompt_input.clone();
+            if opened_fresh && opts.inject_fresh_job_context {
+                let now_ctx = unix_now();
+                if let Ok(ctx_rows) = self
+                    .db
+                    .list_session_context_jobs(self.profile_name.clone(), chat_id, now_ctx - 7_200, 6)
+                    .await
+                {
+                    let bridged: HashSet<&str> = opts
+                        .already_bridged_job_ids
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
+                    let mut filtered = Vec::with_capacity(ctx_rows.len());
+                    for row in ctx_rows {
+                        if bridged.contains(row.job_id.as_str()) {
+                            continue;
+                        }
+                        filtered.push(self.jobs.reconcile_row_if_gone(row).await);
+                    }
+                    if let Some(job_ctx_block) =
+                        format_fresh_session_job_context(&filtered, now_ctx)
+                    {
+                        attempt_input.text = format!("{job_ctx_block}\n\n{}", attempt_input.text);
+                    }
+                }
+            }
             if orchestrator_enforce && opened_fresh {
                 let worker_mode = resolve_worker_managed_plan(
                     &self.config,
@@ -5947,13 +6261,25 @@ impl ProfileRunner {
 
             let mut tool_seen = false;
             let mut tool_calls: u32 = 0;
-            let mut loop_watchdog = TurnLoopWatchdog::default();
+            let is_worker_turn = opts.job_id.is_some();
+            let already_pivoted = opts
+                .watchdog_pivoted
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::SeqCst));
+            let mut loop_watchdog = if is_worker_turn {
+                TurnLoopWatchdog::new_worker(already_pivoted)
+            } else {
+                TurnLoopWatchdog::default()
+            };
+            let mut soft_pivot_pending = false;
             let mut watchdog_alert_handle: Option<tokio::task::JoinHandle<()>> = None;
             let mut rate_limited: Option<(u64, String)> = None;
             let mut final_output: Option<String> = None;
             let mut timed_out = false;
             let mut cancelled = false;
             let mut failed = false;
+            let mut empty_output = false;
+            let mut loop_detected = false;
             let mut interrupt_cancel_sent = false;
             let mut interrupt_cancel_handle: Option<tokio::task::JoinHandle<()>> = None;
             let mut prior_orchestrator_denials: Vec<DeniedToolCall> = Vec::new();
@@ -6147,7 +6473,105 @@ impl ProfileRunner {
                                             .await;
                                     }
                                     let text_len = view_rx_watchdog.borrow().text.len();
-                                    if let Some((rep_label, count)) = loop_watchdog
+                                    if let Some(ref jid) = opts.job_id {
+                                        if !soft_pivot_pending {
+                                            if let Some(action) = loop_watchdog
+                                                .observe_worker_tool_with_signature(
+                                                    &label,
+                                                    signature.as_deref(),
+                                                    text_len,
+                                                )
+                                            {
+                                                match action {
+                                                    WatchdogAction::SoftPivot {
+                                                        label: rep_label,
+                                                        reason,
+                                                    } => {
+                                                        let claimed = opts
+                                                            .watchdog_pivoted
+                                                            .as_ref()
+                                                            .map(|f| !f.swap(true, Ordering::SeqCst))
+                                                            .unwrap_or(true);
+                                                        if claimed {
+                                                            soft_pivot_pending = true;
+                                                            warn!(
+                                                                profile = %self.profile_name,
+                                                                job_id = %jid,
+                                                                label = %rep_label,
+                                                                reason = %reason,
+                                                                "worker loop watchdog soft trigger; auto-steering onto distinct approach"
+                                                            );
+                                                            let pivot_msg = format!(
+                                                                "Loop detected ({reason} on `{rep_label}`). Stop repeating this call; diagnose why it is not making progress and switch to a fundamentally different approach, or stop cleanly with [EXHAUSTED: <summary>]."
+                                                            );
+                                                            let _ = self
+                                                                .jobs
+                                                                .record_job_lifecycle_event(
+                                                                    jid,
+                                                                    &format!("loop pivot: {rep_label}"),
+                                                                    &format!("watchdog pivot ({reason})"),
+                                                                    &known_secrets,
+                                                                )
+                                                                .await;
+                                                            let _ = self.jobs.steer_job(jid, &pivot_msg).await;
+                                                        } else {
+                                                            warn!(
+                                                                profile = %self.profile_name,
+                                                                job_id = %jid,
+                                                                label = %rep_label,
+                                                                reason = %reason,
+                                                                "worker loop watchdog hard trigger; aborting job (loop_detected)"
+                                                            );
+                                                            let _ = self
+                                                                .jobs
+                                                                .record_job_lifecycle_event(
+                                                                    jid,
+                                                                    "loop_detected (aborted)",
+                                                                    &format!("watchdog abort ({reason})"),
+                                                                    &known_secrets,
+                                                                )
+                                                                .await;
+                                                            let _ = self.cancel_turn_by_key(&opts.turn_key).await;
+                                                            loop_detected = true;
+                                                            failed = true;
+                                                            final_output = Some(format!(
+                                                                "⚠️ Worker aborted (loop_detected): {reason} on `{rep_label}` after pivot steer."
+                                                            ));
+                                                            break;
+                                                        }
+                                                    }
+                                                    WatchdogAction::HardAbort {
+                                                        label: rep_label,
+                                                        reason,
+                                                    } => {
+                                                        warn!(
+                                                            profile = %self.profile_name,
+                                                            job_id = %jid,
+                                                            label = %rep_label,
+                                                            reason = %reason,
+                                                            "worker loop watchdog hard trigger; aborting job (loop_detected)"
+                                                        );
+                                                        let _ = self
+                                                            .jobs
+                                                            .record_job_lifecycle_event(
+                                                                jid,
+                                                                "loop_detected (aborted)",
+                                                                &format!("watchdog abort ({reason})"),
+                                                                &known_secrets,
+                                                            )
+                                                            .await;
+                                                        let _ = self.cancel_turn_by_key(&opts.turn_key).await;
+                                                        loop_detected = true;
+                                                        failed = true;
+                                                        final_output = Some(format!(
+                                                            "⚠️ Worker aborted (loop_detected): {reason} on `{rep_label}` after pivot steer."
+                                                        ));
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else if let Some((rep_label, count)) = loop_watchdog
                                         .observe_tool_with_signature(
                                             &label,
                                             signature.as_deref(),
@@ -6203,7 +6627,79 @@ impl ProfileRunner {
                                             .await;
                                     }
                                     let text_len = view_rx_watchdog.borrow().text.len();
-                                    if let Some((rep_label, count)) = loop_watchdog
+                                    if let Some(ref jid) = opts.job_id {
+                                        if !soft_pivot_pending {
+                                            if let Some(action) = loop_watchdog
+                                                .observe_worker_approval(
+                                                    &tool_name,
+                                                    &title,
+                                                    &raw_input,
+                                                    text_len,
+                                                )
+                                            {
+                                                match action {
+                                                    WatchdogAction::SoftPivot {
+                                                        label: rep_label,
+                                                        reason,
+                                                    } => {
+                                                        let claimed = opts
+                                                            .watchdog_pivoted
+                                                            .as_ref()
+                                                            .map(|f| !f.swap(true, Ordering::SeqCst))
+                                                            .unwrap_or(true);
+                                                        if claimed {
+                                                            soft_pivot_pending = true;
+                                                            warn!(
+                                                                profile = %self.profile_name,
+                                                                job_id = %jid,
+                                                                label = %rep_label,
+                                                                reason = %reason,
+                                                                "worker loop watchdog soft trigger on approval; auto-steering"
+                                                            );
+                                                            let pivot_msg = format!(
+                                                                "Loop detected ({reason} on `{rep_label}`). Stop repeating this approval-gated action; switch to a fundamentally different approach, or stop cleanly with [EXHAUSTED: <summary>]."
+                                                            );
+                                                            let _ = self.jobs.steer_job(jid, &pivot_msg).await;
+                                                        } else {
+                                                            warn!(
+                                                                profile = %self.profile_name,
+                                                                job_id = %jid,
+                                                                label = %rep_label,
+                                                                reason = %reason,
+                                                                "worker loop watchdog hard trigger on approval; aborting job (loop_detected)"
+                                                            );
+                                                            let _ = self.cancel_turn_by_key(&opts.turn_key).await;
+                                                            loop_detected = true;
+                                                            failed = true;
+                                                            final_output = Some(format!(
+                                                                "⚠️ Worker aborted (loop_detected): {reason} on `{rep_label}` after pivot steer."
+                                                            ));
+                                                            break;
+                                                        }
+                                                    }
+                                                    WatchdogAction::HardAbort {
+                                                        label: rep_label,
+                                                        reason,
+                                                    } => {
+                                                        warn!(
+                                                            profile = %self.profile_name,
+                                                            job_id = %jid,
+                                                            label = %rep_label,
+                                                            reason = %reason,
+                                                            "worker loop watchdog hard trigger on approval; aborting job (loop_detected)"
+                                                        );
+                                                        let _ = self.cancel_turn_by_key(&opts.turn_key).await;
+                                                        loop_detected = true;
+                                                        failed = true;
+                                                        final_output = Some(format!(
+                                                            "⚠️ Worker aborted (loop_detected): {reason} on `{rep_label}` after pivot steer."
+                                                        ));
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else if let Some((rep_label, count)) = loop_watchdog
                                         .observe_approval(&tool_name, &title, &raw_input, text_len)
                                     {
                                         warn!(
@@ -6357,6 +6853,16 @@ impl ProfileRunner {
                                             cancelled = true;
                                             final_output = Some("🚫 Turn cancelled.".to_string());
                                         } else {
+                                            warn!(
+                                                profile = %self.profile_name,
+                                                chat_id,
+                                                turn_id,
+                                                job_id = ?opts.job_id,
+                                                stop_reason = ?stop_reason,
+                                                tool_calls,
+                                                "ACP TurnComplete returned empty text with non-cancelled stop_reason"
+                                            );
+                                            empty_output = true;
                                             final_output = Some("(no text response)".to_string());
                                         }
                                     } else {
@@ -6535,6 +7041,8 @@ impl ProfileRunner {
                     timed_out: false,
                     cancelled: false,
                     failed: true,
+                    empty_output: false,
+                    loop_detected: false,
                     backend_id: backend_id.clone(),
                     tool_calls,
                     session: if opts.close_session_on_finish {
@@ -6627,6 +7135,8 @@ impl ProfileRunner {
                     timed_out,
                     cancelled,
                     failed,
+                    empty_output,
+                    loop_detected,
                     backend_id: backend_id.clone(),
                     tool_calls,
                     session: if opts.close_session_on_finish {
@@ -6641,6 +7151,8 @@ impl ProfileRunner {
                 timed_out,
                 cancelled,
                 failed,
+                empty_output: true,
+                loop_detected,
                 backend_id: backend_id.clone(),
                 tool_calls,
                 session: if opts.close_session_on_finish {
@@ -6656,6 +7168,8 @@ impl ProfileRunner {
             timed_out: false,
             cancelled: false,
             failed: true,
+            empty_output: false,
+            loop_detected: false,
             backend_id: preferred_backend.to_string(),
             tool_calls: 0,
             session: None,

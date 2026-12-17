@@ -336,6 +336,10 @@ async fn job_manager_steer_reuses_warm_vendor_session_and_handles_queued_jobs() 
             backend_override: None,
             notify: true,
             origin: "delegate".into(),
+            verify_cmd: None,
+            done_when: None,
+            max_nudges: None,
+            retry_of: None,
         })
         .await
         .unwrap();
@@ -357,6 +361,10 @@ async fn job_manager_steer_reuses_warm_vendor_session_and_handles_queued_jobs() 
             backend_override: None,
             notify: true,
             origin: "delegate".into(),
+            verify_cmd: None,
+            done_when: None,
+            max_nudges: None,
+            retry_of: None,
         })
         .await
         .unwrap();
@@ -615,6 +623,10 @@ async fn telegram_steer_routes_job_id_bg_and_idle_single_job() {
             backend_override: None,
             notify: true,
             origin: "telegram".into(),
+            verify_cmd: None,
+            done_when: None,
+            max_nudges: None,
+            retry_of: None,
         })
         .await
         .unwrap();
@@ -655,6 +667,10 @@ async fn telegram_steer_routes_job_id_bg_and_idle_single_job() {
             backend_override: None,
             notify: true,
             origin: "telegram".into(),
+            verify_cmd: None,
+            done_when: None,
+            max_nudges: None,
+            retry_of: None,
         })
         .await
         .unwrap();
@@ -688,6 +704,10 @@ async fn telegram_steer_routes_job_id_bg_and_idle_single_job() {
             backend_override: None,
             notify: true,
             origin: "telegram".into(),
+            verify_cmd: None,
+            done_when: None,
+            max_nudges: None,
+            retry_of: None,
         })
         .await
         .unwrap();
@@ -722,6 +742,10 @@ async fn telegram_steer_routes_job_id_bg_and_idle_single_job() {
             backend_override: None,
             notify: false,
             origin: "telegram".into(),
+            verify_cmd: None,
+            done_when: None,
+            max_nudges: None,
+            retry_of: None,
         })
         .await
         .unwrap();
@@ -737,6 +761,10 @@ async fn telegram_steer_routes_job_id_bg_and_idle_single_job() {
             backend_override: None,
             notify: false,
             origin: "telegram".into(),
+            verify_cmd: None,
+            done_when: None,
+            max_nudges: None,
+            retry_of: None,
         })
         .await
         .unwrap();
@@ -773,6 +801,10 @@ async fn telegram_steer_routes_job_id_bg_and_idle_single_job() {
             backend_override: None,
             notify: false,
             origin: "telegram".into(),
+            verify_cmd: None,
+            done_when: None,
+            max_nudges: None,
+            retry_of: None,
         })
         .await
         .unwrap();

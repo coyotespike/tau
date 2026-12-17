@@ -163,6 +163,13 @@ notify_on_normal_turns = true
 protect_agents_md = true
 keep_snapshots = 20
 
+[profiles.chief.persistence]
+worker_preamble = true                   # prepend autonomous verify/distinct-approach worker guidelines
+max_worker_nudges = 2                    # warm-session continuation nudges per job (hard cap: 3)
+max_orchestrator_retries = 2             # orchestrator --retry-of retry budget (hard cap: 3)
+# job_total_timeout_secs = 1800          # overall wall-clock cap across initial turn + nudges (default: max(turn_timeout_secs, 900))
+require_distinct_approach = true         # require genuinely distinct strategies across nudges/retries
+
 [profiles.chief.telegram]
 token_env = "CHIEF_TELEGRAM_BOT_TOKEN"
 stream_edits = true

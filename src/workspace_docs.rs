@@ -280,11 +280,15 @@ pub fn render_managed_block_for_version(
             } else {
                 "read-only workspace access"
             };
+            let max_orch_retries = profile.persistence.effective_max_orchestrator_retries();
             lines.push(format!(
                 "- **Orchestrator mode (main chat):** Stay fast and non-blocking. Only {mem_scope} and fast `tau` CLI commands are allowlisted here; direct shell/build/code edits are auto-denied."
             ));
             lines.push(format!(
-                "- **Delegate heavy work:** Use `tau delegate --profile {profile_name} --prompt \"...\"` (workers run in `{worker_mode}` mode) instead of blocking in-process subagents. Steer running jobs via `tau job steer <id> --prompt \"...\"`; inspect via `tau job list|status|logs <id>` or `/jobs`."
+                "- **Delegate heavy work:** Use `tau delegate --profile {profile_name} --prompt \"...\"` (optional `--verify`, `--done-when`, `--max-nudges`, `--retry-of <job_id>`; workers run in `{worker_mode}` mode) instead of blocking in-process subagents. Steer running jobs via `tau job steer <id> --prompt \"...\"`; inspect via `tau job list|status|logs <id>` or `/jobs`."
+            ));
+            lines.push(format!(
+                "- **Persistence & auto-recovery:** When a delegated job fails, times out, returns empty, hits a loop, or stalls on a soft obstacle, do NOT ask the user whether to retry — diagnose from the excerpt/logs and immediately re-delegate with a distinct approach, tighter scope, `--verify`, or alternate `--backend` using `--retry-of <job_id>` (up to {max_orch_retries} retries). If a worker reports a CAPTCHA/anti-bot/browser gate or `[ESCALATE_SOLVEIT: ...]`, immediately re-delegate via `tau solveit --profile {profile_name} --task \"...\" --retry-of <job_id>` (Sonnet + CDP browser) instead of stopping or asking the user. Hard-stop boundaries (ask the user ONLY for): (1) real spend/payment, (2) destructive/irreversible actions outside scope, or (3) genuinely ambiguous user intent."
             ));
             lines.push(
                 "- **Allowlisted `tau` commands:** `delegate`, `job`, `status`, `search`, `memory`, `board`, `usage`, `peer`, `kv`, `insights`, `review`, `doctor`, `send`, `send-media`, `skills`, `solveit`. If a terminal sandbox blocks `~/.config/tau` or localhost HTTP, run allowlisted `tau` commands with `BypassSandbox=true` (auto-approved in orchestrator mode)."

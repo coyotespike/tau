@@ -2537,8 +2537,16 @@ async fn concurrent_bg_job_does_not_block_interactive_chat() {
     runner
         .handle_telegram_message(make_tg_msg(123456789, 2, "fast interactive ping"))
         .await;
-    tg.wait_for_text("ECHO:fast interactive ping", Duration::from_secs(5))
+    tg.wait_for_text("fast interactive ping", Duration::from_secs(5))
         .await;
+    assert!(
+        tg.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.text.contains("ECHO:") && m.text.contains("fast interactive ping")),
+        "interactive turn should echo reply"
+    );
 
     // Confirm background job is STILL running concurrently
     let still_running = db.get_background_job(job_id.clone()).await.unwrap().unwrap();
@@ -3016,7 +3024,10 @@ async fn http_delegate_endpoint_scoping_and_context_bridge() {
         if jv["status"].as_str() == Some("completed") {
             let rp = jv["result_path"].as_str().unwrap().to_string();
             let file_body = std::fs::read_to_string(&rp).unwrap();
-            assert!(file_body.contains("ECHO:delegated research task"));
+            assert!(
+                file_body.contains("ECHO:") && file_body.contains("delegated research task"),
+                "expected delegated prompt echo in file body; got: {file_body}"
+            );
             assert!(rp.starts_with(&ws.join(".tau-jobs").display().to_string()));
             break rp;
         }

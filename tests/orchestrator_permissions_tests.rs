@@ -728,6 +728,10 @@ ack_reaction = "none"
             backend_override: None,
             notify: true,
             origin: "delegate".to_string(),
+            verify_cmd: None,
+            done_when: None,
+            max_nudges: None,
+            retry_of: None,
         })
         .await
         .unwrap();
