@@ -71,6 +71,34 @@ pub fn find_option_by_kind<'a>(
     options.iter().find(|o| o.kind == kind)
 }
 
+/// Find the best reject option in priority order:
+/// 1. `kind == "reject_once"`
+/// 2. any `kind` containing `"reject"`
+/// 3. `option_id` matching `"deny"` (ASCII case-insensitive)
+pub fn find_reject_option(options: &[PermissionOption]) -> Option<&PermissionOption> {
+    options
+        .iter()
+        .find(|o| o.kind == "reject_once")
+        .or_else(|| options.iter().find(|o| o.kind.contains("reject")))
+        .or_else(|| {
+            options
+                .iter()
+                .find(|o| o.option_id.eq_ignore_ascii_case("deny"))
+        })
+}
+
+/// Fail-closed decision helper: prefer selecting a reject option so ACP servers
+/// deny the single tool call and complete the turn immediately; fall back to
+/// `Cancelled` only when no reject option is offered.
+pub fn reject_or_cancel_decision(options: &[PermissionOption]) -> PermissionDecision {
+    match find_reject_option(options) {
+        Some(opt) => PermissionDecision::Selected {
+            option_id: opt.option_id.clone(),
+        },
+        None => PermissionDecision::Cancelled,
+    }
+}
+
 /// Fail-closed check for `auto_sandbox` (P1-5):
 /// Auto-allows ONLY if `tool_kind ∈ {read, search, think}` AND every `location`
 /// canonicalizes inside `workspace_root`.
@@ -131,6 +159,7 @@ pub fn escape_html(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_policy(
     policy: ApprovalPolicy,
     allow_always_mode: AllowAlwaysMode,
@@ -143,18 +172,10 @@ pub fn evaluate_policy(
     options: &[PermissionOption],
 ) -> PolicyResolution {
     match policy {
-        ApprovalPolicy::DenyAll => {
-            let decision = match find_option_by_kind(options, "reject_once") {
-                Some(opt) => PermissionDecision::Selected {
-                    option_id: opt.option_id.clone(),
-                },
-                None => PermissionDecision::Cancelled,
-            };
-            PolicyResolution::Immediate {
-                decision,
-                label: "policy_deny_all".to_string(),
-            }
-        }
+        ApprovalPolicy::DenyAll => PolicyResolution::Immediate {
+            decision: reject_or_cancel_decision(options),
+            label: "policy_deny_all".to_string(),
+        },
         ApprovalPolicy::AutoSandbox => {
             if is_auto_sandbox_safe(tool_kind, locations, workspace_root) {
                 if let Some(opt) = find_option_by_kind(options, "allow_once") {
@@ -166,14 +187,8 @@ pub fn evaluate_policy(
                     };
                 }
             }
-            let decision = match find_option_by_kind(options, "reject_once") {
-                Some(opt) => PermissionDecision::Selected {
-                    option_id: opt.option_id.clone(),
-                },
-                None => PermissionDecision::Cancelled,
-            };
             PolicyResolution::Immediate {
-                decision,
+                decision: reject_or_cancel_decision(options),
                 label: "policy_auto_sandbox_reject".to_string(),
             }
         }
@@ -211,6 +226,7 @@ pub fn decode_callback_data(data: &str) -> Option<(String, usize)> {
     Some((token, idx))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn record_audit(
     db: &Db,
     token: &str,

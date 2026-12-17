@@ -12,6 +12,10 @@ quiet_hours_end = "05:00"
 # 8 GiB Pi 5 total budget alongside browser + helper daemons: cap warm agy children (~220 MiB each)
 max_warm_processes = 3
 process_idle_ttl_secs = 1200
+max_background_workers = 2
+# Optional self-update settings (`tau update`):
+# update_repo = "owner/tau"
+# service_name = "tau.service"       # defaults to tau.service on Linux (systemd --user)
 
 [security]
 allowed_telegram_user_ids = [123456789]
@@ -42,7 +46,7 @@ side_effectful = true
 name = "gmail-hook"
 token_env = "TAU_TRIGGER_TOKEN_GMAIL"
 profiles = ["gmail"]
-targets = ["isolated"]
+targets = ["isolated", "delegate"]
 allow_quiet_hours_override = false
 
 [[http.tokens]]
@@ -66,6 +70,10 @@ allowed_origins = ["telegram", "trigger", "kanban"]
 [backends.agy_neon_high.env]
 PATH = "/home/tau/.local/bin:/home/tau/.npm-global/bin:/usr/local/bin:/usr/bin:/bin"
 LANG = "en_US.UTF-8"
+[backends.agy_neon_high.permissions]
+mode = "managed"
+auto_add_state_dir = true
+seed_tau_commands = true
 
 [backends.agy_hydrogen_low]
 kind = "acp"
@@ -87,14 +95,19 @@ enabled = true
 workspace = "~/tau-workspaces/chief"
 allowed_workspace_roots = ["~/tau-workspaces/chief"]
 primary_backend = "agy_neon_high"
+# worker_backend = "agy_hydrogen_low"      # optional lighter backend for /bg & `tau delegate` workers
 fallback_backends = []
 idle_reset_minutes = 60
 turn_timeout_secs = 1800
 approval_policy = "telegram_interactive"
-approval_allow_always = "hide"
+approval_allow_always = "show"
 approval_timeout_secs = 300
 policy_locked = false
 env_passthrough = ["HOME", "USER", "TMPDIR", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"]
+
+[profiles.chief.permissions]
+cli_dir_name = "tau-chief"
+mode = "managed"
 
 [profiles.chief.telegram]
 token_env = "CHIEF_TELEGRAM_BOT_TOKEN"
@@ -116,6 +129,11 @@ approval_policy = "deny_all"
 approval_allow_always = "hide"
 policy_locked = true
 env_passthrough = ["HOME", "USER", "TMPDIR"]
+
+[profiles.gmail.permissions]
+cli_dir_name = "tau-gmail"
+mode = "locked"
+deny = ["command(curl *)", "command(wget *)"]
 
 # --- Phase 4 Kanban Dispatcher (strictly via board.py seam) ---
 

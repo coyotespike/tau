@@ -1,8 +1,8 @@
 //! SessionManager: per-(profile, chat) prompt queue, control-plane bypass, approval broker wiring, and slash commands.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,22 +10,28 @@ use anyhow::{Context, Result};
 use tokio::sync::{mpsc, watch, Mutex};
 use tracing::{debug, error, info, warn};
 
+use crate::agy_perms::resolve_managed_plan;
 use crate::approval::{
-    decode_callback_data, encode_callback_data, evaluate_policy, new_perm_token, record_audit,
-    PolicyResolution,
+    decode_callback_data, encode_callback_data, escape_html, evaluate_policy, new_perm_token,
+    record_audit, reject_or_cancel_decision, PolicyResolution,
 };
 use crate::backend::{
-    AgentBackend, ControlEvent, PermissionDecision, PermissionOption, PromptInput, RequestId,
-    SessionHandle, SessionOverrides, StopReason, TurnSink, TurnView,
+    AgentBackend, AsyncSessionEvent, ControlEvent, PermissionDecision, PermissionOption,
+    PromptInput, RequestId, SessionHandle, SessionOverrides, StopReason, TurnSink, TurnView,
 };
 use crate::config::{
-    ensure_agent_doc_symlinks, expand_tilde_str, ApprovalPolicy, ProfileConfig, ResolvedConfig,
+    ensure_agent_doc_symlinks, expand_tilde_str, ApprovalPolicy, BackendConfig, ProfileConfig,
+    ResolvedConfig,
 };
 use crate::db::{unix_now, Db, PendingPermissionRow, SessionRow, VendorSessionRow};
 use crate::http::{is_no_reply, quiet_hours_defer_until};
+use crate::jobs::{
+    format_context_bridge_lines, format_jobs_telegram, DelegateRequest, JobManager,
+};
+use crate::markdown::truncate_streaming_preview;
 use crate::telegram::{
     is_authorized_callback, is_authorized_private_message, prune_inbox_dir, InlineButton,
-    TelegramClient, TgCallbackQuery, TgMessage,
+    TelegramClient, TgCallbackQuery, TgMessage, TELEGRAM_MAX_MESSAGE_CHARS,
 };
 
 #[derive(Debug, Clone)]
@@ -39,7 +45,56 @@ pub struct TriggerRequest {
     pub allow_fresh: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TurnKey {
+    Interactive(i64),
+    Job(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct BackgroundJobRunResult {
+    pub output: Option<String>,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub failed: bool,
+    pub backend_id: String,
+}
+
+#[derive(Debug, Clone)]
+struct PendingPrompt {
+    text: String,
+    attachments: Vec<PathBuf>,
+    last_message_id: i64,
+    busy_notice_msg_id: Option<i64>,
+    prompt_count: usize,
+}
+
+#[derive(Default)]
+struct ChatQueueState {
+    running: bool,
+    pending: Option<PendingPrompt>,
+}
+
+struct TurnOptions {
+    chat_id: i64,
+    reply_to: Option<i64>,
+    origin: String,
+    turn_key: TurnKey,
+    process_key: Option<String>,
+    preferred_backend: Option<String>,
+    persist_session: bool,
+    allow_failover: bool,
+    allow_fresh_on_load_fail: bool,
+    stream_to_telegram: bool,
+    send_final_reply_to_telegram: bool,
+    send_typing: bool,
+    close_session_on_finish: bool,
+    job_id: Option<String>,
+    allow_mode_override: bool,
+}
+
 struct ActiveTurnMeta {
+    chat_id: i64,
     turn_id: i64,
     session: SessionHandle,
     backend_id: String,
@@ -58,6 +113,8 @@ struct LivePermEntry {
     message_id: i64,
 }
 
+type IdleObserverMap = HashMap<String, (u64, tokio::task::JoinHandle<()>)>;
+
 pub struct ProfileRunner {
     pub profile_name: String,
     pub profile_cfg: ProfileConfig,
@@ -65,9 +122,13 @@ pub struct ProfileRunner {
     pub db: Db,
     pub backends: Arc<HashMap<String, Arc<dyn AgentBackend>>>,
     pub tg: Option<Arc<TelegramClient>>,
+    pub jobs: Arc<JobManager>,
     chat_locks: Mutex<HashMap<i64, Arc<Mutex<()>>>>,
-    active_turns: Arc<Mutex<HashMap<i64, ActiveTurnMeta>>>,
+    chat_queues: Arc<Mutex<HashMap<i64, ChatQueueState>>>,
+    active_turns: Arc<Mutex<HashMap<TurnKey, ActiveTurnMeta>>>,
     live_perms: Arc<Mutex<HashMap<String, LivePermEntry>>>,
+    idle_observers: Arc<Mutex<IdleObserverMap>>,
+    idle_flush_debounce_ms: Arc<AtomicU64>,
     seen_callback_updates: Mutex<HashSet<i64>>,
     turn_seq: AtomicI64,
 }
@@ -81,19 +142,52 @@ impl ProfileRunner {
         backends: Arc<HashMap<String, Arc<dyn AgentBackend>>>,
         tg: Option<Arc<TelegramClient>>,
     ) -> Arc<Self> {
-        Arc::new(Self {
-            profile_name,
+        let jobs = Arc::new(JobManager::new(
+            db.clone(),
+            config.raw.hub.max_background_workers,
+        ));
+        Self::new_with_jobs(profile_name, profile_cfg, config, db, backends, tg, jobs)
+    }
+
+    pub fn new_with_jobs(
+        profile_name: String,
+        profile_cfg: ProfileConfig,
+        config: Arc<ResolvedConfig>,
+        db: Db,
+        backends: Arc<HashMap<String, Arc<dyn AgentBackend>>>,
+        tg: Option<Arc<TelegramClient>>,
+        jobs: Arc<JobManager>,
+    ) -> Arc<Self> {
+        let runner = Arc::new(Self {
+            profile_name: profile_name.clone(),
             profile_cfg,
             config,
             db,
             backends,
             tg,
+            jobs: Arc::clone(&jobs),
             chat_locks: Mutex::new(HashMap::new()),
+            chat_queues: Arc::new(Mutex::new(HashMap::new())),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
             live_perms: Arc::new(Mutex::new(HashMap::new())),
+            idle_observers: Arc::new(Mutex::new(HashMap::new())),
+            idle_flush_debounce_ms: Arc::new(AtomicU64::new(2000)),
             seen_callback_updates: Mutex::new(HashSet::new()),
             turn_seq: AtomicI64::new(1),
-        })
+        });
+        jobs.register_runner(profile_name, Arc::downgrade(&runner));
+        runner
+    }
+
+    /// Override idle unsolicited-update quiescence flush delay (defaults to 2000ms).
+    pub fn set_idle_flush_debounce_ms(&self, ms: u64) {
+        self.idle_flush_debounce_ms
+            .store(ms.max(10), Ordering::SeqCst);
+    }
+
+    pub async fn resolve_effective_workspace(&self, chat_id: i64) -> Result<PathBuf> {
+        let session = self.load_or_default_session(chat_id).await?;
+        self.effective_workspace(&session)
     }
 
     async fn chat_lock(&self, chat_id: i64) -> Arc<Mutex<()>> {
@@ -202,7 +296,7 @@ impl ProfileRunner {
                 .map(|(_, r)| r.trim())
                 .unwrap_or("");
 
-            if self.try_handle_command(chat_id, &cmd, arg).await {
+            if self.try_handle_command(chat_id, &cmd, arg, msg.message_id).await {
                 return;
             }
         }
@@ -221,7 +315,13 @@ impl ProfileRunner {
         });
     }
 
-    async fn try_handle_command(&self, chat_id: i64, cmd: &str, arg: &str) -> bool {
+    async fn try_handle_command(
+        self: &Arc<Self>,
+        chat_id: i64,
+        cmd: &str,
+        arg: &str,
+        message_id: i64,
+    ) -> bool {
         let Some(ref tg) = self.tg else {
             return false;
         };
@@ -234,22 +334,226 @@ impl ProfileRunner {
                     • `/new` — start a fresh conversation\n\
                     • `/resume <id> [--force]` — attach to a saved session ID\n\
                     • `/status` — active backend, session, workspace, policy\n\
-                    • `/usage` — show live quota usage and active cooldowns\n\
+                    • `/usage [text]` — show live quota usage card (or text) and active cooldowns\n\
                     • `/backend [id|auto]` — view or pin backend\n\
                     • `/model [name|default]` — switch model (e.g. `gemini-4-neon`, `claude-sonnet-5-5`)\n\
                     • `/effort [low|medium|high|xhigh|default]` — switch thinking level\n\
                     • `/mode [interactive|auto|deny]` — switch approval policy\n\
                     • `/workspace [path|default]` — switch working directory (forces `/new`)\n\
-                    • `/cancel` — abort the running turn immediately\n\
+                    • `/bg <task>` / `/delegate <task>` — run a task in a detached background worker\n\
+                    • `/jobs` — list active and recent background jobs\n\
+                    • `/steer <msg>` — cancel current turn and send a new message immediately\n\
+                    • `/cancel [job_id|all]` — abort active turn, a specific job, or all\n\
                     • `/pause` / `/resume_hub` — pause or resume background dispatch",
                     self.profile_name
                 );
                 let _ = tg.send_message(chat_id, &text, true, None).await;
                 true
             }
+            "/bg" | "/delegate" => {
+                if arg.is_empty() {
+                    let _ = tg
+                        .send_message(
+                            chat_id,
+                            "Usage: `/bg <task>` (or `/delegate <task>`) — runs a task in a detached background worker.",
+                            true,
+                            None,
+                        )
+                        .await;
+                    return true;
+                }
+                match self
+                    .jobs
+                    .submit(DelegateRequest {
+                        profile_name: self.profile_name.clone(),
+                        prompt: arg.to_string(),
+                        attachments: Vec::new(),
+                        chat_id,
+                        workspace: None,
+                        backend_override: None,
+                        notify: true,
+                        origin: "telegram".to_string(),
+                    })
+                    .await
+                {
+                    Ok(accepted) => {
+                        let _ = tg
+                            .send_message(
+                                chat_id,
+                                &format!(
+                                    "🚀 Background job `{}` ({}).\nUse `/jobs` to inspect or `/cancel {}` to abort.",
+                                    accepted.job_id, accepted.status, accepted.job_id
+                                ),
+                                true,
+                                Some(message_id),
+                            )
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = tg
+                            .send_message(
+                                chat_id,
+                                &format!("⚠️ Failed to start background job: `{err}`"),
+                                true,
+                                Some(message_id),
+                            )
+                            .await;
+                    }
+                }
+                true
+            }
+            "/jobs" => {
+                match self
+                    .jobs
+                    .list_jobs(Some(self.profile_name.clone()), Some(chat_id), 20)
+                    .await
+                {
+                    Ok(jobs) => {
+                        let text = format_jobs_telegram(&jobs, unix_now());
+                        let _ = tg.send_message(chat_id, &text, true, None).await;
+                    }
+                    Err(err) => {
+                        let _ = tg
+                            .send_message(
+                                chat_id,
+                                &format!("⚠️ Failed to list jobs: `{err}`"),
+                                true,
+                                None,
+                            )
+                            .await;
+                    }
+                }
+                true
+            }
+            "/steer" => {
+                if arg.is_empty() {
+                    let _ = tg
+                        .send_message(
+                            chat_id,
+                            "Usage: `/steer <message>` — cancels the active turn and immediately submits your new message.",
+                            true,
+                            None,
+                        )
+                        .await;
+                    return true;
+                }
+                let (was_running, old_busy_mid) = {
+                    let mut map = self.chat_queues.lock().await;
+                    let entry = map.entry(chat_id).or_default();
+                    if entry.running {
+                        let old_mid = entry.pending.as_ref().and_then(|p| p.busy_notice_msg_id);
+                        entry.pending = Some(PendingPrompt {
+                            text: arg.to_string(),
+                            attachments: Vec::new(),
+                            last_message_id: message_id,
+                            busy_notice_msg_id: None,
+                            prompt_count: 1,
+                        });
+                        (true, old_mid)
+                    } else {
+                        entry.running = true;
+                        (false, None)
+                    }
+                };
+                if was_running {
+                    if let Some(mid) = old_busy_mid {
+                        let _ = tg
+                            .edit_message(chat_id, mid, "🔀 Replaced by `/steer`.", true, true)
+                            .await;
+                    }
+                    let _ = tg
+                        .send_message(
+                            chat_id,
+                            "🔀 Steering — cancelling current turn and running your new message next.",
+                            false,
+                            Some(message_id),
+                        )
+                        .await;
+                    let _ = self.cancel_active_turn(chat_id).await;
+                } else {
+                    let runner = Arc::clone(self);
+                    let prompt_input = PromptInput {
+                        text: arg.to_string(),
+                        attachments: Vec::new(),
+                    };
+                    tokio::spawn(async move {
+                        runner
+                            .run_interactive_drain_loop(chat_id, prompt_input, Some(message_id))
+                            .await;
+                    });
+                }
+                true
+            }
             "/cancel" => {
-                let msg = self.cancel_active_turn(chat_id).await;
-                let _ = tg.send_message(chat_id, &msg, false, None).await;
+                if arg.is_empty() {
+                    let msg = self.cancel_active_turn(chat_id).await;
+                    let _ = tg.send_message(chat_id, &msg, false, None).await;
+                } else if arg.eq_ignore_ascii_case("all") {
+                    let cleared_pending = {
+                        let mut map = self.chat_queues.lock().await;
+                        map.get_mut(&chat_id)
+                            .and_then(|s| s.pending.take())
+                    };
+                    if let Some(p) = cleared_pending {
+                        if let Some(mid) = p.busy_notice_msg_id {
+                            let _ = tg
+                                .edit_message(chat_id, mid, "🚫 Cancelled queued prompt.", false, true)
+                                .await;
+                        }
+                    }
+                    let interactive_msg = self.cancel_active_turn(chat_id).await;
+                    let cancelled_jobs = self
+                        .jobs
+                        .cancel_all_for_chat(&self.profile_name, chat_id)
+                        .await;
+                    let reply = if cancelled_jobs.is_empty() {
+                        format!("{interactive_msg}\nNo active background jobs.")
+                    } else {
+                        format!(
+                            "{interactive_msg}\nCancelled {} background job(s): {}",
+                            cancelled_jobs.len(),
+                            cancelled_jobs
+                                .iter()
+                                .map(|id| format!("`{id}`"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    };
+                    let _ = tg.send_message(chat_id, &reply, true, None).await;
+                } else {
+                    match self.jobs.cancel_job(arg).await {
+                        Ok(true) => {
+                            let _ = tg
+                                .send_message(
+                                    chat_id,
+                                    &format!("🚫 Cancelled background job `{arg}`."),
+                                    true,
+                                    None,
+                                )
+                                .await;
+                        }
+                        Ok(false) => {
+                            let _ = tg
+                                .send_message(
+                                    chat_id,
+                                    &format!("No active background job `{arg}` found."),
+                                    true,
+                                    None,
+                                )
+                                .await;
+                        }
+                        Err(err) => {
+                            let _ = tg
+                                .send_message(
+                                    chat_id,
+                                    &format!("⚠️ Cancel error for `{arg}`: `{err}`"),
+                                    true,
+                                    None,
+                                )
+                                .await;
+                        }
+                    }
+                }
                 true
             }
             "/pause" => {
@@ -284,7 +588,11 @@ impl ProfileRunner {
                     .effective_workspace(&session)
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|_| self.profile_cfg.workspace.clone());
-                let running = self.active_turns.lock().await.contains_key(&chat_id);
+                let running = self
+                    .active_turns
+                    .lock()
+                    .await
+                    .contains_key(&TurnKey::Interactive(chat_id));
                 let paused = self.db.is_paused().await.unwrap_or(false);
                 let policy = self.effective_policy(&session);
                 let text = format!(
@@ -312,8 +620,40 @@ impl ProfileRunner {
             }
             "/usage" => {
                 let report = crate::usage::collect_usage_report(&self.config, &self.db).await;
-                let text = crate::usage::format_usage_telegram(&report);
-                let _ = tg.send_message(chat_id, &text, true, None).await;
+                if arg.trim().eq_ignore_ascii_case("text") {
+                    let text = crate::usage::format_usage_telegram(&report);
+                    let _ = tg.send_message(chat_id, &text, true, None).await;
+                    return true;
+                }
+
+                let report_clone = report.clone();
+                let rendered = tokio::task::spawn_blocking(move || {
+                    crate::usage_card::render_usage_card_png(&report_clone)
+                })
+                .await;
+
+                match rendered {
+                    Ok(Ok(png)) => {
+                        if let Err(err) = tg
+                            .send_photo_bytes(chat_id, "usage.png", &png, None)
+                            .await
+                        {
+                            warn!(error = %err, "failed to send /usage PNG card; falling back to text");
+                            let text = crate::usage::format_usage_telegram(&report);
+                            let _ = tg.send_message(chat_id, &text, true, None).await;
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        warn!(error = %err, "failed to render /usage PNG card; falling back to text");
+                        let text = crate::usage::format_usage_telegram(&report);
+                        let _ = tg.send_message(chat_id, &text, true, None).await;
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "usage card render task panicked; falling back to text");
+                        let text = crate::usage::format_usage_telegram(&report);
+                        let _ = tg.send_message(chat_id, &text, true, None).await;
+                    }
+                }
                 true
             }
             "/new" => {
@@ -624,13 +964,23 @@ impl ProfileRunner {
     }
 
     async fn cancel_active_turn(&self, chat_id: i64) -> String {
+        self.cancel_turn_by_key(&TurnKey::Interactive(chat_id)).await
+    }
+
+    pub async fn cancel_turn_by_key(&self, key: &TurnKey) -> String {
         let maybe_turn = {
             let guard = self.active_turns.lock().await;
-            guard
-                .get(&chat_id)
-                .map(|t| (t.turn_id, t.session.clone(), t.backend_id.clone(), t.pending_perm_messages.clone()))
+            guard.get(key).map(|t| {
+                (
+                    t.chat_id,
+                    t.turn_id,
+                    t.session.clone(),
+                    t.backend_id.clone(),
+                    t.pending_perm_messages.clone(),
+                )
+            })
         };
-        let Some((captured_turn_id, session, backend_id, perm_msgs)) = maybe_turn else {
+        let Some((chat_id, captured_turn_id, session, backend_id, perm_msgs)) = maybe_turn else {
             return "No active turn to cancel.".to_string();
         };
 
@@ -653,7 +1003,7 @@ impl ProfileRunner {
             .active_turns
             .lock()
             .await
-            .get(&chat_id)
+            .get(key)
             .map(|t| t.turn_id == captured_turn_id)
             .unwrap_or(false);
         if !still_same {
@@ -694,15 +1044,101 @@ impl ProfileRunner {
             tg.answer_callback_query(&cb.id, Some("Invalid button")).await;
             return;
         };
-        let Some((token, opt_idx)) = decode_callback_data(data) else {
-            tg.answer_callback_query(&cb.id, Some("Unknown action")).await;
-            return;
-        };
         let Some(ref msg) = cb.message else {
             tg.answer_callback_query(&cb.id, Some("Missing message context")).await;
             return;
         };
         let chat_id = msg.chat.id;
+
+        if let Some((target_chat_id, action)) = decode_busy_callback_data(data) {
+            if target_chat_id != chat_id {
+                tg.answer_callback_query(&cb.id, Some("Chat mismatch")).await;
+                return;
+            }
+            match action {
+                "bg" => {
+                    tg.answer_callback_query(&cb.id, Some("Moving to background")).await;
+                    let popped = {
+                        let mut map = self.chat_queues.lock().await;
+                        map.get_mut(&chat_id).and_then(|s| s.pending.take())
+                    };
+                    let Some(pending) = popped else {
+                        let _ = tg
+                            .edit_message(
+                                chat_id,
+                                msg.message_id,
+                                "⏱ Queued message already started or cleared.",
+                                false,
+                                true,
+                            )
+                            .await;
+                        return;
+                    };
+                    match self
+                        .jobs
+                        .submit(DelegateRequest {
+                            profile_name: self.profile_name.clone(),
+                            prompt: pending.text,
+                            attachments: pending.attachments,
+                            chat_id,
+                            workspace: None,
+                            backend_override: None,
+                            notify: true,
+                            origin: "telegram".to_string(),
+                        })
+                        .await
+                    {
+                        Ok(accepted) => {
+                            let _ = tg
+                                .edit_message(
+                                    chat_id,
+                                    msg.message_id,
+                                    &format!(
+                                        "🚀 Moved to background job `{}` ({}).\nUse `/jobs` to inspect or `/cancel {}` to abort.",
+                                        accepted.job_id, accepted.status, accepted.job_id
+                                    ),
+                                    true,
+                                    true,
+                                )
+                                .await;
+                        }
+                        Err(err) => {
+                            let _ = tg
+                                .edit_message(
+                                    chat_id,
+                                    msg.message_id,
+                                    &format!("⚠️ Failed to move to background: `{err}`"),
+                                    true,
+                                    true,
+                                )
+                                .await;
+                        }
+                    }
+                }
+                "cancel" => {
+                    tg.answer_callback_query(&cb.id, Some("Cancelling current turn")).await;
+                    let _ = tg
+                        .edit_message(
+                            chat_id,
+                            msg.message_id,
+                            "🚫 Cancelling current turn — your queued message will run next.",
+                            false,
+                            true,
+                        )
+                        .await;
+                    let _ = self.cancel_active_turn(chat_id).await;
+                }
+                _ => {
+                    tg.answer_callback_query(&cb.id, Some("Unknown action")).await;
+                }
+            }
+            return;
+        }
+
+        let Some((token, opt_idx)) = decode_callback_data(data) else {
+            tg.answer_callback_query(&cb.id, Some("Unknown action")).await;
+            return;
+        };
 
         // Answer spinner immediately so iPhone doesn't double-tap (P1-2)
         tg.answer_callback_query(&cb.id, Some("Recorded")).await;
@@ -780,11 +1216,11 @@ impl ProfileRunner {
             crate::approval::escape_html(&entry.tool_name),
         );
         let _ = tg
-            .edit_message(chat_id, entry.message_id, &summary, true, true)
+            .edit_raw_html(chat_id, entry.message_id, &summary, true)
             .await;
     }
 
-    async fn extract_prompt(&self, msg: &TgMessage, workspace: &PathBuf) -> Result<Option<PromptInput>> {
+    async fn extract_prompt(&self, msg: &TgMessage, workspace: &Path) -> Result<Option<PromptInput>> {
         let Some(ref tg) = self.tg else {
             return Ok(None);
         };
@@ -855,7 +1291,14 @@ impl ProfileRunner {
             if !self.backends.contains_key(&bid) {
                 continue;
             }
-            if !bcfg.allowed_origins.iter().any(|o| o == origin) {
+            let origin_ok = if origin == "delegate" {
+                bcfg.allowed_origins
+                    .iter()
+                    .any(|o| o == "delegate" || o == "trigger")
+            } else {
+                bcfg.allowed_origins.iter().any(|o| o == origin)
+            };
+            if !origin_ok {
                 continue;
             }
             if self
@@ -908,20 +1351,43 @@ impl ProfileRunner {
             "trigger"
         };
 
-        let output = self
+        let (turn_key, process_key, close_on_finish) = if is_isolated {
+            let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+            let key_id = format!("trig-{suffix}");
+            (
+                TurnKey::Job(key_id.clone()),
+                Some(format!("{}::job:{key_id}", self.profile_name)),
+                true,
+            )
+        } else {
+            (TurnKey::Interactive(chat_id), None, false)
+        };
+
+        let run_outcome = self
             .execute_turn_with_failover(
-                chat_id,
-                None,
-                origin,
+                TurnOptions {
+                    chat_id,
+                    reply_to: None,
+                    origin: origin.to_string(),
+                    turn_key,
+                    process_key,
+                    preferred_backend: None,
+                    persist_session: !is_isolated,
+                    allow_failover: req.allow_failover,
+                    allow_fresh_on_load_fail: req.allow_fresh,
+                    stream_to_telegram: false,
+                    send_final_reply_to_telegram: false,
+                    send_typing: false,
+                    close_session_on_finish: close_on_finish,
+                    job_id: None,
+                    allow_mode_override: false,
+                },
                 prompt_input,
                 &session_row,
                 &workspace,
-                !is_isolated,
-                req.allow_failover,
-                req.allow_fresh,
-                false,
             )
             .await?;
+        let output = run_outcome.output;
 
         let Some(reply_text) = output else {
             return Ok(None);
@@ -957,6 +1423,43 @@ impl ProfileRunner {
         Ok(Some(reply_text))
     }
 
+    pub async fn execute_background_job(
+        self: &Arc<Self>,
+        job_id: &str,
+        chat_id: i64,
+        origin: &str,
+        backend_id: &str,
+        workspace: &Path,
+        prompt_input: PromptInput,
+    ) -> Result<BackgroundJobRunResult> {
+        let session_row = self.load_or_default_session(chat_id).await?;
+        let ws_buf = workspace.to_path_buf();
+        let allow_mode_override = origin == "telegram";
+        self.execute_turn_with_failover(
+            TurnOptions {
+                chat_id,
+                reply_to: None,
+                origin: origin.to_string(),
+                turn_key: TurnKey::Job(job_id.to_string()),
+                process_key: Some(format!("{}::job:{job_id}", self.profile_name)),
+                preferred_backend: Some(backend_id.to_string()),
+                persist_session: false,
+                allow_failover: true,
+                allow_fresh_on_load_fail: true,
+                stream_to_telegram: false,
+                send_final_reply_to_telegram: false,
+                send_typing: false,
+                close_session_on_finish: true,
+                job_id: Some(job_id.to_string()),
+                allow_mode_override,
+            },
+            prompt_input,
+            &session_row,
+            &ws_buf,
+        )
+        .await
+    }
+
     async fn process_user_prompt(self: &Arc<Self>, msg: TgMessage) -> Result<()> {
         let Some(ref tg) = self.tg else {
             return Ok(());
@@ -964,17 +1467,134 @@ impl ProfileRunner {
         let chat_id = msg.chat.id;
         let reply_to = Some(msg.message_id);
 
-        let lock = self.chat_lock(chat_id).await;
-        if lock.try_lock().is_err() {
-            let _ = tg
-                .send_message(
-                    chat_id,
-                    "Queued — waiting for the current turn to finish (send `/cancel` to abort).",
-                    true,
-                    None,
-                )
-                .await;
+        let session_row = self.load_or_default_session(chat_id).await?;
+        let workspace = self.effective_workspace(&session_row)?;
+        let Some(prompt_input) = self.extract_prompt(&msg, &workspace).await? else {
+            return Ok(());
+        };
+
+        // Atomically claim the chat turn slot or coalesce into PendingPrompt when busy.
+        let (run_prompt, send_busy_notice) = {
+            let mut map = self.chat_queues.lock().await;
+            let entry = map.entry(chat_id).or_default();
+            if entry.running {
+                let is_first = match entry.pending.as_mut() {
+                    Some(existing) => {
+                        if !prompt_input.text.is_empty() {
+                            if !existing.text.is_empty() {
+                                existing.text.push_str("\n\n");
+                            }
+                            existing.text.push_str(&prompt_input.text);
+                        }
+                        existing.attachments.extend(prompt_input.attachments);
+                        existing.last_message_id = msg.message_id;
+                        existing.prompt_count += 1;
+                        false
+                    }
+                    None => {
+                        entry.pending = Some(PendingPrompt {
+                            text: prompt_input.text,
+                            attachments: prompt_input.attachments,
+                            last_message_id: msg.message_id,
+                            busy_notice_msg_id: None,
+                            prompt_count: 1,
+                        });
+                        true
+                    }
+                };
+                (None, is_first)
+            } else {
+                entry.running = true;
+                (Some(prompt_input), false)
+            }
+        };
+
+        let Some(first_prompt) = run_prompt else {
+            if send_busy_notice {
+                let buttons = vec![
+                    InlineButton {
+                        text: "🚀 Run in background".to_string(),
+                        callback_data: format!("busy:{chat_id}:bg"),
+                    },
+                    InlineButton {
+                        text: "🚫 Cancel current & run now".to_string(),
+                        callback_data: format!("busy:{chat_id}:cancel"),
+                    },
+                ];
+                let html = "⏳ <b>Queued</b> — waiting for the current turn to finish.\nSend more messages to append, or choose an action:";
+                if let Ok(sent) = tg.send_html_with_keyboard(chat_id, html, &buttons, None).await {
+                    let mut map = self.chat_queues.lock().await;
+                    if let Some(pending) = map.get_mut(&chat_id).and_then(|s| s.pending.as_mut()) {
+                        pending.busy_notice_msg_id = Some(sent.message_id);
+                    }
+                }
+            }
+            return Ok(());
+        };
+
+        self.run_interactive_drain_loop(chat_id, first_prompt, reply_to)
+            .await;
+        Ok(())
+    }
+
+    async fn run_interactive_drain_loop(
+        self: &Arc<Self>,
+        chat_id: i64,
+        first_prompt: PromptInput,
+        first_reply_to: Option<i64>,
+    ) {
+        let mut current = (first_prompt, first_reply_to);
+        loop {
+            if let Err(err) = self
+                .run_single_interactive_turn(chat_id, current.0, current.1)
+                .await
+            {
+                error!(profile = %self.profile_name, chat_id, error = %err, "prompt turn failed");
+                if let Some(ref tg) = self.tg {
+                    let _ = tg
+                        .send_message(chat_id, &format!("⚠️ Turn error: `{err}`"), true, None)
+                        .await;
+                }
+            }
+
+            let next = {
+                let mut map = self.chat_queues.lock().await;
+                let entry = map.entry(chat_id).or_default();
+                if let Some(p) = entry.pending.take() {
+                    Some(p)
+                } else {
+                    entry.running = false;
+                    None
+                }
+            };
+
+            match next {
+                Some(p) => {
+                    if let (Some(ref tg), Some(mid)) = (&self.tg, p.busy_notice_msg_id) {
+                        let _ = tg
+                            .edit_message(chat_id, mid, "▶️ Starting queued message…", false, true)
+                            .await;
+                    }
+                    current = (
+                        PromptInput {
+                            text: p.text,
+                            attachments: p.attachments,
+                        },
+                        Some(p.last_message_id),
+                    );
+                }
+                None => break,
+            }
         }
+    }
+
+    async fn run_single_interactive_turn(
+        self: &Arc<Self>,
+        chat_id: i64,
+        mut prompt_input: PromptInput,
+        reply_to: Option<i64>,
+    ) -> Result<()> {
+        let lock = self.chat_lock(chat_id).await;
         let _guard = lock.lock().await;
 
         let mut session_row = self.load_or_default_session(chat_id).await?;
@@ -991,9 +1611,19 @@ impl ProfileRunner {
         }
 
         let workspace = self.effective_workspace(&session_row)?;
-        let Some(prompt_input) = self.extract_prompt(&msg, &workspace).await? else {
-            return Ok(());
-        };
+
+        // Context bridge: atomically prepend strictly factual user-voice data lines for any
+        // newly completed background jobs for this (profile, chat_id).
+        if let Ok(completed_jobs) = self
+            .db
+            .take_uninjected_completed_jobs(self.profile_name.clone(), chat_id)
+            .await
+        {
+            if !completed_jobs.is_empty() {
+                let prefix = format_context_bridge_lines(&completed_jobs);
+                prompt_input.text = format!("{prefix}\n{}", prompt_input.text);
+            }
+        }
 
         session_row.last_activity_at = now;
         self.db.upsert_session(session_row.clone()).await?;
@@ -1007,49 +1637,64 @@ impl ProfileRunner {
 
         let _ = self
             .execute_turn_with_failover(
-                chat_id,
-                reply_to,
-                "telegram",
+                TurnOptions {
+                    chat_id,
+                    reply_to,
+                    origin: "telegram".to_string(),
+                    turn_key: TurnKey::Interactive(chat_id),
+                    process_key: None,
+                    preferred_backend: None,
+                    persist_session: true,
+                    allow_failover: true,
+                    allow_fresh_on_load_fail: true,
+                    stream_to_telegram: stream_edits,
+                    send_final_reply_to_telegram: true,
+                    send_typing: true,
+                    close_session_on_finish: false,
+                    job_id: None,
+                    allow_mode_override: true,
+                },
                 prompt_input,
                 &session_row,
                 &workspace,
-                true,
-                true,
-                true,
-                stream_edits,
             )
             .await?;
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn execute_turn_with_failover(
         self: &Arc<Self>,
-        chat_id: i64,
-        reply_to: Option<i64>,
-        origin: &str,
+        opts: TurnOptions,
         prompt_input: PromptInput,
         session_row: &SessionRow,
-        workspace: &PathBuf,
-        persist_session: bool,
-        allow_failover: bool,
-        allow_fresh_on_load_fail: bool,
-        stream_to_telegram: bool,
-    ) -> Result<Option<String>> {
+        workspace: &Path,
+    ) -> Result<BackgroundJobRunResult> {
+        let chat_id = opts.chat_id;
+        let reply_to = opts.reply_to;
+        let preferred_backend = opts
+            .preferred_backend
+            .as_deref()
+            .unwrap_or(&session_row.active_backend_id);
         let candidates = self
-            .select_candidate_backends(origin, &session_row.active_backend_id, allow_failover)
+            .select_candidate_backends(&opts.origin, preferred_backend, opts.allow_failover)
             .await;
         if candidates.is_empty() {
             let msg = format!(
-                "⚠️ All eligible backends for `{}` (origin `{origin}`) are currently in cooldown or disallowed.",
-                self.profile_name
+                "⚠️ All eligible backends for `{}` (origin `{}`) are currently in cooldown or disallowed.",
+                self.profile_name, opts.origin
             );
-            if origin == "telegram" {
+            if opts.send_final_reply_to_telegram {
                 if let Some(ref tg) = self.tg {
                     let _ = tg.send_message(chat_id, &msg, true, reply_to).await;
                 }
             }
-            return Ok(Some(msg));
+            return Ok(BackgroundJobRunResult {
+                output: Some(msg),
+                timed_out: false,
+                cancelled: false,
+                failed: true,
+                backend_id: preferred_backend.to_string(),
+            });
         }
 
         for (idx, backend_id) in candidates.iter().enumerate() {
@@ -1065,7 +1710,7 @@ impl ProfileRunner {
                 .get(backend_id)
                 .with_context(|| format!("missing backend config '{backend_id}'"))?;
 
-            let existing_vs = if persist_session {
+            let existing_vs = if opts.persist_session {
                 self.db
                     .get_vendor_session(self.profile_name.clone(), chat_id, backend_id.clone())
                     .await?
@@ -1075,11 +1720,23 @@ impl ProfileRunner {
 
             let resume_id = existing_vs.as_ref().map(|v| v.vendor_session_id.as_str());
             let env = self.config.build_child_env(&self.profile_cfg, backend_cfg)?;
+            let acp_args = resolve_managed_plan(
+                &self.config,
+                &self.profile_name,
+                &self.profile_cfg,
+                backend_id,
+                backend_cfg,
+                None,
+                None,
+            )?
+            .map(|plan| plan.build_effective_args(&backend_cfg.args));
             let overrides = SessionOverrides {
                 model: session_row.model_override.clone(),
                 thought_level: session_row.effort_override.clone(),
                 mode: None,
                 run_as_user: self.profile_cfg.run_as_user.clone(),
+                acp_args,
+                process_key: opts.process_key.clone(),
             };
 
             if let Err(err) = ensure_agent_doc_symlinks(workspace) {
@@ -1097,12 +1754,12 @@ impl ProfileRunner {
 
             // P0-8: explicit notice on failed load; reject active_chat trigger unless allow_fresh=true
             if resume_id.is_some() && !handle.resumed {
-                if !allow_fresh_on_load_fail {
+                if !opts.allow_fresh_on_load_fail {
                     anyhow::bail!(
                         "active_chat trigger aborted: previous session could not be restored and allow_fresh=false"
                     );
                 }
-                if origin == "telegram" {
+                if opts.send_final_reply_to_telegram {
                     if let Some(ref tg) = self.tg {
                         let _ = tg
                             .send_message(
@@ -1117,7 +1774,7 @@ impl ProfileRunner {
             }
 
             let now = unix_now();
-            if persist_session {
+            if opts.persist_session {
                 self.db
                     .upsert_vendor_session(VendorSessionRow {
                         profile_name: self.profile_name.clone(),
@@ -1130,25 +1787,35 @@ impl ProfileRunner {
                         last_used_at: now,
                     })
                     .await?;
+
+                // Layer 2: attach unsolicited idle observer for persistent interactive sessions.
+                self.ensure_idle_observer(
+                    chat_id,
+                    &handle,
+                    &backend,
+                    backend_id,
+                    backend_cfg,
+                    workspace,
+                )
+                .await;
             }
 
             let turn_id = self.turn_seq.fetch_add(1, Ordering::SeqCst);
-            if persist_session {
-                self.active_turns.lock().await.insert(
+            self.active_turns.lock().await.insert(
+                opts.turn_key.clone(),
+                ActiveTurnMeta {
                     chat_id,
-                    ActiveTurnMeta {
-                        turn_id,
-                        session: handle.clone(),
-                        backend_id: backend_id.clone(),
-                        pending_perm_messages: Vec::new(),
-                    },
-                );
-            }
+                    turn_id,
+                    session: handle.clone(),
+                    backend_id: backend_id.clone(),
+                    pending_perm_messages: Vec::new(),
+                },
+            );
 
             let (view_tx, view_rx) = watch::channel(TurnView::default());
             let (control_tx, mut control_rx) = mpsc::unbounded_channel::<ControlEvent>();
 
-            let typing_handle = if origin == "telegram" {
+            let typing_handle = if opts.send_typing {
                 self.tg.as_ref().map(|tg| {
                     let tg_typing = Arc::clone(tg);
                     tokio::spawn(async move {
@@ -1171,7 +1838,7 @@ impl ProfileRunner {
                     .max(1200),
             );
             let placeholder_id: Arc<Mutex<Option<i64>>> = Arc::new(Mutex::new(None));
-            let stream_handle = if stream_to_telegram {
+            let stream_handle = if opts.stream_to_telegram {
                 self.tg.as_ref().map(|tg| {
                     let tg_stream = Arc::clone(tg);
                     let ph_stream = Arc::clone(&placeholder_id);
@@ -1186,12 +1853,7 @@ impl ProfileRunner {
                             }
                             let snap = rx.borrow().clone();
                             let preview = if !snap.text.trim().is_empty() {
-                                let t = snap.text.trim();
-                                if t.chars().count() > 3800 {
-                                    format!("{}…", t.chars().take(3800).collect::<String>())
-                                } else {
-                                    format!("{t} ▍")
-                                }
+                                truncate_streaming_preview(&snap.text, TELEGRAM_MAX_MESSAGE_CHARS)
                             } else if let Some(ref tool) = snap.active_tool {
                                 format!("⏳ {tool}…")
                             } else {
@@ -1203,7 +1865,7 @@ impl ProfileRunner {
                             let mut ph = ph_stream.lock().await;
                             if let Some(mid) = *ph {
                                 if tg_stream
-                                    .edit_message(chat_id, mid, &preview, false, false)
+                                    .edit_message(chat_id, mid, &preview, true, false)
                                     .await
                                     .is_ok()
                                 {
@@ -1211,7 +1873,7 @@ impl ProfileRunner {
                                     last_edit = Instant::now();
                                 }
                             } else if let Ok(sent) =
-                                tg_stream.send_message(chat_id, &preview, false, reply_to).await
+                                tg_stream.send_message(chat_id, &preview, true, reply_to).await
                             {
                                 *ph = Some(sent.message_id);
                                 last_sent = preview;
@@ -1241,12 +1903,12 @@ impl ProfileRunner {
                     .await
             });
 
-            let timeout_dur = Duration::from_secs(self.profile_cfg.turn_timeout_secs.max(30));
+            let timeout_dur = Duration::from_secs(self.profile_cfg.turn_timeout_secs.max(1));
             let timeout_sleep = tokio::time::sleep(timeout_dur);
             tokio::pin!(timeout_sleep);
 
-            // Triggers never relax approval policy via `/mode` override (P1-4)
-            let policy = if origin == "telegram" {
+            // Triggers & HTTP delegate never relax approval policy via `/mode` override (P1-4)
+            let policy = if opts.allow_mode_override {
                 self.effective_policy(session_row)
             } else {
                 self.profile_cfg.approval_policy
@@ -1255,13 +1917,26 @@ impl ProfileRunner {
             let mut tool_seen = false;
             let mut rate_limited: Option<(u64, String)> = None;
             let mut final_output: Option<String> = None;
+            let mut timed_out = false;
+            let mut cancelled = false;
+            let mut failed = false;
 
             loop {
                 tokio::select! {
                     _ = &mut timeout_sleep => {
-                        warn!(profile = %self.profile_name, chat_id, turn_id, "turn exceeded turn_timeout_secs; cancelling");
-                        let _ = self.cancel_active_turn(chat_id).await;
-                        final_output = Some(format!("⏱ Turn timed out after {}s and was cancelled.", self.profile_cfg.turn_timeout_secs));
+                        warn!(
+                            profile = %self.profile_name,
+                            chat_id,
+                            turn_id,
+                            turn_key = ?opts.turn_key,
+                            "turn exceeded turn_timeout_secs; cancelling strictly its own TurnKey"
+                        );
+                        let _ = self.cancel_turn_by_key(&opts.turn_key).await;
+                        timed_out = true;
+                        final_output = Some(format!(
+                            "⏱ Turn timed out after {}s and was cancelled.",
+                            self.profile_cfg.turn_timeout_secs
+                        ));
                         break;
                     }
                     maybe_ev = control_rx.recv() => {
@@ -1283,121 +1958,33 @@ impl ProfileRunner {
                                 options,
                             } => {
                                 tool_seen = true;
-                                let resolution = evaluate_policy(
+                                self.handle_permission_request(
+                                    chat_id,
+                                    reply_to,
+                                    turn_id,
+                                    Some(&opts.turn_key),
+                                    opts.job_id.as_deref(),
                                     policy,
-                                    self.profile_cfg.approval_allow_always,
+                                    &backend,
+                                    backend_id,
+                                    backend_cfg,
+                                    &handle,
                                     workspace,
-                                    &tool_name,
-                                    &tool_kind,
-                                    &title,
-                                    &raw_input,
-                                    &locations,
-                                    &options,
-                                );
-                                match resolution {
-                                    PolicyResolution::Immediate { decision, label } => {
-                                        let _ = backend
-                                            .respond_permission(&handle, process_epoch, &request_id, decision)
-                                            .await;
-                                        let _ = record_audit(
-                                            &self.db,
-                                            "auto",
-                                            &self.profile_name,
-                                            chat_id,
-                                            &tool_name,
-                                            &tool_kind,
-                                            &raw_input,
-                                            &label,
-                                            "policy",
-                                        )
-                                        .await;
-                                    }
-                                    PolicyResolution::PromptTelegram { filtered_options, preview_html } => {
-                                        let Some(ref tg) = self.tg else {
-                                            warn!(profile = %self.profile_name, tool = %tool_name, "headless profile cannot prompt Telegram; failing closed");
-                                            let _ = backend
-                                                .respond_permission(&handle, process_epoch, &request_id, PermissionDecision::Cancelled)
-                                                .await;
-                                            continue;
-                                        };
-                                        let token = new_perm_token();
-                                        let buttons: Vec<InlineButton> = filtered_options
-                                            .iter()
-                                            .enumerate()
-                                            .map(|(opt_i, opt)| {
-                                                let icon = if opt.kind.contains("reject") { "❌" } else { "✅" };
-                                                InlineButton {
-                                                    text: format!("{icon} {}", opt.name),
-                                                    callback_data: encode_callback_data(&token, opt_i),
-                                                }
-                                            })
-                                            .collect();
-
-                                        match tg.send_html_with_keyboard(chat_id, &preview_html, &buttons, reply_to).await {
-                                            Ok(sent) => {
-                                                let expires_at = unix_now() + self.profile_cfg.approval_timeout_secs as i64;
-                                                let options_json = serde_json::to_string(&filtered_options).unwrap_or_else(|_| "[]".to_string());
-                                                let _ = self.db.insert_pending_permission(PendingPermissionRow {
-                                                    token: token.clone(),
-                                                    bot_id: tg.bot_id().to_string(),
-                                                    profile_name: self.profile_name.clone(),
-                                                    chat_id,
-                                                    turn_id,
-                                                    process_epoch,
-                                                    message_id: sent.message_id,
-                                                    vendor_request_id: request_id.to_canonical_json(),
-                                                    options_json,
-                                                    expires_at,
-                                                    resolved_at: None,
-                                                    decision: None,
-                                                }).await;
-
-                                                self.live_perms.lock().await.insert(token.clone(), LivePermEntry {
-                                                    session: handle.clone(),
-                                                    backend_id: backend_id.clone(),
-                                                    tool_name: tool_name.clone(),
-                                                    tool_kind: tool_kind.clone(),
-                                                    raw_input: raw_input.clone(),
-                                                    options: filtered_options.clone(),
-                                                    message_id: sent.message_id,
-                                                });
-                                                if let Some(meta) = self.active_turns.lock().await.get_mut(&chat_id) {
-                                                    meta.pending_perm_messages.push((token.clone(), sent.message_id));
-                                                }
-
-                                                let runner_to = Arc::clone(self);
-                                                let tok_to = token.clone();
-                                                let req_to = request_id.clone();
-                                                let handle_to = handle.clone();
-                                                let backend_to = Arc::clone(&backend);
-                                                let timeout_secs = self.profile_cfg.approval_timeout_secs;
-                                                let msg_id_to = sent.message_id;
-                                                tokio::spawn(async move {
-                                                    tokio::time::sleep(Duration::from_secs(timeout_secs)).await;
-                                                    if runner_to.db.force_resolve_permission(tok_to.clone(), "timeout_denied".to_string()).await.unwrap_or(false) {
-                                                        runner_to.live_perms.lock().await.remove(&tok_to);
-                                                        let _ = backend_to
-                                                            .respond_permission(&handle_to, process_epoch, &req_to, PermissionDecision::Cancelled)
-                                                            .await;
-                                                        if let Some(ref tg_to) = runner_to.tg {
-                                                            let _ = tg_to
-                                                                .edit_message(chat_id, msg_id_to, "⏱ Timed out — denied.", false, true)
-                                                                .await;
-                                                        }
-                                                    }
-                                                });
-                                            }
-                                            Err(err) => {
-                                                warn!(error = %err, "failed sending Telegram permission prompt; denying");
-                                                let _ = backend
-                                                    .respond_permission(&handle, process_epoch, &request_id, PermissionDecision::Cancelled)
-                                                    .await;
-                                            }
-                                        }
-                                    }
-                                }
+                                    process_epoch,
+                                    request_id,
+                                    tool_name,
+                                    tool_kind,
+                                    title,
+                                    raw_input,
+                                    locations,
+                                    options,
+                                )
+                                .await;
                             }
                             ControlEvent::TurnComplete { final_text, stop_reason, .. } => {
+                                if stop_reason == StopReason::Cancelled {
+                                    cancelled = true;
+                                }
                                 let body = if final_text.trim().is_empty() && stop_reason == StopReason::Cancelled {
                                     "🚫 Turn cancelled.".to_string()
                                 } else if final_text.trim().is_empty() {
@@ -1414,6 +2001,7 @@ impl ProfileRunner {
                                 break;
                             }
                             ControlEvent::FatalError { message } => {
+                                failed = true;
                                 final_output = Some(format!("⚠️ Backend `{backend_id}` error: `{message}`"));
                                 break;
                             }
@@ -1429,8 +2017,18 @@ impl ProfileRunner {
             if let Some(h) = stream_handle {
                 h.abort();
             }
-            if persist_session {
-                self.active_turns.lock().await.remove(&chat_id);
+            self.active_turns.lock().await.remove(&opts.turn_key);
+
+            if opts.close_session_on_finish {
+                if let Err(err) = backend.close_session(&handle).await {
+                    debug!(
+                        profile = %self.profile_name,
+                        backend = %backend_id,
+                        process_key = %handle.process_key,
+                        error = %err,
+                        "best-effort close_session error"
+                    );
+                }
             }
 
             if let Some((cooldown_secs, rl_msg)) = rate_limited {
@@ -1440,10 +2038,10 @@ impl ProfileRunner {
                     .await;
 
                 // Zero-side-effect failover rule (P1-8): retry ONLY if zero tool/permission events occurred!
-                if !tool_seen && allow_failover && idx + 1 < candidates.len() {
+                if !tool_seen && opts.allow_failover && idx + 1 < candidates.len() {
                     let next_bid = &candidates[idx + 1];
                     warn!(from = %backend_id, to = %next_bid, "failing over to next backend after zero-side-effect rate limit");
-                    if origin == "telegram" {
+                    if opts.send_final_reply_to_telegram {
                         if let Some(ref tg) = self.tg {
                             let _ = tg
                                 .send_message(
@@ -1465,30 +2063,429 @@ impl ProfileRunner {
                 } else {
                     format!("⚠️ `{backend_id}` hit quota limit (`{rl_msg}`) and no fallback backend is available.")
                 };
-                if origin == "telegram" {
+                if opts.send_final_reply_to_telegram {
                     if let Some(ref tg) = self.tg {
                         let ph_id = *placeholder_id.lock().await;
                         tg.send_long_message(chat_id, &notice, ph_id, reply_to)
                             .await?;
                     }
                 }
-                return Ok(Some(notice));
+                return Ok(BackgroundJobRunResult {
+                    output: Some(notice),
+                    timed_out: false,
+                    cancelled: false,
+                    failed: true,
+                    backend_id: backend_id.clone(),
+                });
             }
 
             if let Some(reply_text) = final_output {
-                if origin == "telegram" {
+                if opts.send_final_reply_to_telegram {
                     if let Some(ref tg) = self.tg {
                         let ph_id = *placeholder_id.lock().await;
                         tg.send_long_message(chat_id, &reply_text, ph_id, reply_to)
                             .await?;
                     }
                 }
-                return Ok(Some(reply_text));
+                return Ok(BackgroundJobRunResult {
+                    output: Some(reply_text),
+                    timed_out,
+                    cancelled,
+                    failed,
+                    backend_id: backend_id.clone(),
+                });
             }
-            return Ok(None);
+            return Ok(BackgroundJobRunResult {
+                output: None,
+                timed_out,
+                cancelled,
+                failed,
+                backend_id: backend_id.clone(),
+            });
         }
 
-        Ok(None)
+        Ok(BackgroundJobRunResult {
+            output: None,
+            timed_out: false,
+            cancelled: false,
+            failed: true,
+            backend_id: preferred_backend.to_string(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_permission_request(
+        self: &Arc<Self>,
+        chat_id: i64,
+        reply_to: Option<i64>,
+        turn_id: i64,
+        turn_key: Option<&TurnKey>,
+        job_id: Option<&str>,
+        policy: ApprovalPolicy,
+        backend: &Arc<dyn AgentBackend>,
+        backend_id: &str,
+        backend_cfg: &BackendConfig,
+        handle: &SessionHandle,
+        workspace: &Path,
+        process_epoch: u64,
+        request_id: RequestId,
+        tool_name: String,
+        tool_kind: String,
+        title: String,
+        raw_input: serde_json::Value,
+        locations: Vec<PathBuf>,
+        options: Vec<PermissionOption>,
+    ) {
+        let resolution = evaluate_policy(
+            policy,
+            self.profile_cfg.effective_allow_always_mode(Some(backend_cfg)),
+            workspace,
+            &tool_name,
+            &tool_kind,
+            &title,
+            &raw_input,
+            &locations,
+            &options,
+        );
+        match resolution {
+            PolicyResolution::Immediate { decision, label } => {
+                let need_cancel = matches!(decision, PermissionDecision::Cancelled);
+                let _ = backend
+                    .respond_permission(handle, process_epoch, &request_id, decision)
+                    .await;
+                if need_cancel {
+                    let _ = backend.cancel(handle).await;
+                }
+                let _ = record_audit(
+                    &self.db,
+                    "auto",
+                    &self.profile_name,
+                    chat_id,
+                    &tool_name,
+                    &tool_kind,
+                    &raw_input,
+                    &label,
+                    "policy",
+                )
+                .await;
+            }
+            PolicyResolution::PromptTelegram {
+                filtered_options,
+                preview_html,
+            } => {
+                let Some(ref tg) = self.tg else {
+                    warn!(profile = %self.profile_name, tool = %tool_name, "headless profile cannot prompt Telegram; failing closed");
+                    let decision = reject_or_cancel_decision(&filtered_options);
+                    let need_cancel = matches!(decision, PermissionDecision::Cancelled);
+                    let _ = backend
+                        .respond_permission(handle, process_epoch, &request_id, decision)
+                        .await;
+                    if need_cancel {
+                        let _ = backend.cancel(handle).await;
+                    }
+                    return;
+                };
+                let tagged_html = match job_id {
+                    Some(jid) => format!("<b>[Job {}]</b> {preview_html}", escape_html(jid)),
+                    None => preview_html,
+                };
+                let token = new_perm_token();
+                let buttons: Vec<InlineButton> = filtered_options
+                    .iter()
+                    .enumerate()
+                    .map(|(opt_i, opt)| {
+                        let icon = if opt.kind.contains("reject") { "❌" } else { "✅" };
+                        InlineButton {
+                            text: format!("{icon} {}", opt.name),
+                            callback_data: encode_callback_data(&token, opt_i),
+                        }
+                    })
+                    .collect();
+
+                match tg
+                    .send_html_with_keyboard(chat_id, &tagged_html, &buttons, reply_to)
+                    .await
+                {
+                    Ok(sent) => {
+                        let expires_at = unix_now() + self.profile_cfg.approval_timeout_secs as i64;
+                        let options_json = serde_json::to_string(&filtered_options)
+                            .unwrap_or_else(|_| "[]".to_string());
+                        let _ = self
+                            .db
+                            .insert_pending_permission(PendingPermissionRow {
+                                token: token.clone(),
+                                bot_id: tg.bot_id().to_string(),
+                                profile_name: self.profile_name.clone(),
+                                chat_id,
+                                turn_id,
+                                process_epoch,
+                                message_id: sent.message_id,
+                                vendor_request_id: request_id.to_canonical_json(),
+                                options_json,
+                                expires_at,
+                                resolved_at: None,
+                                decision: None,
+                            })
+                            .await;
+
+                        self.live_perms.lock().await.insert(
+                            token.clone(),
+                            LivePermEntry {
+                                session: handle.clone(),
+                                backend_id: backend_id.to_string(),
+                                tool_name: tool_name.clone(),
+                                tool_kind: tool_kind.clone(),
+                                raw_input: raw_input.clone(),
+                                options: filtered_options.clone(),
+                                message_id: sent.message_id,
+                            },
+                        );
+                        if let Some(tk) = turn_key {
+                            if let Some(meta) = self.active_turns.lock().await.get_mut(tk) {
+                                meta.pending_perm_messages
+                                    .push((token.clone(), sent.message_id));
+                            }
+                        }
+
+                        let runner_to = Arc::clone(self);
+                        let tok_to = token.clone();
+                        let req_to = request_id.clone();
+                        let handle_to = handle.clone();
+                        let backend_to = Arc::clone(backend);
+                        let timeout_secs = self.profile_cfg.approval_timeout_secs;
+                        let msg_id_to = sent.message_id;
+                        let options_to = filtered_options.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(timeout_secs)).await;
+                            if runner_to
+                                .db
+                                .force_resolve_permission(
+                                    tok_to.clone(),
+                                    "timeout_denied".to_string(),
+                                )
+                                .await
+                                .unwrap_or(false)
+                            {
+                                runner_to.live_perms.lock().await.remove(&tok_to);
+                                let decision = reject_or_cancel_decision(&options_to);
+                                let need_cancel =
+                                    matches!(decision, PermissionDecision::Cancelled);
+                                let _ = backend_to
+                                    .respond_permission(
+                                        &handle_to,
+                                        process_epoch,
+                                        &req_to,
+                                        decision,
+                                    )
+                                    .await;
+                                if need_cancel {
+                                    let _ = backend_to.cancel(&handle_to).await;
+                                }
+                                if let Some(ref tg_to) = runner_to.tg {
+                                    let _ = tg_to
+                                        .edit_message(
+                                            chat_id,
+                                            msg_id_to,
+                                            "⏱ Timed out — denied.",
+                                            false,
+                                            true,
+                                        )
+                                        .await;
+                                }
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "failed sending Telegram permission prompt; denying");
+                        let decision = reject_or_cancel_decision(&filtered_options);
+                        let need_cancel = matches!(decision, PermissionDecision::Cancelled);
+                        let _ = backend
+                            .respond_permission(handle, process_epoch, &request_id, decision)
+                            .await;
+                        if need_cancel {
+                            let _ = backend.cancel(handle).await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Layer 2: register a lightweight async observer for unsolicited ACP notifications and
+    /// permission requests arriving while a persistent interactive session is `Idle`.
+    async fn ensure_idle_observer(
+        self: &Arc<Self>,
+        chat_id: i64,
+        handle: &SessionHandle,
+        backend: &Arc<dyn AgentBackend>,
+        backend_id: &str,
+        backend_cfg: &BackendConfig,
+        workspace: &Path,
+    ) {
+        if self.tg.is_none() || chat_id == 0 {
+            return;
+        }
+        {
+            let guard = self.idle_observers.lock().await;
+            if let Some((epoch, jh)) = guard.get(&handle.vendor_session_id) {
+                if *epoch == handle.process_epoch && !jh.is_finished() {
+                    return;
+                }
+            }
+        }
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<AsyncSessionEvent>();
+        if let Err(err) = backend.register_idle_observer(handle, Some(tx)).await {
+            debug!(
+                profile = %self.profile_name,
+                session_id = %handle.vendor_session_id,
+                error = %err,
+                "skipping idle observer registration"
+            );
+            return;
+        }
+
+        let runner = Arc::clone(self);
+        let handle_obs = handle.clone();
+        let backend_obs = Arc::clone(backend);
+        let backend_id_obs = backend_id.to_string();
+        let backend_cfg_obs = backend_cfg.clone();
+        let workspace_obs = workspace.to_path_buf();
+        let debounce_ms_ref = Arc::clone(&self.idle_flush_debounce_ms);
+
+        let jh = tokio::spawn(async move {
+            let mut buf = String::new();
+            let mut deadline: Option<tokio::time::Instant> = None;
+
+            loop {
+                if let Some(dl) = deadline {
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(dl) => {
+                            deadline = None;
+                            let trimmed = buf.trim().to_string();
+                            buf.clear();
+                            if !trimmed.is_empty() {
+                                if let Some(ref tg) = runner.tg {
+                                    let _ = tg.send_long_message(chat_id, &trimmed, None, None).await;
+                                }
+                            }
+                        }
+                        maybe_ev = rx.recv() => {
+                            let Some(ev) = maybe_ev else {
+                                break;
+                            };
+                            match ev {
+                                AsyncSessionEvent::MessageChunk { text, .. } => {
+                                    buf.push_str(&text);
+                                    let ms = debounce_ms_ref.load(Ordering::SeqCst);
+                                    deadline = Some(tokio::time::Instant::now() + Duration::from_millis(ms));
+                                }
+                                AsyncSessionEvent::ToolActivity { label, .. } => {
+                                    debug!(profile = %runner.profile_name, chat_id, tool = %label, "unsolicited idle tool activity");
+                                }
+                                AsyncSessionEvent::PermissionRequest { request_id, req, .. } => {
+                                    if !buf.trim().is_empty() {
+                                        let trimmed = buf.trim().to_string();
+                                        buf.clear();
+                                        deadline = None;
+                                        if let Some(ref tg) = runner.tg {
+                                            let _ = tg.send_long_message(chat_id, &trimmed, None, None).await;
+                                        }
+                                    }
+                                    let policy = match runner.load_or_default_session(chat_id).await {
+                                        Ok(sr) => runner.effective_policy(&sr),
+                                        Err(_) => runner.profile_cfg.approval_policy,
+                                    };
+                                    let turn_id = runner.turn_seq.fetch_add(1, Ordering::SeqCst);
+                                    runner.handle_permission_request(
+                                        chat_id,
+                                        None,
+                                        turn_id,
+                                        None,
+                                        None,
+                                        policy,
+                                        &backend_obs,
+                                        &backend_id_obs,
+                                        &backend_cfg_obs,
+                                        &handle_obs,
+                                        &workspace_obs,
+                                        req.process_epoch,
+                                        request_id,
+                                        req.tool_name,
+                                        req.tool_kind,
+                                        req.title,
+                                        req.raw_input,
+                                        req.locations,
+                                        req.options,
+                                    ).await;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let Some(ev) = rx.recv().await else {
+                        break;
+                    };
+                    match ev {
+                        AsyncSessionEvent::MessageChunk { text, .. } => {
+                            buf.push_str(&text);
+                            let ms = debounce_ms_ref.load(Ordering::SeqCst);
+                            deadline =
+                                Some(tokio::time::Instant::now() + Duration::from_millis(ms));
+                        }
+                        AsyncSessionEvent::ToolActivity { label, .. } => {
+                            debug!(profile = %runner.profile_name, chat_id, tool = %label, "unsolicited idle tool activity");
+                        }
+                        AsyncSessionEvent::PermissionRequest {
+                            request_id, req, ..
+                        } => {
+                            let policy = match runner.load_or_default_session(chat_id).await {
+                                Ok(sr) => runner.effective_policy(&sr),
+                                Err(_) => runner.profile_cfg.approval_policy,
+                            };
+                            let turn_id = runner.turn_seq.fetch_add(1, Ordering::SeqCst);
+                            runner
+                                .handle_permission_request(
+                                    chat_id,
+                                    None,
+                                    turn_id,
+                                    None,
+                                    None,
+                                    policy,
+                                    &backend_obs,
+                                    &backend_id_obs,
+                                    &backend_cfg_obs,
+                                    &handle_obs,
+                                    &workspace_obs,
+                                    req.process_epoch,
+                                    request_id,
+                                    req.tool_name,
+                                    req.tool_kind,
+                                    req.title,
+                                    req.raw_input,
+                                    req.locations,
+                                    req.options,
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
+
+            let remaining = buf.trim().to_string();
+            if !remaining.is_empty() {
+                if let Some(ref tg) = runner.tg {
+                    let _ = tg.send_long_message(chat_id, &remaining, None, None).await;
+                }
+            }
+        });
+
+        let mut guard = self.idle_observers.lock().await;
+        if let Some((_, old_jh)) =
+            guard.insert(handle.vendor_session_id.clone(), (handle.process_epoch, jh))
+        {
+            old_jh.abort();
+        }
     }
 
     pub async fn run_polling_loop(self: Arc<Self>, mut shutdown_rx: watch::Receiver<bool>) -> Result<()> {
@@ -1512,7 +2509,7 @@ impl ProfileRunner {
         let mut offset = self.db.get_offset(self.profile_name.clone()).await?;
         let mut backoff = Duration::from_secs(1);
 
-        // Background janitor for DB + `.inbox` attachments
+        // Background janitor for DB + `.inbox` attachments + `.tau-jobs` outputs
         let janitor_db = self.db.clone();
         let janitor_ws = expand_tilde_str(&self.profile_cfg.workspace)?;
         tokio::spawn(async move {
@@ -1520,6 +2517,7 @@ impl ProfileRunner {
                 tokio::time::sleep(Duration::from_secs(3600)).await;
                 let _ = janitor_db.prune_old_rows().await;
                 let _ = prune_inbox_dir(&janitor_ws.join(".inbox")).await;
+                let _ = prune_inbox_dir(&janitor_ws.join(".tau-jobs")).await;
             }
         });
 
@@ -1544,7 +2542,10 @@ impl ProfileRunner {
                                 r.handle_callback_query(uid, cb).await;
                             });
                         } else if let Some(msg) = upd.message {
-                            self.handle_telegram_message(msg).await;
+                            let r = Arc::clone(&self);
+                            tokio::spawn(async move {
+                                r.handle_telegram_message(msg).await;
+                            });
                         }
                     }
                 }
@@ -1557,4 +2558,17 @@ impl ProfileRunner {
         }
         Ok(())
     }
+}
+
+fn decode_busy_callback_data(data: &str) -> Option<(i64, &str)> {
+    let mut parts = data.split(':');
+    if parts.next()? != "busy" {
+        return None;
+    }
+    let chat_id: i64 = parts.next()?.parse().ok()?;
+    let action = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((chat_id, action))
 }

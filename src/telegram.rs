@@ -11,8 +11,11 @@ use serde_json::{json, Value};
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
-use crate::approval::escape_html;
+use crate::markdown::{
+    markdown_to_telegram_html, split_markdown_chunks, split_markdown_for_telegram_html,
+};
 
+pub const TELEGRAM_MAX_MESSAGE_CHARS: usize = 4096;
 pub const TELEGRAM_CHUNK_MAX_CHARS: usize = 4000;
 pub const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024; // 20 MiB cap (P1-11)
 pub const INBOX_RETENTION_SECS: u64 = 7 * 86_400;
@@ -165,145 +168,51 @@ pub fn sanitize_filename(raw: &str) -> String {
     }
 }
 
-/// Split plain text at clean boundaries BEFORE HTML rendering so tags are never split mid-chunk.
+/// Split Markdown at clean boundaries BEFORE HTML rendering, preserving fenced code blocks across chunks.
 pub fn split_message_chunks(text: &str, max_chars: usize) -> Vec<String> {
-    if text.trim().is_empty() {
-        return vec!["(empty response)".to_string()];
-    }
-    let chars_len = text.chars().count();
-    if chars_len <= max_chars {
-        return vec![text.to_string()];
-    }
-
-    let mut chunks = Vec::new();
-    let mut remaining = text;
-    while remaining.chars().count() > max_chars {
-        let byte_cut = remaining
-            .char_indices()
-            .nth(max_chars)
-            .map(|(idx, _)| idx)
-            .unwrap_or(remaining.len());
-        let window = &remaining[..byte_cut];
-
-        let split_at = window
-            .rfind("\n\n")
-            .filter(|&p| p >= byte_cut / 2)
-            .or_else(|| window.rfind('\n').filter(|&p| p >= byte_cut / 2))
-            .or_else(|| window.rfind(' ').filter(|&p| p >= byte_cut / 2))
-            .unwrap_or(byte_cut);
-
-        chunks.push(remaining[..split_at].trim_end().to_string());
-        remaining = remaining[split_at..].trim_start_matches('\n');
-    }
-    if !remaining.is_empty() {
-        chunks.push(remaining.to_string());
-    }
-    chunks
+    split_markdown_chunks(text, max_chars)
 }
 
 /// Safe Markdown -> Telegram HTML conversion (escapes all raw HTML first to prevent injection).
 pub fn markdown_to_safe_html(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 64);
-    let mut in_code_block = false;
-    let mut code_buf = String::new();
-
-    for line in input.lines() {
-        if line.trim_start().starts_with("```") {
-            if in_code_block {
-                out.push_str("<pre><code>");
-                out.push_str(&escape_html(code_buf.trim_end_matches('\n')));
-                out.push_str("</code></pre>\n");
-                code_buf.clear();
-                in_code_block = false;
-            } else {
-                in_code_block = true;
-            }
-            continue;
-        }
-        if in_code_block {
-            code_buf.push_str(line);
-            code_buf.push('\n');
-            continue;
-        }
-        out.push_str(&render_inline_markdown(line));
-        out.push('\n');
-    }
-    if in_code_block {
-        out.push_str("<pre><code>");
-        out.push_str(&escape_html(code_buf.trim_end_matches('\n')));
-        out.push_str("</code></pre>");
-    }
-    out.trim_end_matches('\n').to_string()
+    markdown_to_telegram_html(input)
 }
 
-fn render_inline_markdown(line: &str) -> String {
-    let trimmed = line.trim_start();
-    if let Some(rest) = trimmed
-        .strip_prefix("### ")
-        .or_else(|| trimmed.strip_prefix("## "))
-        .or_else(|| trimmed.strip_prefix("# "))
-    {
-        return format!("<b>{}</b>", render_inline_spans(rest));
-    }
-    render_inline_spans(line)
+fn is_message_not_modified(err: &anyhow::Error) -> bool {
+    err.to_string()
+        .to_ascii_lowercase()
+        .contains("message is not modified")
 }
 
-fn render_inline_spans(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        // Inline code `...`
-        if chars[i] == '`' {
-            if let Some(end) = chars[i + 1..].iter().position(|&c| c == '`') {
-                let code: String = chars[i + 1..i + 1 + end].iter().collect();
-                out.push_str("<code>");
-                out.push_str(&escape_html(&code));
-                out.push_str("</code>");
-                i += end + 2;
-                continue;
-            }
-        }
-        // Bold **...**
-        if i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '*' {
-            if let Some(end) = find_double_star(&chars[i + 2..]) {
-                let inner: String = chars[i + 2..i + 2 + end].iter().collect();
-                out.push_str("<b>");
-                out.push_str(&escape_html(&inner));
-                out.push_str("</b>");
-                i += end + 4;
-                continue;
-            }
-        }
-        match chars[i] {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            c => out.push(c),
-        }
-        i += 1;
+/// Returns true if a Telegram API error is a 400 Bad Request caused by HTML entity/tag/URL parsing
+/// or rendered HTML length, where retrying without `parse_mode` can safely deliver the message.
+pub fn is_telegram_html_fallback_error(err: &anyhow::Error) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    if !msg.contains("(code some(400))") {
+        return false;
     }
-    out
-}
-
-fn find_double_star(slice: &[char]) -> Option<usize> {
-    for idx in 0..slice.len().saturating_sub(1) {
-        if slice[idx] == '*' && slice[idx + 1] == '*' {
-            return Some(idx);
-        }
-    }
-    None
+    msg.contains("parse")
+        || msg.contains("entit")
+        || msg.contains("tag")
+        || msg.contains("href")
+        || msg.contains("url")
+        || msg.contains("too long")
 }
 
 pub struct TelegramClient {
     bot_id: String,
     token: String,
+    api_base: String,
     http: Client,
     rate_lock: Mutex<Instant>,
 }
 
 impl TelegramClient {
     pub fn new(bot_id: String, token: String) -> Result<Self> {
+        Self::with_base_url(bot_id, token, "https://api.telegram.org".to_string())
+    }
+
+    pub fn with_base_url(bot_id: String, token: String, api_base: String) -> Result<Self> {
         let http = Client::builder()
             .timeout(Duration::from_secs(50))
             .build()
@@ -311,6 +220,7 @@ impl TelegramClient {
         Ok(Self {
             bot_id,
             token,
+            api_base: api_base.trim_end_matches('/').to_string(),
             http,
             rate_lock: Mutex::new(Instant::now() - Duration::from_secs(5)),
         })
@@ -321,7 +231,7 @@ impl TelegramClient {
     }
 
     fn endpoint(&self, method: &str) -> String {
-        format!("https://api.telegram.org/bot{}/{method}", self.token)
+        format!("{}/bot{}/{method}", self.api_base, self.token)
     }
 
     async fn pace_send(&self) {
@@ -394,7 +304,11 @@ impl TelegramClient {
                 { "command": "effort", "description": "View or switch thinking level" },
                 { "command": "mode", "description": "View or switch approval policy" },
                 { "command": "workspace", "description": "View or switch working directory" },
-                { "command": "cancel", "description": "Cancel the running turn immediately" },
+                { "command": "bg", "description": "Run a task in a detached background worker" },
+                { "command": "delegate", "description": "Alias for /bg (run task in background)" },
+                { "command": "jobs", "description": "List active and recent background jobs" },
+                { "command": "steer", "description": "Cancel current turn and send new message" },
+                { "command": "cancel", "description": "Cancel active turn, job ID, or all" },
                 { "command": "pause", "description": "Pause background dispatch" },
                 { "command": "resume_hub", "description": "Resume background dispatch" },
                 { "command": "help", "description": "Show tau commands" }
@@ -429,8 +343,8 @@ impl TelegramClient {
         reply_to: Option<i64>,
     ) -> Result<TgMessage> {
         if parse_html {
-            let html = markdown_to_safe_html(text);
-            if html.chars().count() <= 4096 {
+            let html = markdown_to_telegram_html(text);
+            if html.chars().count() <= TELEGRAM_MAX_MESSAGE_CHARS {
                 let mut body = json!({
                     "chat_id": chat_id,
                     "text": html,
@@ -440,12 +354,21 @@ impl TelegramClient {
                 if let Some(r) = reply_to {
                     body["reply_to_message_id"] = json!(r);
                 }
-                if let Ok(msg) = self.call::<TgMessage>("sendMessage", &body).await {
-                    return Ok(msg);
+                match self.call::<TgMessage>("sendMessage", &body).await {
+                    Ok(msg) => return Ok(msg),
+                    Err(e) if is_telegram_html_fallback_error(&e) => {
+                        warn!(error = %e, "Telegram HTML sendMessage rejected; retrying as plain text");
+                    }
+                    Err(e) => return Err(e),
                 }
+            } else {
+                warn!(
+                    html_chars = html.chars().count(),
+                    "Rendered HTML exceeded 4096 chars in send_message; falling back to plain text"
+                );
             }
         }
-        let plain: String = text.chars().take(4096).collect();
+        let plain: String = text.chars().take(TELEGRAM_MAX_MESSAGE_CHARS).collect();
         let mut body = json!({
             "chat_id": chat_id,
             "text": plain,
@@ -488,8 +411,8 @@ impl TelegramClient {
         clear_keyboard: bool,
     ) -> Result<()> {
         if parse_html {
-            let html = markdown_to_safe_html(text);
-            if html.chars().count() <= 4096 {
+            let html = markdown_to_telegram_html(text);
+            if html.chars().count() <= TELEGRAM_MAX_MESSAGE_CHARS {
                 let mut body = json!({
                     "chat_id": chat_id,
                     "message_id": message_id,
@@ -502,14 +425,20 @@ impl TelegramClient {
                 }
                 match self.call::<Value>("editMessageText", &body).await {
                     Ok(_) => return Ok(()),
-                    Err(e) if e.to_string().to_ascii_lowercase().contains("message is not modified") => {
-                        return Ok(());
+                    Err(e) if is_message_not_modified(&e) => return Ok(()),
+                    Err(e) if is_telegram_html_fallback_error(&e) => {
+                        warn!(error = %e, "Telegram HTML editMessageText rejected; retrying as plain text");
                     }
-                    Err(e) => debug!(error = %e, "HTML edit failed; falling back to plain text"),
+                    Err(e) => return Err(e),
                 }
+            } else {
+                debug!(
+                    html_chars = html.chars().count(),
+                    "Rendered HTML exceeded 4096 chars in edit_message; falling back to plain text"
+                );
             }
         }
-        let plain: String = text.chars().take(4096).collect();
+        let plain: String = text.chars().take(TELEGRAM_MAX_MESSAGE_CHARS).collect();
         let mut body = json!({
             "chat_id": chat_id,
             "message_id": message_id,
@@ -521,7 +450,49 @@ impl TelegramClient {
         }
         match self.call::<Value>("editMessageText", &body).await {
             Ok(_) => Ok(()),
-            Err(e) if e.to_string().to_ascii_lowercase().contains("message is not modified") => Ok(()),
+            Err(e) if is_message_not_modified(&e) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Edit a message with pre-rendered Telegram HTML (without running Markdown conversion again).
+    pub async fn edit_raw_html(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        html_text: &str,
+        clear_keyboard: bool,
+    ) -> Result<()> {
+        let mut body = json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": html_text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": true,
+        });
+        if clear_keyboard {
+            body["reply_markup"] = json!({ "inline_keyboard": [] });
+        }
+        match self.call::<Value>("editMessageText", &body).await {
+            Ok(_) => Ok(()),
+            Err(e) if is_message_not_modified(&e) => Ok(()),
+            Err(e) if is_telegram_html_fallback_error(&e) => {
+                warn!(error = %e, "Telegram raw HTML editMessageText rejected; retrying as plain text");
+                let mut plain_body = json!({
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "text": html_text.chars().take(TELEGRAM_MAX_MESSAGE_CHARS).collect::<String>(),
+                    "disable_web_page_preview": true,
+                });
+                if clear_keyboard {
+                    plain_body["reply_markup"] = json!({ "inline_keyboard": [] });
+                }
+                match self.call::<Value>("editMessageText", &plain_body).await {
+                    Ok(_) => Ok(()),
+                    Err(err) if is_message_not_modified(&err) => Ok(()),
+                    Err(err) => Err(err),
+                }
+            }
             Err(e) => Err(e),
         }
     }
@@ -541,7 +512,7 @@ impl TelegramClient {
         edit_first: Option<i64>,
         reply_to: Option<i64>,
     ) -> Result<()> {
-        let chunks = split_message_chunks(text, TELEGRAM_CHUNK_MAX_CHARS);
+        let chunks = split_markdown_for_telegram_html(text, TELEGRAM_MAX_MESSAGE_CHARS);
         for (idx, chunk) in chunks.iter().enumerate() {
             if idx == 0 {
                 if let Some(msg_id) = edit_first {
@@ -564,6 +535,18 @@ impl TelegramClient {
     ) -> Result<TgMessage> {
         self.send_media("sendPhoto", "photo", chat_id, path, caption)
             .await
+    }
+
+    pub async fn send_photo_bytes(
+        &self,
+        chat_id: i64,
+        filename: &str,
+        bytes: &[u8],
+        caption: Option<&str>,
+    ) -> Result<()> {
+        self.send_media_bytes("sendPhoto", "photo", chat_id, filename, bytes, caption)
+            .await?;
+        Ok(())
     }
 
     pub async fn send_document(
@@ -596,23 +579,36 @@ impl TelegramClient {
         let file_bytes = tokio::fs::read(path)
             .await
             .with_context(|| format!("failed to read media file {}", path.display()))?;
-        if file_bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
-            bail!(
-                "media file exceeds 20 MiB cap ({} bytes)",
-                file_bytes.len()
-            );
-        }
         let filename = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(field_name);
+        self.send_media_bytes(method, field_name, chat_id, filename, &file_bytes, caption)
+            .await
+    }
+
+    async fn send_media_bytes(
+        &self,
+        method: &str,
+        field_name: &str,
+        chat_id: i64,
+        filename: &str,
+        file_bytes: &[u8],
+        caption: Option<&str>,
+    ) -> Result<TgMessage> {
+        if file_bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+            bail!(
+                "media payload exceeds 20 MiB cap ({} bytes)",
+                file_bytes.len()
+            );
+        }
         let boundary = format!("----tau-boundary-{}", uuid::Uuid::new_v4().simple());
         let body = build_multipart_media_body(
             &boundary,
             chat_id,
             field_name,
             filename,
-            &file_bytes,
+            file_bytes,
             caption,
         );
         let content_type = format!("multipart/form-data; boundary={boundary}");
@@ -672,7 +668,7 @@ impl TelegramClient {
                 bail!("attachment exceeds 20 MiB cap ({size} bytes)");
             }
         }
-        let url = format!("https://api.telegram.org/file/bot{}/{}", self.token, info.file_path);
+        let url = format!("{}/file/bot{}/{}", self.api_base, self.token, info.file_path);
         let resp = self.http.get(&url).send().await?;
         let bytes = resp.bytes().await?;
         if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
@@ -775,4 +771,219 @@ pub async fn prune_inbox_dir(inbox_dir: &Path) -> usize {
         }
     }
     removed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex as StdMutex};
+    use axum::{routing::post, Json, Router};
+
+    #[tokio::test]
+    async fn send_and_edit_fallback_to_plain_text_on_telegram_400_parse_error() {
+        let send_requests: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let edit_requests: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+
+        let s_log = Arc::clone(&send_requests);
+        let e_log = Arc::clone(&edit_requests);
+
+        let app = Router::new()
+            .route(
+                "/botMOCK_TOKEN/sendMessage",
+                post(move |Json(body): Json<Value>| {
+                    let s_log = Arc::clone(&s_log);
+                    async move {
+                        s_log.lock().unwrap().push(body.clone());
+                        if body.get("parse_mode").and_then(|v| v.as_str()) == Some("HTML") {
+                            return Json(json!({
+                                "ok": false,
+                                "error_code": 400,
+                                "description": "Bad Request: can't parse entities: Unsupported start tag \"x\" at byte offset 5"
+                            }));
+                        }
+                        Json(json!({
+                            "ok": true,
+                            "result": {
+                                "message_id": 77,
+                                "chat": { "id": 12345, "type": "private" },
+                                "text": body.get("text").and_then(|v| v.as_str()).unwrap_or("")
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/botMOCK_TOKEN/editMessageText",
+                post(move |Json(body): Json<Value>| {
+                    let e_log = Arc::clone(&e_log);
+                    async move {
+                        e_log.lock().unwrap().push(body.clone());
+                        if body.get("parse_mode").and_then(|v| v.as_str()) == Some("HTML") {
+                            return Json(json!({
+                                "ok": false,
+                                "error_code": 400,
+                                "description": "Bad Request: can't parse entities: Can't find end tag corresponding to start tag"
+                            }));
+                        }
+                        Json(json!({ "ok": true, "result": true }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = TelegramClient::with_base_url(
+            "testbot".to_string(),
+            "MOCK_TOKEN".to_string(),
+            format!("http://{addr}"),
+        )
+        .unwrap();
+
+        let sent = client
+            .send_message(12345, "Hello **world**", true, None)
+            .await
+            .expect("send_message should succeed via plain-text fallback");
+        assert_eq!(sent.message_id, 77);
+
+        client
+            .edit_message(12345, 77, "Updated `code`", true, false)
+            .await
+            .expect("edit_message should succeed via plain-text fallback");
+
+        let s_calls = send_requests.lock().unwrap();
+        assert_eq!(s_calls.len(), 2);
+        assert_eq!(s_calls[0]["parse_mode"], "HTML");
+        assert_eq!(s_calls[0]["text"], "Hello <b>world</b>");
+        assert!(s_calls[1].get("parse_mode").is_none());
+        assert_eq!(s_calls[1]["text"], "Hello **world**");
+
+        let e_calls = edit_requests.lock().unwrap();
+        assert_eq!(e_calls.len(), 2);
+        assert_eq!(e_calls[0]["parse_mode"], "HTML");
+        assert_eq!(e_calls[0]["text"], "Updated <code>code</code>");
+        assert!(e_calls[1].get("parse_mode").is_none());
+        assert_eq!(e_calls[1]["text"], "Updated `code`");
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn send_message_does_not_duplicate_on_non_parse_403_error() {
+        let attempts: Arc<StdMutex<usize>> = Arc::new(StdMutex::new(0));
+        let a_ref = Arc::clone(&attempts);
+
+        let app = Router::new().route(
+            "/botMOCK_TOKEN/sendMessage",
+            post(move |Json(_body): Json<Value>| {
+                let a_ref = Arc::clone(&a_ref);
+                async move {
+                    *a_ref.lock().unwrap() += 1;
+                    Json(json!({
+                        "ok": false,
+                        "error_code": 403,
+                        "description": "Forbidden: bot was blocked by the user"
+                    }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = TelegramClient::with_base_url(
+            "testbot".to_string(),
+            "MOCK_TOKEN".to_string(),
+            format!("http://{addr}"),
+        )
+        .unwrap();
+
+        let err = client
+            .send_message(12345, "Hello **world**", true, None)
+            .await
+            .expect_err("403 must fail without plain-text retry");
+        assert!(err.to_string().contains("403"));
+        assert_eq!(*attempts.lock().unwrap(), 1);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn send_long_message_delivers_all_chunks_as_valid_html_under_4096() {
+        let requests: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let r_log = Arc::clone(&requests);
+
+        let app = Router::new().route(
+            "/botMOCK_TOKEN/sendMessage",
+            post(move |Json(body): Json<Value>| {
+                let r_log = Arc::clone(&r_log);
+                async move {
+                    r_log.lock().unwrap().push(body.clone());
+                    Json(json!({
+                        "ok": true,
+                        "result": {
+                            "message_id": 88,
+                            "chat": { "id": 12345, "type": "private" },
+                            "text": body.get("text").and_then(|v| v.as_str()).unwrap_or("")
+                        }
+                    }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = TelegramClient::with_base_url(
+            "testbot".to_string(),
+            "MOCK_TOKEN".to_string(),
+            format!("http://{addr}"),
+        )
+        .unwrap();
+
+        let mut msg = String::from("# Report\n\n```rust\n");
+        for i in 0..140 {
+            msg.push_str(&format!("let v_{i}: Result<Vec<String>, Error> = run({i}); // a < b && c > d\n"));
+        }
+        msg.push_str("```\n\n**Done!**");
+
+        client
+            .send_long_message(12345, &msg, None, None)
+            .await
+            .expect("send_long_message should succeed");
+
+        let sent = requests.lock().unwrap();
+        assert!(sent.len() >= 3, "expected >=3 chunks, got {}", sent.len());
+        for (i, req) in sent.iter().enumerate() {
+            assert_eq!(
+                req.get("parse_mode").and_then(|v| v.as_str()),
+                Some("HTML"),
+                "chunk {i} should be sent with parse_mode=HTML"
+            );
+            let txt = req.get("text").and_then(|v| v.as_str()).unwrap();
+            assert!(
+                txt.chars().count() <= TELEGRAM_MAX_MESSAGE_CHARS,
+                "chunk {i} exceeded 4096 chars: {}",
+                txt.chars().count()
+            );
+        }
+        assert!(sent
+            .last()
+            .unwrap()
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .contains("<b>Done!</b>"));
+
+        srv.abort();
+    }
 }

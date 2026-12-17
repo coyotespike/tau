@@ -72,6 +72,14 @@ pub struct HubConfig {
     pub max_warm_processes: usize,
     #[serde(default = "default_idle_ttl")]
     pub process_idle_ttl_secs: u64,
+    #[serde(default = "default_max_background_workers")]
+    pub max_background_workers: usize,
+    #[serde(default)]
+    pub update_repo: Option<String>,
+    #[serde(default)]
+    pub service_name: Option<String>,
+    #[serde(default)]
+    pub codesign_identity: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -116,6 +124,44 @@ pub enum BackendKind {
     HeadlessCli,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgyPermissionMode {
+    Managed,
+    Trusted,
+    Locked,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct AgyPermissionsConfig {
+    #[serde(default)]
+    pub cli_dir_name: Option<String>,
+    #[serde(default)]
+    pub mode: Option<AgyPermissionMode>,
+    #[serde(default)]
+    pub extra_dirs: Vec<String>,
+    #[serde(default)]
+    pub read_paths: Vec<String>,
+    #[serde(default)]
+    pub write_paths: Vec<String>,
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
+    #[serde(default)]
+    pub allowed_commands: Vec<String>,
+    #[serde(default)]
+    pub unsandboxed_commands: Vec<String>,
+    #[serde(default)]
+    pub deny: Vec<String>,
+    #[serde(default)]
+    pub allow_raw: Vec<String>,
+    #[serde(default)]
+    pub ask_raw: Vec<String>,
+    #[serde(default)]
+    pub auto_add_state_dir: Option<bool>,
+    #[serde(default)]
+    pub seed_tau_commands: Option<bool>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct BackendConfig {
     pub kind: BackendKind,
@@ -138,6 +184,8 @@ pub struct BackendConfig {
     pub allowed_origins: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub permissions: Option<AgyPermissionsConfig>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -165,6 +213,8 @@ pub struct ProfileConfig {
     pub allowed_workspace_roots: Vec<String>,
     pub primary_backend: String,
     #[serde(default)]
+    pub worker_backend: Option<String>,
+    #[serde(default)]
     pub fallback_backends: Vec<String>,
     #[serde(default)]
     pub idle_reset_minutes: u64,
@@ -172,8 +222,8 @@ pub struct ProfileConfig {
     pub turn_timeout_secs: u64,
     #[serde(default = "default_approval_policy")]
     pub approval_policy: ApprovalPolicy,
-    #[serde(default = "default_allow_always_mode")]
-    pub approval_allow_always: AllowAlwaysMode,
+    #[serde(default)]
+    pub approval_allow_always: Option<AllowAlwaysMode>,
     #[serde(default = "default_approval_timeout")]
     pub approval_timeout_secs: u64,
     #[serde(default)]
@@ -186,6 +236,41 @@ pub struct ProfileConfig {
     pub run_as_user: Option<String>,
     #[serde(default)]
     pub telegram: Option<TelegramProfileConfig>,
+    #[serde(default)]
+    pub permissions: Option<AgyPermissionsConfig>,
+}
+
+impl ProfileConfig {
+    /// Resolve effective `AllowAlwaysMode` for this profile (optionally considering its backend's
+    /// managed permission mode).
+    ///
+    /// - Locked permission mode (`mode = "locked"`) always forces `AllowAlwaysMode::Hide`.
+    /// - Explicit `approval_allow_always` in `config.toml` is honored otherwise.
+    /// - When omitted, unlocked `telegram_interactive` profiles default to `AllowAlwaysMode::Show`,
+    ///   while `policy_locked = true` or non-interactive profiles default safely to `AllowAlwaysMode::Hide`.
+    pub fn effective_allow_always_mode(&self, backend: Option<&BackendConfig>) -> AllowAlwaysMode {
+        let effective_perm_mode = self
+            .permissions
+            .as_ref()
+            .and_then(|p| p.mode)
+            .or_else(|| {
+                backend
+                    .and_then(|b| b.permissions.as_ref())
+                    .and_then(|p| p.mode)
+            });
+
+        if effective_perm_mode == Some(AgyPermissionMode::Locked) {
+            return AllowAlwaysMode::Hide;
+        }
+        if let Some(explicit) = self.approval_allow_always {
+            return explicit;
+        }
+        if self.approval_policy == ApprovalPolicy::TelegramInteractive && !self.policy_locked {
+            AllowAlwaysMode::Show
+        } else {
+            AllowAlwaysMode::Hide
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -253,6 +338,19 @@ impl ResolvedConfig {
                     b.command
                 );
             }
+            if let Some(ref perms) = b.permissions {
+                if b.kind != BackendKind::Acp {
+                    bail!(
+                        "backend '{}' sets [backends.{}.permissions], which is only supported on ACP backends",
+                        name,
+                        name
+                    );
+                }
+                crate::agy_perms::validate_permissions_config(
+                    &format!("backends.{name}.permissions"),
+                    perms,
+                )?;
+            }
         }
 
         // Validate profiles
@@ -267,6 +365,15 @@ impl ResolvedConfig {
                     name,
                     p.primary_backend
                 );
+            }
+            if let Some(ref wb) = p.worker_backend {
+                if !raw.backends.contains_key(wb) {
+                    bail!(
+                        "profile '{}' references unknown worker_backend '{}'",
+                        name,
+                        wb
+                    );
+                }
             }
             for fb in &p.fallback_backends {
                 if !raw.backends.contains_key(fb) {
@@ -298,6 +405,13 @@ impl ResolvedConfig {
                         user
                     );
                 }
+            }
+
+            if let Some(ref perms) = p.permissions {
+                crate::agy_perms::validate_permissions_config(
+                    &format!("profiles.{name}.permissions"),
+                    perms,
+                )?;
             }
 
             if let Some(ref tg) = p.telegram {
@@ -338,13 +452,15 @@ impl ResolvedConfig {
         }
 
         let allowed_users = raw.security.allowed_telegram_user_ids.iter().copied().collect();
-        Ok(Self {
+        let resolved = Self {
             raw,
             state_db_path,
             allowed_users,
             forbidden_prefixes,
             gateway_secrets,
-        })
+        };
+        crate::agy_perms::validate_resolved_permissions(&resolved)?;
+        Ok(resolved)
     }
 
     pub fn telegram_token(&self, profile_name: &str) -> Result<String> {
@@ -547,6 +663,9 @@ fn default_max_warm() -> usize {
 fn default_idle_ttl() -> u64 {
     1800
 }
+fn default_max_background_workers() -> usize {
+    2
+}
 fn default_http_bind() -> String {
     "127.0.0.1:7780".to_string()
 }
@@ -567,9 +686,6 @@ fn default_turn_timeout() -> u64 {
 }
 fn default_approval_policy() -> ApprovalPolicy {
     ApprovalPolicy::TelegramInteractive
-}
-fn default_allow_always_mode() -> AllowAlwaysMode {
-    AllowAlwaysMode::Hide
 }
 fn default_approval_timeout() -> u64 {
     300

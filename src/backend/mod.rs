@@ -34,6 +34,7 @@ impl RequestId {
 #[derive(Debug, Clone)]
 pub struct SessionHandle {
     pub profile_name: String,
+    pub process_key: String,
     pub backend_id: String,
     pub process_epoch: u64,
     pub vendor_session_id: String,
@@ -47,6 +48,8 @@ pub struct SessionOverrides {
     pub thought_level: Option<String>,
     pub mode: Option<String>,
     pub run_as_user: Option<String>,
+    pub acp_args: Option<Vec<String>>,
+    pub process_key: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -71,7 +74,7 @@ pub struct PermissionOption {
     pub kind: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermissionDecision {
     Selected { option_id: String },
     Cancelled,
@@ -138,6 +141,36 @@ pub enum ControlEvent {
     },
 }
 
+/// Permission request payload delivered asynchronously while an ACP session is `Idle`.
+#[derive(Debug, Clone)]
+pub struct IdlePermissionRequest {
+    pub process_epoch: u64,
+    pub tool_name: String,
+    pub tool_kind: String,
+    pub title: String,
+    pub raw_input: serde_json::Value,
+    pub locations: Vec<PathBuf>,
+    pub options: Vec<PermissionOption>,
+}
+
+/// Unsolicited ACP events arriving on a persistent session while `SessionModeState::Idle`.
+#[derive(Debug, Clone)]
+pub enum AsyncSessionEvent {
+    MessageChunk {
+        session_id: String,
+        text: String,
+    },
+    ToolActivity {
+        session_id: String,
+        label: String,
+    },
+    PermissionRequest {
+        session_id: String,
+        request_id: RequestId,
+        req: IdlePermissionRequest,
+    },
+}
+
 /// Non-blocking per-turn output sink: streaming text goes into a `watch` state cell
 /// (never backpressures the ACP reader), while rare control events go over an unbounded channel.
 pub struct TurnSink {
@@ -186,6 +219,20 @@ pub trait AgentBackend: Send + Sync {
         config_id: &str,
         value: &str,
     ) -> Result<()>;
+
+    /// Close a session (best-effort ACP `session/close`) and tear down ephemeral `::job:` workers.
+    async fn close_session(&self, _session: &SessionHandle) -> Result<()> {
+        Ok(())
+    }
+
+    /// Register (or clear) an observer for unsolicited ACP notifications/permissions while Idle.
+    async fn register_idle_observer(
+        &self,
+        _session: &SessionHandle,
+        _tx: Option<mpsc::UnboundedSender<AsyncSessionEvent>>,
+    ) -> Result<()> {
+        Ok(())
+    }
 
     /// Reap warm idle subprocesses exceeding `idle_ttl_secs` or `max_warm_processes`.
     async fn reap_idle(&self, idle_ttl_secs: u64) -> usize;

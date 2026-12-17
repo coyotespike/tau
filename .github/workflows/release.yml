@@ -1,0 +1,219 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.2.0; defaults to Cargo.toml version)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  preflight:
+    name: Pre-flight checks
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve_tag.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve and validate release tag
+        id: resolve_tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            TAG="${INPUT_TAG}"
+          else
+            PKG_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+            if [[ -z "${PKG_VER}" ]]; then
+              echo "::error::Failed to read version from Cargo.toml"
+              exit 1
+            fi
+            TAG="v${PKG_VER}"
+          fi
+
+          # Validate tag format to match src/update.rs::validate_release_tag
+          if [[ ! "${TAG}" =~ ^v[A-Za-z0-9._+-]+$ ]] || [[ "${TAG}" == *".."* ]]; then
+            echo "::error::Invalid release tag '${TAG}' (expected v<semver> matching [A-Za-z0-9_.-+])"
+            exit 1
+          fi
+
+          PKG_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+          if [[ -n "${PKG_VER}" && "${TAG#v}" != "${PKG_VER}" ]]; then
+            echo "::warning::Release tag '${TAG}' differs from Cargo.toml version '${PKG_VER}'"
+          fi
+
+          echo "Resolved release tag: ${TAG}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Run test suite
+        run: cargo test --locked
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: preflight
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            cross: false
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            cross: false
+          # Cross-compile ARM64 Linux on standard ubuntu-latest so releases work
+          # identically on both public and private repositories (without requiring
+          # paid/restricted ARM64 Linux runners). tau uses rustls-tls and bundled
+          # rusqlite, so gcc-aarch64-linux-gnu + libc6-dev-arm64-cross is sufficient.
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            cross: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux ARM64 cross-compiler
+        if: ${{ matrix.cross }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        env:
+          TARGET: ${{ matrix.target }}
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "${TARGET}"
+          file "target/${TARGET}/release/tau"
+
+      - name: Smoke test native binary
+        if: ${{ !matrix.cross }}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          "./target/${TARGET}/release/tau" --version
+
+      - name: Package release archive
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="tau-${TAG}-${TARGET}.tar.gz"
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "${STAGE}"' EXIT
+
+          mkdir -p dist
+          install -m 0755 "target/${TARGET}/release/tau" "${STAGE}/tau"
+          COPYFILE_DISABLE=1 tar -C "${STAGE}" -czf "dist/${ARCHIVE}" tau
+          tar -tvzf "dist/${ARCHIVE}"
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tau-${{ matrix.target }}
+          path: dist/tau-*.tar.gz
+          if-no-files-found: error
+          retention-days: 5
+
+  release:
+    name: Publish GitHub Release
+    needs:
+      - preflight
+      - build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate and verify SHA-256 checksums
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          cd dist
+          ls -la
+
+          # Generate combined SHA256SUMS and per-file .sha256 manifests
+          # compatible with `tau update` fail-closed SHA-256 verification.
+          sha256sum tau-*.tar.gz > SHA256SUMS
+          for archive in tau-*.tar.gz; do
+            sha256sum "${archive}" > "${archive}.sha256"
+          done
+
+          # Self-verify all manifests before publishing
+          sha256sum -c SHA256SUMS
+          for manifest in tau-*.tar.gz.sha256; do
+            sha256sum -c "${manifest}"
+          done
+
+          cat SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd dist
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" --clobber tau-*.tar.gz tau-*.tar.gz.sha256 SHA256SUMS
+          else
+            ARGS=(--title "tau ${TAG}" --generate-notes)
+            if [[ "${TAG}" == *-* ]]; then
+              ARGS+=(--prerelease)
+            fi
+            if [[ "${GITHUB_REF_TYPE:-}" != "tag" ]]; then
+              ARGS+=(--target "${GITHUB_SHA}")
+            fi
+            gh release create "${TAG}" "${ARGS[@]}" tau-*.tar.gz tau-*.tar.gz.sha256 SHA256SUMS
+          fi

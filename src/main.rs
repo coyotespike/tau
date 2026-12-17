@@ -1,8 +1,8 @@
 //! `tau` CLI entrypoint: `init`, `run`, `check-config`, `usage`, `trigger`, `send`, `send-media`,
-//! `watch`, `board`, `pause`, `resume`, `status`.
+//! `watch`, `board`, `update`, `pause`, `resume`, `status`.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,6 +15,7 @@ use serde_json::json;
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
+use tau::agy_perms::{collect_managed_plans, sync_all_managed_permissions};
 use tau::backend::acp::AcpBackend;
 use tau::backend::headless::HeadlessCliBackend;
 use tau::backend::AgentBackend;
@@ -23,10 +24,13 @@ use tau::config::{expand_tilde, expand_tilde_str, BackendKind, KanbanMode, Resol
 use tau::db::Db;
 use tau::http::{resolve_http_tokens, run_deferred_delivery_loop, serve_http, HttpState};
 use tau::init::{run_init, InitOptions};
+use tau::jobs::JobManager;
 use tau::kanban::KanbanDispatcher;
 use tau::session::ProfileRunner;
 use tau::telegram::TelegramClient;
+use tau::update::{run_update, UpdateOptions, UpdateStatus};
 use tau::usage::{collect_usage_report, format_usage_telegram};
+use tau::usage_card::render_usage_card_png;
 use tau::watch::{render_watch_prompt, run_watch, validate_watch_path, WatchConfig};
 
 #[derive(Debug, Parser)]
@@ -63,6 +67,9 @@ enum Commands {
         /// Emit machine-readable UsageReport JSON
         #[arg(long, default_value_t = false)]
         json: bool,
+        /// Render a 2x Retina PNG usage card and write it to PATH
+        #[arg(long, value_name = "PATH")]
+        png: Option<PathBuf>,
     },
     /// Trigger a profile via localhost HTTP `/trigger` (designed for OS timers + `--gate`)
     Trigger {
@@ -120,6 +127,35 @@ enum Commands {
         suppress_no_reply: bool,
         #[arg(long, default_value_t = false)]
         allow_fresh: bool,
+    },
+    /// Delegate a task to a detached background worker via localhost HTTP `/delegate`
+    Delegate {
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        prompt: String,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        backend: Option<String>,
+        #[arg(long)]
+        chat_id: Option<i64>,
+        #[arg(
+            long,
+            default_value_t = true,
+            default_missing_value = "true",
+            num_args = 0..=1,
+            action = ArgAction::Set
+        )]
+        notify: bool,
+        /// Poll `/jobs/{job_id}` until the background job finishes
+        #[arg(long, default_value_t = false)]
+        wait: bool,
+        #[arg(long)]
+        token_name: Option<String>,
+        /// Optional env var name holding the Bearer token directly
+        #[arg(long)]
+        token_env: Option<String>,
     },
     /// Send a direct Telegram text notification via localhost HTTP `/send-message`
     Send {
@@ -191,6 +227,51 @@ enum Commands {
 
         #[command(subcommand)]
         action: BoardAction,
+    },
+    /// Self-update tau from GitHub Releases, local source, or a prebuilt binary (with atomic swap & rollback)
+    Update {
+        /// GitHub repository (owner/repo) for Releases
+        #[arg(long)]
+        repo: Option<String>,
+        /// Specific release tag to install (defaults to latest release)
+        #[arg(long)]
+        version: Option<String>,
+        /// Build and install from a local tau source directory
+        #[arg(long)]
+        from_source: Option<PathBuf>,
+        /// Install from a local prebuilt binary path
+        #[arg(long)]
+        from_binary: Option<PathBuf>,
+        /// Expected SHA-256 hex digest (optional for --from-binary)
+        #[arg(long)]
+        sha256: Option<String>,
+        /// Destination binary path (defaults to current executable)
+        #[arg(long)]
+        install_path: Option<PathBuf>,
+        /// Override release target triple (e.g. aarch64-apple-darwin, aarch64-unknown-linux-gnu)
+        #[arg(long)]
+        target: Option<String>,
+        /// Check for updates without installing or restarting
+        #[arg(long, default_value_t = false)]
+        check: bool,
+        /// Force reinstall even if already at the target version
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        /// Skip restarting the background LaunchAgent / systemd user service
+        #[arg(long, default_value_t = false)]
+        no_restart: bool,
+        /// Spawn a detached background restart after a 2s delay (safe when invoked by an agent inside tau)
+        #[arg(long, default_value_t = false)]
+        detach_restart: bool,
+        /// Override service name (macOS LaunchAgent label or Linux systemd --user unit)
+        #[arg(long)]
+        service: Option<String>,
+        /// macOS codesign identity (e.g. tau-local) to preserve TCC/Local Network grants across updates
+        #[arg(long)]
+        codesign_identity: Option<String>,
+        /// Skip running `<new-binary> --config <path> check-config` before swapping
+        #[arg(long, default_value_t = false)]
+        skip_config_check: bool,
     },
     /// Pause background dispatch in tau.sqlite
     Pause,
@@ -380,6 +461,7 @@ async fn main() -> Result<()> {
             workspace_dir: workspace,
             telegram_user_id,
             force,
+            gemini_dir: None,
         })?;
 
         println!("Initialized tau!\n");
@@ -420,6 +502,12 @@ async fn main() -> Result<()> {
                 println!("  {}", p.display());
             }
         }
+        if !summary.synced_agy_settings.is_empty() {
+            println!("Synced managed agy permission profiles:");
+            for p in &summary.synced_agy_settings {
+                println!("  {}", p.display());
+            }
+        }
 
         println!("\nNext steps:");
         println!(
@@ -442,6 +530,88 @@ async fn main() -> Result<()> {
     if let Commands::Board { db, action } = cli.command {
         let board_db_path = resolve_board_db_path(db, &cli.config)?;
         return run_board_command(&board_db_path, action);
+    }
+
+    // Handle `tau update` before strict config loading so updates work before `tau init` or during config migrations.
+    if let Commands::Update {
+        repo,
+        version,
+        from_source,
+        from_binary,
+        sha256,
+        install_path,
+        target,
+        check,
+        force,
+        no_restart,
+        detach_restart,
+        service,
+        codesign_identity,
+        skip_config_check,
+    } = cli.command
+    {
+        let opts = UpdateOptions {
+            config_path: cli.config,
+            repo,
+            version,
+            from_source,
+            from_binary,
+            sha256,
+            install_path,
+            target,
+            check,
+            force,
+            no_restart,
+            detach_restart,
+            service,
+            codesign_identity,
+            skip_config_check,
+        };
+        let outcome = run_update(&opts).await?;
+        match outcome.status {
+            UpdateStatus::CheckUpdateAvailable => {
+                println!(
+                    "Update available: {} -> {} (source: {}{})",
+                    outcome.current_version,
+                    outcome.target_version.as_deref().unwrap_or("unknown"),
+                    outcome.source_desc,
+                    outcome
+                        .asset_name
+                        .as_deref()
+                        .map(|a| format!(", asset: {a}"))
+                        .unwrap_or_default()
+                );
+            }
+            UpdateStatus::CheckUpToDate | UpdateStatus::UpToDate => {
+                println!(
+                    "tau is already up to date ({} >= {}, source: {})",
+                    outcome.current_version,
+                    outcome.target_version.as_deref().unwrap_or("unknown"),
+                    outcome.source_desc
+                );
+            }
+            UpdateStatus::Updated => {
+                println!(
+                    "Updated tau: {} -> {} (source: {})",
+                    outcome.current_version,
+                    outcome.target_version.as_deref().unwrap_or("unknown"),
+                    outcome.source_desc
+                );
+                if let Some(ref path) = outcome.install_path {
+                    println!("  installed: {}", path.display());
+                }
+                if let Some(ref backup) = outcome.backup_path {
+                    println!("  backup:    {}", backup.display());
+                }
+                if let Some(ref digest) = outcome.sha256 {
+                    println!("  sha256:    {digest}");
+                }
+                if let Some(ref svc) = outcome.service_action {
+                    println!("  service:   {svc}");
+                }
+            }
+        }
+        return Ok(());
     }
 
     let cfg = ResolvedConfig::load(&cli.config)?;
@@ -468,20 +638,53 @@ async fn main() -> Result<()> {
                 .as_ref()
                 .map(|k| format!("{:?}", k.mode))
                 .unwrap_or_else(|| "Off".to_string());
+            let managed_plans = collect_managed_plans(&cfg, None, None)?;
+            let agy_summary: Vec<String> = managed_plans
+                .iter()
+                .map(|p| {
+                    format!(
+                        "{}/{}:{:?}({})",
+                        p.profile_name, p.backend_id, p.mode, p.cli_dir_name
+                    )
+                })
+                .collect();
             println!(
-                "OK: hub='{}' backends={} enabled_profiles={:?} kanban={} state_db={}",
+                "OK: hub='{}' backends={} enabled_profiles={:?} agy_permissions={:?} kanban={} state_db={}",
                 cfg.raw.hub.name,
                 cfg.raw.backends.len(),
                 enabled_profiles,
+                agy_summary,
                 kanban_mode,
                 cfg.state_db_path.display()
             );
             Ok(())
         }
-        Commands::Usage { json: as_json } => {
+        Commands::Usage { json: as_json, png } => {
             let db = Db::open(&cfg.state_db_path)?;
             let report = collect_usage_report(&cfg, &db).await;
-            if as_json {
+            if let Some(png_path) = png {
+                let report_clone = report.clone();
+                let bytes = tokio::task::spawn_blocking(move || render_usage_card_png(&report_clone))
+                    .await
+                    .context("usage card render task failed")??;
+                if let Some(parent) = png_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        tokio::fs::create_dir_all(parent).await?;
+                    }
+                }
+                tokio::fs::write(&png_path, &bytes)
+                    .await
+                    .with_context(|| format!("failed to write PNG to {}", png_path.display()))?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "Wrote usage card PNG ({} bytes) to {}",
+                        bytes.len(),
+                        png_path.display()
+                    );
+                }
+            } else if as_json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 println!("{}", format_usage_telegram(&report));
@@ -664,6 +867,113 @@ async fn main() -> Result<()> {
 
             println!("{text}");
             Ok(())
+        }
+        Commands::Delegate {
+            profile,
+            prompt,
+            workspace,
+            backend,
+            chat_id,
+            notify,
+            wait,
+            token_name,
+            token_env,
+        } => {
+            let (bind, secret) = if let Some(ref env_key) = token_env {
+                let http_cfg = cfg
+                    .raw
+                    .http
+                    .as_ref()
+                    .filter(|h| h.enabled)
+                    .context("http.enabled is false in config")?;
+                let tok = cfg
+                    .gateway_secrets
+                    .get(env_key)
+                    .cloned()
+                    .or_else(|| std::env::var(env_key).ok())
+                    .filter(|v| !v.is_empty())
+                    .with_context(|| format!("missing token in env/secrets '{env_key}'"))?;
+                (http_cfg.bind.clone(), tok)
+            } else {
+                resolve_delegate_token(&cfg, token_name.as_deref(), &profile)?
+            };
+
+            let workspace_str = match workspace {
+                Some(ref p) if p.to_string_lossy().starts_with('~') => {
+                    Some(expand_tilde(p)?.display().to_string())
+                }
+                Some(ref p) if p.is_relative() => Some(
+                    std::env::current_dir()
+                        .context("failed to read current working directory")?
+                        .join(p)
+                        .display()
+                        .to_string(),
+                ),
+                Some(ref p) => Some(p.display().to_string()),
+                None => None,
+            };
+
+            let client = reqwest::Client::new();
+            let url = format!("http://{bind}/delegate");
+            let body = json!({
+                "profile": profile,
+                "prompt": prompt,
+                "workspace": workspace_str,
+                "backend": backend,
+                "chat_id": chat_id,
+                "notify": notify,
+            });
+            let resp = client
+                .post(&url)
+                .header("Authorization", format!("Bearer {secret}"))
+                .json(&body)
+                .send()
+                .await
+                .with_context(|| format!("failed POST to {url}"))?;
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                bail!("delegate failed ({status}): {text}");
+            }
+
+            if !wait {
+                println!("{text}");
+                return Ok(());
+            }
+
+            let parsed: serde_json::Value = serde_json::from_str(&text)
+                .with_context(|| format!("invalid JSON from /delegate: {text}"))?;
+            let job_id = parsed
+                .get("job_id")
+                .and_then(|v| v.as_str())
+                .context("missing job_id in /delegate response")?
+                .to_string();
+
+            let poll_url = format!("http://{bind}/jobs/{job_id}");
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let poll_resp = client
+                    .get(&poll_url)
+                    .header("Authorization", format!("Bearer {secret}"))
+                    .send()
+                    .await
+                    .with_context(|| format!("failed GET to {poll_url}"))?;
+                let poll_status = poll_resp.status();
+                let poll_text = poll_resp.text().await.unwrap_or_default();
+                if !poll_status.is_success() {
+                    bail!("job poll failed ({poll_status}): {poll_text}");
+                }
+                let job_val: serde_json::Value = serde_json::from_str(&poll_text)
+                    .with_context(|| format!("invalid JSON from /jobs/{job_id}: {poll_text}"))?;
+                let st = job_val
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if matches!(st, "completed" | "failed" | "cancelled" | "timed_out") {
+                    println!("{poll_text}");
+                    return Ok(());
+                }
+            }
         }
         Commands::Send {
             profile,
@@ -863,7 +1173,7 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
-        Commands::Init { .. } | Commands::Board { .. } => unreachable!(),
+        Commands::Init { .. } | Commands::Board { .. } | Commands::Update { .. } => unreachable!(),
         Commands::Run => run_daemon(Arc::new(cfg)).await,
     }
 }
@@ -904,6 +1214,34 @@ fn resolve_scoped_token(
             })
     };
     let (_, secret) = found.context("no matching scoped HTTP token found in config/secrets.env")?;
+    Ok((http_cfg.bind.clone(), secret.clone()))
+}
+
+fn resolve_delegate_token(
+    cfg: &ResolvedConfig,
+    token_name: Option<&str>,
+    profile: &str,
+) -> Result<(String, String)> {
+    let http_cfg = cfg
+        .raw
+        .http
+        .as_ref()
+        .filter(|h| h.enabled)
+        .context("http.enabled is false in config")?;
+    let tokens = resolve_http_tokens(cfg);
+    let found = if let Some(want) = token_name {
+        tokens.iter().find(|(t, _)| t.name == want)
+    } else {
+        tokens.iter().find(|(t, _)| {
+            t.profiles.iter().any(|p| p == profile)
+                && t.targets
+                    .iter()
+                    .any(|allowed| allowed == "delegate" || allowed == "isolated")
+        })
+    };
+    let (_, secret) = found.context(
+        "no matching scoped HTTP token for delegate/isolated target found in config/secrets.env",
+    )?;
     Ok((http_cfg.bind.clone(), secret.clone()))
 }
 
@@ -985,7 +1323,7 @@ fn parse_timestamp_arg(raw: &str) -> Result<i64> {
     bail!("invalid timestamp '{raw}' (expected Unix seconds, RFC3339, or YYYY-MM-DD)")
 }
 
-fn resolve_board_db_path(explicit_db: Option<PathBuf>, config_path: &PathBuf) -> Result<PathBuf> {
+fn resolve_board_db_path(explicit_db: Option<PathBuf>, config_path: &Path) -> Result<PathBuf> {
     if let Some(p) = explicit_db {
         return expand_tilde(&p);
     }
@@ -997,7 +1335,7 @@ fn resolve_board_db_path(explicit_db: Option<PathBuf>, config_path: &PathBuf) ->
     expand_tilde_str("~/.local/state/tau/board.sqlite")
 }
 
-fn run_board_command(board_db_path: &PathBuf, action: BoardAction) -> Result<()> {
+fn run_board_command(board_db_path: &Path, action: BoardAction) -> Result<()> {
     let store = BoardStore::open(board_db_path)?;
 
     match action {
@@ -1381,6 +1719,10 @@ async fn wait_for_shutdown_signal() {
 async fn run_daemon(cfg: Arc<ResolvedConfig>) -> Result<()> {
     let db = Db::open(&cfg.state_db_path)?;
 
+    // Sync isolated managed `agy` permission profiles BEFORE spawning any ACP child processes.
+    sync_all_managed_permissions(&cfg, None)
+        .context("failed to synchronize managed agy permission profiles on startup")?;
+
     // Build all configured backends (ACP + HeadlessCli)
     let mut backend_map: HashMap<String, Arc<dyn AgentBackend>> = HashMap::new();
     for (id, bcfg) in &cfg.raw.backends {
@@ -1424,6 +1766,12 @@ async fn run_daemon(cfg: Arc<ResolvedConfig>) -> Result<()> {
         }
     });
 
+    // Hub-wide bounded detached background worker pool shared by all profiles
+    let job_manager = Arc::new(JobManager::new(
+        db.clone(),
+        cfg.raw.hub.max_background_workers,
+    ));
+
     // Build runners for all enabled profiles (Telegram-interactive + headless webhook/Kanban profiles)
     let mut runners_map: HashMap<String, Arc<ProfileRunner>> = HashMap::new();
     let mut handles = Vec::new();
@@ -1438,13 +1786,14 @@ async fn run_daemon(cfg: Arc<ResolvedConfig>) -> Result<()> {
             None
         };
         let has_telegram = tg.is_some();
-        let runner = ProfileRunner::new(
+        let runner = ProfileRunner::new_with_jobs(
             name.clone(),
             pcfg.clone(),
             Arc::clone(&cfg),
             db.clone(),
             Arc::clone(&backends),
             tg,
+            Arc::clone(&job_manager),
         );
         runners_map.insert(name.clone(), Arc::clone(&runner));
         if has_telegram {
@@ -1575,5 +1924,108 @@ mod tests {
         );
         assert!(!is_past_until_date("2026-12-15", tz, dt).unwrap());
         assert!(is_past_until_date("2026-12-14", tz, dt).unwrap());
+    }
+
+    #[test]
+    fn cli_parses_update_subcommand_flags() {
+        let cli = Cli::try_parse_from([
+            "tau",
+            "--config",
+            "/tmp/custom.toml",
+            "update",
+            "--repo",
+            "owner/tau",
+            "--version",
+            "v0.2.0",
+            "--target",
+            "aarch64-apple-darwin",
+            "--install-path",
+            "/tmp/tau-bin",
+            "--check",
+            "--force",
+            "--no-restart",
+            "--detach-restart",
+            "--service",
+            "com.example.tau",
+            "--codesign-identity",
+            "tau-local",
+            "--skip-config-check",
+        ])
+        .unwrap();
+
+        assert_eq!(cli.config, PathBuf::from("/tmp/custom.toml"));
+        match cli.command {
+            Commands::Update {
+                repo,
+                version,
+                target,
+                install_path,
+                check,
+                force,
+                no_restart,
+                detach_restart,
+                service,
+                codesign_identity,
+                skip_config_check,
+                ..
+            } => {
+                assert_eq!(repo.as_deref(), Some("owner/tau"));
+                assert_eq!(version.as_deref(), Some("v0.2.0"));
+                assert_eq!(target.as_deref(), Some("aarch64-apple-darwin"));
+                assert_eq!(install_path, Some(PathBuf::from("/tmp/tau-bin")));
+                assert!(check);
+                assert!(force);
+                assert!(no_restart);
+                assert!(detach_restart);
+                assert_eq!(service.as_deref(), Some("com.example.tau"));
+                assert_eq!(codesign_identity.as_deref(), Some("tau-local"));
+                assert!(skip_config_check);
+            }
+            other => panic!("expected Update subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_delegate_subcommand_flags() {
+        let cli = Cli::try_parse_from([
+            "tau",
+            "delegate",
+            "--profile",
+            "default",
+            "--prompt",
+            "run full test suite",
+            "--workspace",
+            "/tmp/ws",
+            "--backend",
+            "agy_default",
+            "--notify",
+            "false",
+            "--wait",
+            "--token-env",
+            "TAU_TOKEN",
+        ])
+        .unwrap();
+
+        match cli.command {
+            Commands::Delegate {
+                profile,
+                prompt,
+                workspace,
+                backend,
+                notify,
+                wait,
+                token_env,
+                ..
+            } => {
+                assert_eq!(profile, "default");
+                assert_eq!(prompt, "run full test suite");
+                assert_eq!(workspace, Some(PathBuf::from("/tmp/ws")));
+                assert_eq!(backend.as_deref(), Some("agy_default"));
+                assert!(!notify);
+                assert!(wait);
+                assert_eq!(token_env.as_deref(), Some("TAU_TOKEN"));
+            }
+            other => panic!("expected Delegate subcommand, got {other:?}"),
+        }
     }
 }

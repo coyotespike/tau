@@ -99,7 +99,7 @@ impl AgentBackend for HeadlessCliBackend {
         profile_name: &str,
         workspace: &Path,
         resume_id: Option<&str>,
-        _overrides: &SessionOverrides,
+        overrides: &SessionOverrides,
         _env: &BTreeMap<String, String>,
     ) -> Result<SessionHandle> {
         std::fs::create_dir_all(workspace)?;
@@ -108,8 +108,13 @@ impl AgentBackend for HeadlessCliBackend {
             Some(existing) if !existing.is_empty() => (existing.to_string(), true),
             _ => (format!("pending-{}", uuid::Uuid::new_v4().simple()), false),
         };
+        let process_key = overrides
+            .process_key
+            .clone()
+            .unwrap_or_else(|| profile_name.to_string());
         Ok(SessionHandle {
             profile_name: profile_name.to_string(),
+            process_key,
             backend_id: self.id.clone(),
             process_epoch: epoch,
             vendor_session_id: sid,

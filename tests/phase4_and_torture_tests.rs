@@ -33,7 +33,9 @@ use tau::kanban::{
     BoardCard, KanbanDispatcher,
 };
 use tau::session::{ProfileRunner, TriggerRequest};
-use tau::telegram::build_multipart_media_body;
+use tau::telegram::{
+    build_multipart_media_body, TelegramClient, TgCallbackQuery, TgChat, TgMessage, TgUser,
+};
 use tau::usage::UsageReport;
 
 fn which_python3() -> String {
@@ -70,6 +72,7 @@ fn mock_acp_backend(mode: &str) -> (AcpBackend, BTreeMap<String, String>) {
         daily_turn_budget: None,
         allowed_origins: vec!["telegram".into(), "trigger".into(), "kanban".into()],
         env: env.clone(),
+        permissions: None,
     };
     (AcpBackend::new("mock_acp".into(), cfg, 2), env)
 }
@@ -122,6 +125,7 @@ impl AgentBackend for FaultInjectBackend {
     ) -> Result<SessionHandle> {
         Ok(SessionHandle {
             profile_name: profile_name.to_string(),
+            process_key: profile_name.to_string(),
             backend_id: self.id.clone(),
             process_epoch: 1,
             vendor_session_id: resume_id
@@ -1846,6 +1850,7 @@ impl AgentBackend for NativeBoardWorkerBackend {
     ) -> Result<SessionHandle> {
         Ok(SessionHandle {
             profile_name: profile_name.to_string(),
+            process_key: profile_name.to_string(),
             backend_id: self.id.clone(),
             process_epoch: 1,
             vendor_session_id: resume_id
@@ -2176,4 +2181,883 @@ default_chat_id = 123456789
         vec!["CARD-PARENT", "CARD-CHILD", "CARD-EARLY", "CARD-LATE"],
         "unexpected native dispatch order"
     );
+}
+
+// =========================================================================
+// Permanent Non-Blocking Delegation & Responsive Main Chat Tests
+// =========================================================================
+
+#[derive(Debug, Clone)]
+struct RecordedTgMessage {
+    message_id: i64,
+    text: String,
+    callback_datas: Vec<String>,
+}
+
+struct MockTelegramHarness {
+    client: Arc<TelegramClient>,
+    sent: Arc<std::sync::Mutex<Vec<RecordedTgMessage>>>,
+    edited: Arc<std::sync::Mutex<Vec<(i64, String)>>>,
+    notify: Arc<Notify>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl MockTelegramHarness {
+    async fn start(profile_name: &str) -> Self {
+        use axum::{routing::post, Json, Router};
+        use std::sync::atomic::AtomicI64;
+
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<RecordedTgMessage>::new()));
+        let edited = Arc::new(std::sync::Mutex::new(Vec::<(i64, String)>::new()));
+        let notify = Arc::new(Notify::new());
+        let next_mid = Arc::new(AtomicI64::new(100));
+
+        let sent_send = Arc::clone(&sent);
+        let notify_send = Arc::clone(&notify);
+        let mid_send = Arc::clone(&next_mid);
+
+        let edited_edit = Arc::clone(&edited);
+        let notify_edit = Arc::clone(&notify);
+
+        let app = Router::new()
+            .route(
+                "/botTEST_TOKEN/sendMessage",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let s = Arc::clone(&sent_send);
+                    let n = Arc::clone(&notify_send);
+                    let m = Arc::clone(&mid_send);
+                    async move {
+                        let mid = m.fetch_add(1, Ordering::SeqCst);
+                        let text = body
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let mut cbs = Vec::new();
+                        if let Some(rows) = body
+                            .get("reply_markup")
+                            .and_then(|rm| rm.get("inline_keyboard"))
+                            .and_then(|kb| kb.as_array())
+                        {
+                            for row in rows {
+                                if let Some(btns) = row.as_array() {
+                                    for btn in btns {
+                                        if let Some(cd) =
+                                            btn.get("callback_data").and_then(|v| v.as_str())
+                                        {
+                                            cbs.push(cd.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let chat_id = body.get("chat_id").and_then(|v| v.as_i64()).unwrap_or(123456789);
+                        s.lock().unwrap().push(RecordedTgMessage {
+                            message_id: mid,
+                            text: text.clone(),
+                            callback_datas: cbs,
+                        });
+                        n.notify_waiters();
+                        Json(json!({
+                            "ok": true,
+                            "result": {
+                                "message_id": mid,
+                                "chat": { "id": chat_id, "type": "private" },
+                                "text": text,
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/botTEST_TOKEN/editMessageText",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let e = Arc::clone(&edited_edit);
+                    let n = Arc::clone(&notify_edit);
+                    async move {
+                        let mid = body.get("message_id").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let text = body
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        e.lock().unwrap().push((mid, text));
+                        n.notify_waiters();
+                        Json(json!({ "ok": true, "result": true }))
+                    }
+                }),
+            )
+            .route(
+                "/botTEST_TOKEN/answerCallbackQuery",
+                post(|| async { Json(json!({ "ok": true, "result": true })) }),
+            )
+            .route(
+                "/botTEST_TOKEN/sendChatAction",
+                post(|| async { Json(json!({ "ok": true, "result": true })) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Arc::new(
+            TelegramClient::with_base_url(
+                profile_name.to_string(),
+                "TEST_TOKEN".to_string(),
+                format!("http://{addr}"),
+            )
+            .unwrap(),
+        );
+
+        Self {
+            client,
+            sent,
+            edited,
+            notify,
+            handle,
+        }
+    }
+
+    fn all_texts(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|m| m.text.clone())
+            .collect();
+        out.extend(self.edited.lock().unwrap().iter().map(|(_, t)| t.clone()));
+        out
+    }
+
+    async fn wait_for_text(&self, needle: &str, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let notified = self.notify.notified();
+            if self.all_texts().iter().any(|t| t.contains(needle)) {
+                return;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                panic!(
+                    "timed out waiting for Telegram text containing '{needle}'; saw: {:?}",
+                    self.all_texts()
+                );
+            }
+            let _ = tokio::time::timeout(rem, notified).await;
+        }
+    }
+}
+
+fn make_tg_msg(chat_id: i64, message_id: i64, text: &str) -> TgMessage {
+    TgMessage {
+        message_id,
+        from: Some(TgUser {
+            id: chat_id,
+            username: Some("tester".to_string()),
+        }),
+        chat: TgChat {
+            id: chat_id,
+            chat_type: "private".to_string(),
+        },
+        text: Some(text.to_string()),
+        caption: None,
+        photo: None,
+        document: None,
+        voice: None,
+    }
+}
+
+fn make_tg_callback(chat_id: i64, message_id: i64, cb_id: &str, data: &str) -> TgCallbackQuery {
+    TgCallbackQuery {
+        id: cb_id.to_string(),
+        from: TgUser {
+            id: chat_id,
+            username: Some("tester".to_string()),
+        },
+        message: Some(make_tg_msg(chat_id, message_id, "")),
+        data: Some(data.to_string()),
+    }
+}
+
+fn build_delegation_test_runner(
+    tmp: &TempDir,
+    tg_client: Arc<TelegramClient>,
+    max_warm: usize,
+    turn_timeout_secs: u64,
+) -> (Arc<ProfileRunner>, Arc<dyn AgentBackend>, Db, PathBuf) {
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let db_path = tmp.path().join("tau.sqlite");
+    let db = Db::open(&db_path).unwrap();
+
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/mock_acp_agent.py");
+    let py = which_python3();
+
+    let raw: TauConfig = toml::from_str(&format!(
+        r#"
+[hub]
+name = "test-delegation"
+state_db = "{}"
+max_warm_processes = {}
+max_background_workers = 2
+
+[security]
+allowed_telegram_user_ids = [123456789]
+
+[backends.mock_acp]
+kind = "acp"
+command = "{}"
+args = ["{}"]
+allowed_origins = ["telegram", "trigger", "delegate"]
+
+[profiles.antigravity]
+enabled = true
+workspace = "{}"
+allowed_workspace_roots = ["{}"]
+primary_backend = "mock_acp"
+approval_policy = "telegram_interactive"
+approval_timeout_secs = 15
+turn_timeout_secs = {}
+
+[profiles.antigravity.telegram]
+token_env = "TEST_BOT_TOKEN"
+stream_edits = true
+edit_interval_ms = 1200
+default_chat_id = 123456789
+"#,
+        db_path.display(),
+        max_warm,
+        py,
+        script.display(),
+        ws.display(),
+        tmp.path().display(),
+        turn_timeout_secs,
+    ))
+    .unwrap();
+    let resolved = Arc::new(ResolvedConfig::from_raw(raw).unwrap());
+    let profile_cfg = resolved.raw.profiles["antigravity"].clone();
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        "PATH".into(),
+        "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".into(),
+    );
+    env.insert("MOCK_ACP_MODE".into(), "resume".into());
+    if let Ok(home) = std::env::var("HOME") {
+        env.insert("HOME".into(), home);
+    }
+    let bcfg = BackendConfig {
+        kind: BackendKind::Acp,
+        command: py,
+        args: vec![script.display().to_string()],
+        protocol: None,
+        acp_model: Some("gemini-4-neon".into()),
+        acp_thought_level: Some("high".into()),
+        acp_mode: Some("default".into()),
+        cooldown_secs_on_rate_limit: 60,
+        daily_turn_budget: None,
+        allowed_origins: vec!["telegram".into(), "trigger".into(), "delegate".into()],
+        env,
+        permissions: None,
+    };
+    let acp_arc: Arc<dyn AgentBackend> = Arc::new(AcpBackend::new("mock_acp".into(), bcfg, max_warm));
+    let mut backends: HashMap<String, Arc<dyn AgentBackend>> = HashMap::new();
+    backends.insert("mock_acp".to_string(), Arc::clone(&acp_arc));
+
+    let runner = ProfileRunner::new(
+        "antigravity".to_string(),
+        profile_cfg,
+        resolved,
+        db.clone(),
+        Arc::new(backends),
+        Some(tg_client),
+    );
+    (runner, acp_arc, db, ws)
+}
+
+#[tokio::test]
+async fn concurrent_bg_job_does_not_block_interactive_chat() {
+    let tmp = TempDir::new().unwrap();
+    let tg = MockTelegramHarness::start("antigravity").await;
+    // max_warm_processes = 1 also verifies detached ::job: worker never evicts main interactive process.
+    let (runner, acp, db, ws) = build_delegation_test_runner(&tmp, Arc::clone(&tg.client), 1, 30);
+
+    // 1. Launch slow background job via `/bg` and assert immediate reply (<2s)
+    let started = Instant::now();
+    runner
+        .handle_telegram_message(make_tg_msg(123456789, 1, "/bg TRIGGER_SLOW_TURN"))
+        .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "/bg command must return immediately"
+    );
+    tg.wait_for_text("Background job", Duration::from_secs(3))
+        .await;
+
+    // Extract job_id from DB and wait for it to reach `running`
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let job_id = loop {
+        let jobs = db
+            .list_background_jobs(Some("antigravity".into()), Some(123456789), 10)
+            .await
+            .unwrap();
+        if let Some(j) = jobs.first() {
+            if j.status == "running" {
+                break j.job_id.clone();
+            }
+        }
+        assert!(Instant::now() < deadline, "background job never reached running");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+
+    // 2. Send interactive message WHILE the background job is running — must complete immediately!
+    runner
+        .handle_telegram_message(make_tg_msg(123456789, 2, "fast interactive ping"))
+        .await;
+    tg.wait_for_text("ECHO:fast interactive ping", Duration::from_secs(5))
+        .await;
+
+    // Confirm background job is STILL running concurrently
+    let still_running = db.get_background_job(job_id.clone()).await.unwrap().unwrap();
+    assert_eq!(still_running.status, "running");
+
+    // 3. `/jobs` lists the running job
+    runner
+        .handle_telegram_message(make_tg_msg(123456789, 3, "/jobs"))
+        .await;
+    tg.wait_for_text(&job_id, Duration::from_secs(3)).await;
+
+    // 4. `/cancel <job_id>` aborts the background job cleanly and writes output file
+    runner
+        .handle_telegram_message(make_tg_msg(123456789, 4, &format!("/cancel {job_id}")))
+        .await;
+    let cancel_deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let row = db.get_background_job(job_id.clone()).await.unwrap().unwrap();
+        if row.status == "cancelled" {
+            let rp = row.result_path.expect("cancelled job should record result_path");
+            assert!(Path::new(&rp).exists());
+            assert!(rp.starts_with(&ws.join(".tau-jobs").display().to_string()));
+            break;
+        }
+        assert!(
+            Instant::now() < cancel_deadline,
+            "background job did not reach cancelled state (got {})",
+            row.status
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    acp.shutdown().await;
+    tg.handle.abort();
+}
+
+#[tokio::test]
+async fn isolated_job_timeout_and_cancel_never_kills_interactive_session() {
+    let tmp = TempDir::new().unwrap();
+    let tg = MockTelegramHarness::start("antigravity").await;
+    let (runner, acp, db, _ws) = build_delegation_test_runner(&tmp, Arc::clone(&tg.client), 1, 2);
+
+    // 1. Warm up interactive ACP process and capture its OS PID
+    let pid1_path = tmp.path().join("interactive_pid1.txt");
+    runner
+        .handle_telegram_message(make_tg_msg(
+            123456789,
+            10,
+            &format!("TRIGGER_CHAOS_PID:{}", pid1_path.display()),
+        ))
+        .await;
+    tg.wait_for_text("ECHO_PID_OK", Duration::from_secs(5)).await;
+    let pid1: i32 = std::fs::read_to_string(&pid1_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    // 2. Spawn a slow background job that WILL time out after turn_timeout_secs = 2s
+    runner
+        .handle_telegram_message(make_tg_msg(123456789, 11, "/bg TRIGGER_SLOW_TURN"))
+        .await;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let timed_out_job = loop {
+        let jobs = db
+            .list_background_jobs(Some("antigravity".into()), Some(123456789), 10)
+            .await
+            .unwrap();
+        if let Some(j) = jobs.first() {
+            if j.status == "timed_out" {
+                break j.job_id.clone();
+            }
+        }
+        assert!(Instant::now() < deadline, "background job did not time out");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(timed_out_job.starts_with("job-"));
+
+    // 3. Verify the interactive ACP process is STILL the exact same live OS PID!
+    let pid2_path = tmp.path().join("interactive_pid2.txt");
+    tg.sent.lock().unwrap().clear();
+    tg.edited.lock().unwrap().clear();
+    runner
+        .handle_telegram_message(make_tg_msg(
+            123456789,
+            12,
+            &format!("TRIGGER_CHAOS_PID:{}", pid2_path.display()),
+        ))
+        .await;
+    tg.wait_for_text("ECHO_PID_OK", Duration::from_secs(5)).await;
+    let pid2: i32 = std::fs::read_to_string(&pid2_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        pid1, pid2,
+        "background job timeout/teardown MUST NOT kill or evict the interactive ACP process"
+    );
+
+    acp.shutdown().await;
+
+    // 4. Also verify cancelling a running background job NEVER cancels a concurrent active interactive turn!
+    let tmp2 = TempDir::new().unwrap();
+    let tg2 = MockTelegramHarness::start("antigravity").await;
+    let (runner2, acp2, db2, _ws2) =
+        build_delegation_test_runner(&tmp2, Arc::clone(&tg2.client), 1, 20);
+
+    // Start slow interactive turn
+    runner2
+        .handle_telegram_message(make_tg_msg(123456789, 20, "TRIGGER_SLOW_TURN"))
+        .await;
+    tg2.wait_for_text("SLOW_TURN_STARTED", Duration::from_secs(5))
+        .await;
+
+    // Start slow background job concurrently
+    runner2
+        .handle_telegram_message(make_tg_msg(123456789, 21, "/bg TRIGGER_SLOW_TURN"))
+        .await;
+    let dl2 = Instant::now() + Duration::from_secs(5);
+    let bg_id = loop {
+        let jobs = db2
+            .list_background_jobs(Some("antigravity".into()), Some(123456789), 10)
+            .await
+            .unwrap();
+        if let Some(j) = jobs.first() {
+            if j.status == "running" {
+                break j.job_id.clone();
+            }
+        }
+        assert!(Instant::now() < dl2, "bg job never started");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+
+    // Cancel ONLY the background job -> interactive turn must remain active (NOT cancelled)!
+    runner2
+        .handle_telegram_message(make_tg_msg(123456789, 22, &format!("/cancel {bg_id}")))
+        .await;
+    let dl3 = Instant::now() + Duration::from_secs(5);
+    loop {
+        let row = db2.get_background_job(bg_id.clone()).await.unwrap().unwrap();
+        if row.status == "cancelled" {
+            break;
+        }
+        assert!(Instant::now() < dl3, "bg job did not cancel");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // Confirm `/status` still reports interactive profile as `running`!
+    runner2
+        .handle_telegram_message(make_tg_msg(123456789, 23, "/status"))
+        .await;
+    tg2.wait_for_text("(running)", Duration::from_secs(3)).await;
+
+    // Cleanly cancel the interactive turn now
+    runner2
+        .handle_telegram_message(make_tg_msg(123456789, 24, "/cancel"))
+        .await;
+    tg2.wait_for_text("Cancelled the running turn.", Duration::from_secs(5))
+        .await;
+
+    acp2.shutdown().await;
+    tg.handle.abort();
+    tg2.handle.abort();
+}
+
+#[tokio::test]
+async fn queued_messages_coalesce_and_promote_to_background() {
+    let tmp = TempDir::new().unwrap();
+    let tg = MockTelegramHarness::start("antigravity").await;
+    let (runner, acp, db, _ws) = build_delegation_test_runner(&tmp, Arc::clone(&tg.client), 2, 30);
+
+    // 1. Occupy main interactive chat with a slow turn
+    runner
+        .handle_telegram_message(make_tg_msg(123456789, 1, "TRIGGER_SLOW_TURN"))
+        .await;
+    tg.wait_for_text("SLOW_TURN_STARTED", Duration::from_secs(5))
+        .await;
+
+    // 2. Send two follow-up messages while busy -> must coalesce and send ONLY ONE busy card!
+    runner
+        .handle_telegram_message(make_tg_msg(123456789, 2, "coalesced first part"))
+        .await;
+    tg.wait_for_text("Queued", Duration::from_secs(3)).await;
+
+    runner
+        .handle_telegram_message(make_tg_msg(123456789, 3, "coalesced second part"))
+        .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let busy_cards: Vec<RecordedTgMessage> = tg
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|m| m.callback_datas.iter().any(|c| c == "busy:123456789:bg"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        busy_cards.len(),
+        1,
+        "must emit exactly one actionable busy card while coalescing queued prompts"
+    );
+    assert!(busy_cards[0]
+        .callback_datas
+        .iter()
+        .any(|c| c == "busy:123456789:cancel"));
+
+    // 3. Tap `[🚀 Run in background]` (`busy:123456789:bg`) -> promotes coalesced prompt to background job!
+    runner
+        .handle_callback_query(
+            500,
+            make_tg_callback(123456789, busy_cards[0].message_id, "cb-bg-1", "busy:123456789:bg"),
+        )
+        .await;
+    tg.wait_for_text("Moved to background job", Duration::from_secs(3))
+        .await;
+
+    // Wait for promoted background job to complete and verify it received BOTH coalesced parts!
+    let dl = Instant::now() + Duration::from_secs(8);
+    loop {
+        let jobs = db
+            .list_background_jobs(Some("antigravity".into()), Some(123456789), 10)
+            .await
+            .unwrap();
+        if let Some(j) = jobs.first() {
+            if j.status == "completed" {
+                let rp = j.result_path.as_deref().unwrap();
+                let content = std::fs::read_to_string(rp).unwrap();
+                assert!(
+                    content.contains("coalesced first part\n\ncoalesced second part"),
+                    "promoted job must contain coalesced prompt; got:\n{content}"
+                );
+                break;
+            }
+        }
+        assert!(Instant::now() < dl, "promoted background job did not complete");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // 4. Now queue another message and tap `[🚫 Cancel current & run now]` (`busy:123456789:cancel`)
+    runner
+        .handle_telegram_message(make_tg_msg(123456789, 4, "urgent after cancel"))
+        .await;
+    let cancel_card_mid = {
+        let dl_card = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(m) = tg
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|m| {
+                    m.message_id != busy_cards[0].message_id
+                        && m.callback_datas
+                            .iter()
+                            .any(|c| c == "busy:123456789:cancel")
+                })
+                .cloned()
+            {
+                break m.message_id;
+            }
+            assert!(Instant::now() < dl_card, "second busy card not sent");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    };
+
+    runner
+        .handle_callback_query(
+            501,
+            make_tg_callback(123456789, cancel_card_mid, "cb-cancel-1", "busy:123456789:cancel"),
+        )
+        .await;
+    tg.wait_for_text("urgent after cancel|MODEL=", Duration::from_secs(6))
+        .await;
+
+    // 5. Verify `/steer <msg>` cancels active turn and immediately submits `<msg>`
+    runner
+        .handle_telegram_message(make_tg_msg(123456789, 5, "TRIGGER_SLOW_TURN"))
+        .await;
+    let slow_count_before = tg
+        .all_texts()
+        .iter()
+        .filter(|t| t.contains("SLOW_TURN_STARTED"))
+        .count();
+    let dl_slow = Instant::now() + Duration::from_secs(5);
+    while tg
+        .all_texts()
+        .iter()
+        .filter(|t| t.contains("SLOW_TURN_STARTED"))
+        .count()
+        <= slow_count_before
+    {
+        assert!(Instant::now() < dl_slow, "second slow turn did not start");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    runner
+        .handle_telegram_message(make_tg_msg(123456789, 6, "/steer fresh steered direction"))
+        .await;
+    tg.wait_for_text("ECHO:fresh steered direction", Duration::from_secs(6))
+        .await;
+
+    acp.shutdown().await;
+    tg.handle.abort();
+}
+
+#[tokio::test]
+async fn unsolicited_acp_updates_and_permissions_while_idle() {
+    let tmp = TempDir::new().unwrap();
+    let tg = MockTelegramHarness::start("antigravity").await;
+    let (runner, acp, _db, _ws) = build_delegation_test_runner(&tmp, Arc::clone(&tg.client), 2, 30);
+    // Use fast 120ms quiescence flush for deterministic test speed
+    runner.set_idle_flush_debounce_ms(120);
+
+    // 1. Trigger a turn that finishes immediately, then emits unsolicited update + permission 150ms later while Idle
+    runner
+        .handle_telegram_message(make_tg_msg(123456789, 1, "TRIGGER_UNSOLICITED_AFTER_TURN"))
+        .await;
+
+    // Initial turn completes
+    tg.wait_for_text("INITIAL_TURN_DONE", Duration::from_secs(5))
+        .await;
+
+    // 2. Unsolicited `session/update` arrives while Idle and is flushed to Telegram!
+    tg.wait_for_text("UNSOLICITED_IDLE_UPDATE", Duration::from_secs(5))
+        .await;
+
+    // 3. Unsolicited `session/request_permission` arrives while Idle and renders a Telegram approval card!
+    tg.wait_for_text("Unsolicited idle permission request", Duration::from_secs(5))
+        .await;
+
+    let (perm_msg_id, allow_cb) = {
+        let msgs = tg.sent.lock().unwrap();
+        let card = msgs
+            .iter()
+            .find(|m| m.text.contains("Unsolicited idle permission request"))
+            .expect("missing unsolicited permission card");
+        let allow = card
+            .callback_datas
+            .iter()
+            .find(|cd| cd.ends_with(":0"))
+            .expect("missing allow callback button")
+            .clone();
+        (card.message_id, allow)
+    };
+
+    // 4. Tap Allow on the idle permission card -> mock ACP receives Selected("allow") and emits resolution chunk!
+    runner
+        .handle_callback_query(
+            700,
+            make_tg_callback(123456789, perm_msg_id, "cb-idle-allow", &allow_cb),
+        )
+        .await;
+
+    tg.wait_for_text("IDLE_PERM_RESOLVED=allow", Duration::from_secs(5))
+        .await;
+
+    acp.shutdown().await;
+    tg.handle.abort();
+}
+
+#[tokio::test]
+async fn http_delegate_endpoint_scoping_and_context_bridge() {
+    let tmp = TempDir::new().unwrap();
+    let tg = MockTelegramHarness::start("antigravity").await;
+    let (runner, acp, db, ws) = build_delegation_test_runner(&tmp, Arc::clone(&tg.client), 2, 30);
+
+    let mut runners = HashMap::new();
+    runners.insert("antigravity".to_string(), Arc::clone(&runner));
+
+    let isolated_token = HttpTokenConfig {
+        name: "timers-and-delegate".into(),
+        token_env: "TAU_TOK_ISO".into(),
+        profiles: vec!["antigravity".into()],
+        // Deliberately only lists "isolated" to verify backward compatibility with POST /delegate!
+        targets: vec!["isolated".into()],
+        allow_quiet_hours_override: false,
+        side_effectful: false,
+    };
+    let active_only_token = HttpTokenConfig {
+        name: "active-only".into(),
+        token_env: "TAU_TOK_ACT".into(),
+        profiles: vec!["antigravity".into()],
+        targets: vec!["active_chat".into()],
+        allow_quiet_hours_override: false,
+        side_effectful: false,
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let host_str = format!("127.0.0.1:{}", addr.port());
+
+    let state = HttpState {
+        config: Arc::clone(&runner.config),
+        db: db.clone(),
+        runners: Arc::new(runners),
+        allowed_hosts: vec![host_str.clone()],
+        scoped_tokens: vec![
+            (isolated_token, "sec-iso".into()),
+            (active_only_token, "sec-act".into()),
+        ],
+    };
+    let app = build_router(state, 65_536);
+    let http_srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{host_str}");
+
+    // 1. Missing Bearer -> 401
+    let r = client
+        .post(format!("{base}/delegate"))
+        .json(&json!({ "profile": "antigravity", "prompt": "hi" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 2. Bad Host header -> 403
+    let r = client
+        .post(format!("{base}/delegate"))
+        .header("Host", "evil.example")
+        .header("Authorization", "Bearer sec-iso")
+        .json(&json!({ "profile": "antigravity", "prompt": "hi" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 3. Token scoped only for `active_chat` (neither `delegate` nor `isolated`) -> 403
+    let r = client
+        .post(format!("{base}/delegate"))
+        .header("Authorization", "Bearer sec-act")
+        .json(&json!({ "profile": "antigravity", "prompt": "hi" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 4. Valid `POST /delegate` with `"isolated"` token -> 202 Accepted immediately!
+    let r = client
+        .post(format!("{base}/delegate"))
+        .header("Authorization", "Bearer sec-iso")
+        .json(&json!({
+            "profile": "antigravity",
+            "prompt": "delegated research task",
+            "notify": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::ACCEPTED);
+    let body: serde_json::Value = r.json().await.unwrap();
+    let job_id = body["job_id"].as_str().unwrap().to_string();
+    assert!(job_id.starts_with("job-"));
+    assert!(matches!(
+        body["status"].as_str(),
+        Some("queued") | Some("running")
+    ));
+
+    // 5. Poll `GET /jobs/{job_id}` until completed
+    let dl = Instant::now() + Duration::from_secs(8);
+    let result_path = loop {
+        let poll = client
+            .get(format!("{base}/jobs/{job_id}"))
+            .header("Authorization", "Bearer sec-iso")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(poll.status(), reqwest::StatusCode::OK);
+        let jv: serde_json::Value = poll.json().await.unwrap();
+        if jv["status"].as_str() == Some("completed") {
+            let rp = jv["result_path"].as_str().unwrap().to_string();
+            let file_body = std::fs::read_to_string(&rp).unwrap();
+            assert!(file_body.contains("ECHO:delegated research task"));
+            assert!(rp.starts_with(&ws.join(".tau-jobs").display().to_string()));
+            break rp;
+        }
+        assert!(Instant::now() < dl, "delegated HTTP job did not complete");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+
+    // Confirm `GET /jobs` lists the completed job
+    let list_resp = client
+        .get(format!("{base}/jobs?profile=antigravity"))
+        .header("Authorization", "Bearer sec-iso")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), reqwest::StatusCode::OK);
+    let list_json: serde_json::Value = list_resp.json().await.unwrap();
+    assert!(list_json["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|j| j["job_id"].as_str() == Some(job_id.as_str())));
+
+    // 6. Context bridge: next interactive user turn receives strictly factual user-voice data line ONCE!
+    tg.sent.lock().unwrap().clear();
+    tg.edited.lock().unwrap().clear();
+    runner
+        .handle_telegram_message(make_tg_msg(
+            123456789,
+            90,
+            "what did the background job find?",
+        ))
+        .await;
+    let expected_html = format!(
+        "[Background job {job_id} (completed): \"delegated research task\" -&gt; full output saved at {result_path}]"
+    );
+    let expected_plain = format!(
+        "[Background job {job_id} (completed): \"delegated research task\" -> full output saved at {result_path}]"
+    );
+    tg.wait_for_text("what did the background job find?", Duration::from_secs(6))
+        .await;
+    let texts_turn1 = tg.all_texts().join("\n");
+    assert!(
+        texts_turn1.contains(&expected_html) || texts_turn1.contains(&expected_plain),
+        "interactive turn 1 must include factual context bridge note; saw:\n{texts_turn1}"
+    );
+
+    // Second interactive turn must NOT re-inject the same background job!
+    tg.sent.lock().unwrap().clear();
+    tg.edited.lock().unwrap().clear();
+    runner
+        .handle_telegram_message(make_tg_msg(123456789, 91, "second interactive turn"))
+        .await;
+    tg.wait_for_text("ECHO:second interactive turn", Duration::from_secs(6))
+        .await;
+    let texts_turn2 = tg.all_texts().join("\n");
+    assert!(
+        !texts_turn2.contains(&job_id),
+        "completed background job must be injected to context at most once; saw:\n{texts_turn2}"
+    );
+
+    acp.shutdown().await;
+    http_srv.abort();
+    tg.handle.abort();
 }

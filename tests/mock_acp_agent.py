@@ -5,16 +5,19 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 
 MODE = os.environ.get("MOCK_ACP_MODE", "resume")  # "resume" or "load_only"
 SESSIONS = {}
 NEXT_SID = 1
+SEND_LOCK = threading.Lock()
 
 
 def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
+    with SEND_LOCK:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
 
 
 def read_msg():
@@ -40,7 +43,11 @@ def main():
             assert (caps.get("fs") or {}).get("readTextFile") is False
             assert (caps.get("fs") or {}).get("writeTextFile") is False
             assert caps.get("terminal") is False
-            session_caps = {"load": {}} if MODE == "load_only" else {"resume": {}, "load": {}}
+            session_caps = (
+                {"load": {}, "close": {}}
+                if MODE == "load_only"
+                else {"resume": {}, "load": {}, "close": {}}
+            )
             send({
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -87,9 +94,36 @@ def main():
             SESSIONS.setdefault(sid, {"config": {}, "history": []})["config"][params["configId"]] = params["value"]
             send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": []}})
 
+        elif method == "session/close":
+            sid = params.get("sessionId")
+            SESSIONS.pop(sid, None)
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"closed": True}})
+
+        elif method is None and req_id == "idle-perm-1":
+            # Response to unsolicited post-turn permission request emitted while Idle
+            outcome = (msg.get("result") or {}).get("outcome") or {}
+            chosen = outcome.get("optionId") or outcome.get("outcome", "unknown")
+            sid = SESSIONS.get("_last_unsolicited_sid", "mock-sess-1")
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": f"IDLE_PERM_RESOLVED={chosen}"},
+                    },
+                },
+            })
+
         elif method == "session/prompt":
             sid = params["sessionId"]
             text = (params.get("prompt") or [{}])[0].get("text", "")
+            # Match mock TRIGGER_* directives only against non-context-bridge lines
+            # while still preserving full `text` for the default ECHO response.
+            trigger_text = "\n".join(
+                ln for ln in text.splitlines() if not ln.startswith("[Background job ")
+            )
 
             # Emit an unknown future sessionUpdate variant to verify serde tolerance
             send({
@@ -97,6 +131,79 @@ def main():
                 "method": "session/update",
                 "params": {"sessionId": sid, "update": {"sessionUpdate": "future_widget_update", "foo": 123}},
             })
+
+            if "TRIGGER_SLOW_TURN" in trigger_text:
+                # Signal that the turn is active, then wait until `session/cancel` arrives.
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "SLOW_TURN_STARTED"},
+                        },
+                    },
+                })
+                while True:
+                    next_msg = read_msg()
+                    if next_msg is None:
+                        return
+                    if next_msg.get("method") == "session/cancel":
+                        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled"}})
+                        break
+                continue
+
+            if "TRIGGER_UNSOLICITED_AFTER_TURN" in trigger_text:
+                SESSIONS["_last_unsolicited_sid"] = sid
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "INITIAL_TURN_DONE"},
+                        },
+                    },
+                })
+                send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+
+                def emit_unsolicited(target_sid):
+                    time.sleep(0.15)
+                    send({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": target_sid,
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": "UNSOLICITED_IDLE_UPDATE"},
+                            },
+                        },
+                    })
+                    send({
+                        "jsonrpc": "2.0",
+                        "id": "idle-perm-1",
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": target_sid,
+                            "toolCall": {
+                                "name": "run_command",
+                                "kind": "execute",
+                                "title": "Unsolicited idle permission request",
+                                "rawInput": {"CommandLine": "echo idle-perm"},
+                            },
+                            "options": [
+                                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                                {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+                            ],
+                        },
+                    })
+
+                t = threading.Thread(target=emit_unsolicited, args=(sid,), daemon=True)
+                t.start()
+                continue
 
             if "TRIGGER_BACKPRESSURE_BURST" in text:
                 # Write ~130 KiB to stderr (exceeds 64 KiB OS pipe buffer) to verify continuous stderr drain
@@ -203,6 +310,45 @@ def main():
                     "params": {
                         "sessionId": sid,
                         "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "REJECTED_32601_OK"}},
+                    },
+                })
+                send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+                continue
+
+            if "TRIGGER_PERM_NO_REJECT" in text:
+                send({
+                    "jsonrpc": "2.0",
+                    "id": "no-rej-1",
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": sid,
+                        "toolCall": {
+                            "name": "run_command",
+                            "kind": "execute",
+                            "title": "Permission with only allow option",
+                            "rawInput": {"CommandLine": "echo only-allow"},
+                        },
+                        "options": [
+                            {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                        ],
+                    },
+                })
+                perm_reply = read_msg()
+                assert perm_reply["id"] == "no-rej-1"
+                outcome = (perm_reply.get("result") or {}).get("outcome") or {}
+                if outcome.get("outcome") == "cancelled":
+                    # Mirror Antigravity ACP Server v1.5.32: wait for session/cancel
+                    next_msg = read_msg()
+                    assert next_msg and next_msg.get("method") == "session/cancel"
+                    send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled"}})
+                    continue
+                chosen = outcome.get("optionId", "none")
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"PERM_OUTCOME={chosen}"}},
                     },
                 })
                 send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})

@@ -13,6 +13,11 @@ quiet_hours_end = "05:00"
 # Each warm `agy acp` child uses ~190-235 MiB RSS (measured in Phase 0)
 max_warm_processes = 3
 process_idle_ttl_secs = 1800
+max_background_workers = 2
+# Optional self-update settings (`tau update`):
+# update_repo = "owner/tau"
+# service_name = "com.example.tau"   # defaults to com.<user>.tau on macOS
+# codesign_identity = "tau-local"    # preserves macOS TCC/Local Network grants across updates
 
 [security]
 # Strictly drop all Telegram updates unless chat.type == "private" AND from.id & chat.id are in this list
@@ -39,7 +44,7 @@ allowed_hosts = ["127.0.0.1:7780", "localhost:7780"]
 name = "local-timers"
 token_env = "TAU_TRIGGER_TOKEN_TIMERS"
 profiles = ["antigravity", "advisor"]
-targets = ["active_chat", "isolated"]
+targets = ["active_chat", "isolated", "delegate"]
 allow_quiet_hours_override = false
 
 # --- Backends ---
@@ -57,6 +62,18 @@ allowed_origins = ["telegram", "trigger", "kanban"]
 [backends.agy_neon_high.env]
 PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 LANG = "en_US.UTF-8"
+[backends.agy_neon_high.permissions]
+# Synced to ~/.gemini/antigravity-cli/<cli_dir_name>/settings.json (never touches personal settings.json)
+mode = "managed" # managed | trusted | locked
+auto_add_state_dir = true
+seed_tau_commands = true
+# extra_dirs = ["~/Projects"]
+# read_paths = ["~/Projects"]
+# write_paths = ["~/Projects"]
+# allowed_domains = ["github.com", "docs.rs"]
+# allowed_commands = ["cargo test*", "git status*", "git diff*"]
+# unsandboxed_commands = []
+# deny = ["command(rm -rf /*)"]
 
 [backends.agy_claude_sonnet]
 # First-class 3P Claude bucket inside `agy acp` (keeps full interactive approvals + separate quota bucket!)
@@ -105,14 +122,19 @@ enabled = true
 workspace = "~/tau-workspaces/antigravity"
 allowed_workspace_roots = ["~/tau-workspaces", "~/Projects"]
 primary_backend = "agy_neon_high"
+# worker_backend = "agy_neon_high"         # optional separate backend for /bg & `tau delegate` workers
 fallback_backends = ["agy_claude_sonnet", "claude_pro"]
 idle_reset_minutes = 0
 turn_timeout_secs = 1800
 approval_policy = "telegram_interactive" # telegram_interactive | auto_sandbox | deny_all
-approval_allow_always = "hide"           # hide | downgrade_to_once | show
+approval_allow_always = "show"           # show | downgrade_to_once | hide (unlocked interactive defaults to "show")
 approval_timeout_secs = 300
 policy_locked = false
 env_passthrough = ["HOME", "USER", "TMPDIR"]
+
+[profiles.antigravity.permissions]
+cli_dir_name = "tau-antigravity"
+mode = "managed" # switch to "trusted" to opt into --dangerously-skip-permissions for local dev
 
 [profiles.antigravity.telegram]
 token_env = "TELEGRAM_BOT_TOKEN"
@@ -125,15 +147,20 @@ enabled = false
 workspace = "~/tau-workspaces/advisor"
 allowed_workspace_roots = ["~/tau-workspaces/advisor"]
 primary_backend = "agy_neon_high"
+# worker_backend = "agy_neon_high"         # optional separate backend for /bg & `tau delegate` workers
 fallback_backends = ["agy_claude_sonnet", "claude_pro"]
 idle_reset_minutes = 60
 turn_timeout_secs = 1800
 approval_policy = "telegram_interactive"
-approval_allow_always = "hide"
+approval_allow_always = "show"
 approval_timeout_secs = 300
 policy_locked = false
 secrets_file = "~/.config/tau/advisor.env"
 env_passthrough = ["HOME", "USER", "TMPDIR"]
+
+[profiles.advisor.permissions]
+cli_dir_name = "tau-advisor"
+mode = "managed"
 
 [profiles.advisor.telegram]
 token_env = "ADVISOR_TELEGRAM_BOT_TOKEN"

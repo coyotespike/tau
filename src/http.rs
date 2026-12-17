@@ -1,4 +1,4 @@
-//! Hardened localhost HTTP API (`/trigger`, `/send-message`, `/send-media`, `/usage`, `/health`) with scoped Bearer tokens,
+//! Hardened localhost HTTP API (`/trigger`, `/send-message`, `/send-media`, `/usage`, `/usage.png`, `/health`) with scoped Bearer tokens,
 //! constant-time auth, Host-header DNS-rebinding guard, 64 KiB body cap, quiet hours, and silent-sentinel suppression.
 
 use std::collections::HashMap;
@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{NaiveTime, Timelike};
@@ -22,6 +23,7 @@ use crate::config::{
     check_workspace_not_forbidden, expand_tilde_str, HttpTokenConfig, ResolvedConfig,
 };
 use crate::db::{unix_now, Db};
+use crate::jobs::DelegateRequest;
 use crate::session::{ProfileRunner, TriggerRequest};
 use crate::telegram::MAX_ATTACHMENT_BYTES;
 
@@ -102,6 +104,37 @@ pub struct SendMediaResponse {
     pub detail: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct DelegatePayload {
+    pub profile: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub backend: Option<String>,
+    #[serde(default)]
+    pub chat_id: Option<i64>,
+    #[serde(default = "default_true")]
+    pub notify: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DelegateResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct JobsQuery {
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
 fn default_target() -> String {
     "active_chat".to_string()
 }
@@ -116,7 +149,11 @@ pub fn build_router(state: HttpState, max_body_bytes: usize) -> Router {
     Router::new()
         .route("/health", get(handle_health))
         .route("/usage", get(handle_usage))
+        .route("/usage.png", get(handle_usage_png))
         .route("/trigger", post(handle_trigger))
+        .route("/delegate", post(handle_delegate))
+        .route("/jobs", get(handle_list_jobs))
+        .route("/jobs/{job_id}", get(handle_get_job))
         .route("/send-message", post(handle_send_message))
         .route("/send-media", post(handle_send_media))
         .layer(DefaultBodyLimit::max(max_body_bytes))
@@ -213,6 +250,57 @@ async fn handle_usage(
     let report = crate::usage::collect_usage_report(&state.config, &state.db).await;
     let body = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
     (StatusCode::OK, Json(body))
+}
+
+async fn handle_usage_png(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_host_header(&headers, &state.allowed_hosts) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "invalid Host header" })),
+        )
+            .into_response();
+    }
+    if authenticate_bearer(&headers, &state.scoped_tokens).is_none() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "missing or invalid Bearer token" })),
+        )
+            .into_response();
+    }
+    let report = crate::usage::collect_usage_report(&state.config, &state.db).await;
+    let rendered =
+        tokio::task::spawn_blocking(move || crate::usage_card::render_usage_card_png(&report))
+            .await;
+    match rendered {
+        Ok(Ok(bytes)) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "image/png"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(Err(err)) => {
+            warn!(error = %err, "failed to render /usage.png");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "failed to render usage card" })),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            warn!(error = %err, "usage card render task panicked");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "usage card render task failed" })),
+            )
+                .into_response()
+        }
+    }
 }
 
 async fn handle_trigger(
@@ -392,6 +480,290 @@ async fn handle_trigger(
             output: None,
         }),
     )
+}
+
+async fn handle_delegate(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(payload): Json<DelegatePayload>,
+) -> (StatusCode, Json<DelegateResponse>) {
+    if !check_host_header(&headers, &state.allowed_hosts) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(DelegateResponse {
+                job_id: None,
+                status: "forbidden".into(),
+                detail: Some("invalid Host header".into()),
+            }),
+        );
+    }
+
+    let Some(token_cfg) = authenticate_bearer(&headers, &state.scoped_tokens) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(DelegateResponse {
+                job_id: None,
+                status: "unauthorized".into(),
+                detail: Some("missing or invalid Bearer token".into()),
+            }),
+        );
+    };
+
+    if !token_cfg.profiles.iter().any(|p| p == &payload.profile) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(DelegateResponse {
+                job_id: None,
+                status: "forbidden".into(),
+                detail: Some(format!(
+                    "token '{}' not scoped for profile '{}'",
+                    token_cfg.name, payload.profile
+                )),
+            }),
+        );
+    }
+
+    if !token_cfg
+        .targets
+        .iter()
+        .any(|t| t == "delegate" || t == "isolated")
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(DelegateResponse {
+                job_id: None,
+                status: "forbidden".into(),
+                detail: Some(format!(
+                    "token '{}' not scoped for target 'delegate' or 'isolated'",
+                    token_cfg.name
+                )),
+            }),
+        );
+    }
+
+    if state.db.is_paused().await.unwrap_or(false) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(DelegateResponse {
+                job_id: None,
+                status: "paused".into(),
+                detail: Some("tau hub is paused".into()),
+            }),
+        );
+    }
+
+    if payload.prompt.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(DelegateResponse {
+                job_id: None,
+                status: "bad_request".into(),
+                detail: Some("prompt must not be empty".into()),
+            }),
+        );
+    }
+
+    let Some(runner) = state.runners.get(&payload.profile).cloned() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(DelegateResponse {
+                job_id: None,
+                status: "not_found".into(),
+                detail: Some(format!("profile '{}' is not active", payload.profile)),
+            }),
+        );
+    };
+
+    let chat_id = if let Some(cid) = payload.chat_id {
+        if !state.config.allowed_users.contains(&cid) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(DelegateResponse {
+                    job_id: None,
+                    status: "forbidden".into(),
+                    detail: Some("chat_id is not in allowed_telegram_user_ids".into()),
+                }),
+            );
+        }
+        cid
+    } else {
+        runner
+            .profile_cfg
+            .telegram
+            .as_ref()
+            .and_then(|t| t.default_chat_id)
+            .unwrap_or(0)
+    };
+
+    let validated_workspace = if let Some(ref ws_str) = payload.workspace {
+        match state
+            .config
+            .validate_workspace_switch(&runner.profile_cfg, std::path::Path::new(ws_str))
+        {
+            Ok(canon) => Some(canon),
+            Err(err) => {
+                let code = if err.to_string().contains("outside")
+                    || err.to_string().contains("forbidden")
+                {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                return (
+                    code,
+                    Json(DelegateResponse {
+                        job_id: None,
+                        status: "rejected".into(),
+                        detail: Some(err.to_string()),
+                    }),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(ref bid) = payload.backend {
+        if !runner.backends.contains_key(bid) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(DelegateResponse {
+                    job_id: None,
+                    status: "bad_request".into(),
+                    detail: Some(format!("unknown backend '{bid}'")),
+                }),
+            );
+        }
+    }
+
+    match runner
+        .jobs
+        .submit(DelegateRequest {
+            profile_name: payload.profile,
+            prompt: payload.prompt,
+            attachments: Vec::new(),
+            chat_id,
+            workspace: validated_workspace,
+            backend_override: payload.backend,
+            notify: payload.notify,
+            origin: "delegate".to_string(),
+        })
+        .await
+    {
+        Ok(accepted) => (
+            StatusCode::ACCEPTED,
+            Json(DelegateResponse {
+                job_id: Some(accepted.job_id),
+                status: accepted.status,
+                detail: None,
+            }),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(DelegateResponse {
+                job_id: None,
+                status: "error".into(),
+                detail: Some(err.to_string()),
+            }),
+        ),
+    }
+}
+
+async fn handle_get_job(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    AxumPath(job_id): AxumPath<String>,
+) -> (StatusCode, Json<Value>) {
+    if !check_host_header(&headers, &state.allowed_hosts) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "invalid Host header" })),
+        );
+    }
+    let Some(token_cfg) = authenticate_bearer(&headers, &state.scoped_tokens) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "missing or invalid Bearer token" })),
+        );
+    };
+
+    match state.db.get_background_job(job_id.clone()).await {
+        Ok(Some(job)) => {
+            if !token_cfg.profiles.iter().any(|p| p == &job.profile_name) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "error": format!(
+                            "token '{}' not scoped for profile '{}'",
+                            token_cfg.name, job.profile_name
+                        )
+                    })),
+                );
+            }
+            let body = serde_json::to_value(&job).unwrap_or_else(|_| json!({}));
+            (StatusCode::OK, Json(body))
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("job '{job_id}' not found") })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+async fn handle_list_jobs(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Query(query): Query<JobsQuery>,
+) -> (StatusCode, Json<Value>) {
+    if !check_host_header(&headers, &state.allowed_hosts) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "invalid Host header" })),
+        );
+    }
+    let Some(token_cfg) = authenticate_bearer(&headers, &state.scoped_tokens) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "missing or invalid Bearer token" })),
+        );
+    };
+
+    if let Some(ref prof) = query.profile {
+        if !token_cfg.profiles.iter().any(|p| p == prof) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": format!(
+                        "token '{}' not scoped for profile '{}'",
+                        token_cfg.name, prof
+                    )
+                })),
+            );
+        }
+    }
+
+    let limit = query.limit.unwrap_or(20).clamp(1, 100);
+    match state
+        .db
+        .list_background_jobs(query.profile, None, limit)
+        .await
+    {
+        Ok(rows) => {
+            let scoped: Vec<_> = rows
+                .into_iter()
+                .filter(|r| token_cfg.profiles.iter().any(|p| p == &r.profile_name))
+                .collect();
+            (StatusCode::OK, Json(json!({ "jobs": scoped })))
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        ),
+    }
 }
 
 async fn handle_send_message(
@@ -1189,5 +1561,38 @@ primary_backend = "mock"
         .await;
         assert_eq!(code, StatusCode::OK);
         assert_eq!(dup_resp.status, "duplicate");
+
+        // 10. GET /usage.png enforces Host + Bearer auth and returns valid PNG bytes
+        let resp_bad_host = handle_usage_png(
+            State(Arc::clone(&state)),
+            make_headers("evil.example:8787", Some("Bearer test-secret")),
+        )
+        .await;
+        assert_eq!(resp_bad_host.status(), StatusCode::FORBIDDEN);
+
+        let resp_no_auth = handle_usage_png(
+            State(Arc::clone(&state)),
+            make_headers("127.0.0.1:8787", None),
+        )
+        .await;
+        assert_eq!(resp_no_auth.status(), StatusCode::UNAUTHORIZED);
+
+        let resp_ok = handle_usage_png(
+            State(Arc::clone(&state)),
+            make_headers("127.0.0.1:8787", Some("Bearer test-secret")),
+        )
+        .await;
+        assert_eq!(resp_ok.status(), StatusCode::OK);
+        assert_eq!(
+            resp_ok
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+        let body_bytes = axum::body::to_bytes(resp_ok.into_body(), 10 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(body_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 }

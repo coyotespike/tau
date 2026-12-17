@@ -7,6 +7,7 @@ use std::process::Command;
 use anyhow::{bail, Context, Result};
 use uuid::Uuid;
 
+use crate::agy_perms::sync_all_managed_permissions;
 use crate::config::{ensure_agent_doc_symlinks, expand_tilde, ResolvedConfig};
 
 #[derive(Debug, Clone)]
@@ -15,6 +16,8 @@ pub struct InitOptions {
     pub workspace_dir: PathBuf,
     pub telegram_user_id: Option<i64>,
     pub force: bool,
+    /// Optional override for the `~/.gemini` root used when syncing managed `agy` `settings.json`.
+    pub gemini_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -28,6 +31,7 @@ pub struct InitSummary {
     pub primary_backend: String,
     pub created_files: Vec<PathBuf>,
     pub kept_files: Vec<PathBuf>,
+    pub synced_agy_settings: Vec<PathBuf>,
 }
 
 /// Auto-detect an installed CLI binary via `which` and standard user/Homebrew bin directories.
@@ -118,6 +122,12 @@ allowed_origins = ["telegram", "trigger"]
 [backends.agy_default.env]
 PATH = {child_path_env:?}
 LANG = "en_US.UTF-8"
+[backends.agy_default.permissions]
+# Managed isolated settings under ~/.gemini/antigravity-cli/tau-<profile>/settings.json
+# Personal ~/.gemini/antigravity-cli/settings.json is never modified.
+mode = "managed" # managed | trusted | locked
+auto_add_state_dir = true
+seed_tau_commands = true
 
 "#
         ));
@@ -193,6 +203,11 @@ quiet_hours_start = "23:00"
 quiet_hours_end = "05:00"
 max_warm_processes = 3
 process_idle_ttl_secs = 1800
+max_background_workers = 2
+# Optional self-update settings (`tau update`):
+# update_repo = "owner/tau"
+# service_name = "tau.service"       # macOS LaunchAgent label or Linux systemd --user unit
+# codesign_identity = "tau-local"    # macOS only: preserves TCC/Local Network grants across updates
 
 [security]
 # Strictly drop all Telegram updates unless chat.type == "private" AND from.id & chat.id are in this list
@@ -217,7 +232,7 @@ allowed_hosts = ["127.0.0.1:7780", "localhost:7780"]
 name = "local-timers"
 token_env = "TAU_TRIGGER_TOKEN_LOCAL"
 profiles = ["default"]
-targets = ["active_chat", "isolated"]
+targets = ["active_chat", "isolated", "delegate"]
 allow_quiet_hours_override = false
 
 # --- Backends ---
@@ -229,11 +244,12 @@ enabled = true
 workspace = {workspace_str:?}
 allowed_workspace_roots = [{workspace_root_str:?}]
 primary_backend = {primary_backend:?}
+# worker_backend = "agy_default"          # optional separate backend for /bg & `tau delegate` workers
 fallback_backends = [{fallback_toml}]
 idle_reset_minutes = 0
 turn_timeout_secs = 1800
 approval_policy = "telegram_interactive" # telegram_interactive | auto_sandbox | deny_all
-approval_allow_always = "hide"           # hide | downgrade_to_once | show
+approval_allow_always = "show"           # show | downgrade_to_once | hide (unlocked interactive defaults to "show")
 approval_timeout_secs = 300
 policy_locked = false
 env_passthrough = ["HOME", "USER", "TMPDIR"]
@@ -283,7 +299,8 @@ default_chat_id = {user_id}
         This is your default `tau` agent workspace.\n\n\
         - Keep replies concise and mobile-friendly when responding on Telegram.\n\
         - Before running destructive or external commands, explain the impact clearly.\n\
-        - Store working notes and persistent state inside this workspace directory.\n";
+        - Store working notes and persistent state inside this workspace directory.\n\
+        - For slow or multi-step tasks, offload work with `tau delegate --profile default --prompt \"<task>\"` to keep chat responsive.\n";
 
     let agents_path = workspace_dir.join("AGENTS.md");
     if !agents_path.exists() || opts.force {
@@ -305,8 +322,15 @@ default_chat_id = {user_id}
     }
 
     // Self-check that the generated config passes strict validation
-    ResolvedConfig::load(&config_path)
+    let resolved = ResolvedConfig::load(&config_path)
         .context("internal error: generated config failed validation")?;
+
+    // Sync managed `agy` permission settings.json (isolated via --cli_dir_name; never touches personal settings)
+    let synced_agy_settings =
+        sync_all_managed_permissions(&resolved, opts.gemini_dir.as_deref())?
+            .into_iter()
+            .map(|s| s.settings_path)
+            .collect();
 
     Ok(InitSummary {
         config_path,
@@ -318,6 +342,7 @@ default_chat_id = {user_id}
         primary_backend,
         created_files,
         kept_files,
+        synced_agy_settings,
     })
 }
 

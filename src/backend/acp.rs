@@ -27,8 +27,9 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use tracing::{debug, info, warn};
 
 use crate::backend::{
-    AgentBackend, ControlEvent, PermissionDecision, PermissionOption, PromptInput, RequestId,
-    SessionHandle, SessionOverrides, StopReason, TurnSink, TurnView, UsageStats,
+    AgentBackend, AsyncSessionEvent, ControlEvent, IdlePermissionRequest, PermissionDecision,
+    PermissionOption, PromptInput, RequestId, SessionHandle, SessionOverrides, StopReason,
+    TurnSink, TurnView, UsageStats,
 };
 use crate::config::{expand_tilde_str, BackendConfig};
 
@@ -71,6 +72,8 @@ pub mod wire {
         pub resume: Option<Value>,
         #[serde(default)]
         pub load: Option<Value>,
+        #[serde(default)]
+        pub close: Option<Value>,
     }
 
     #[derive(Debug, Clone, Deserialize)]
@@ -199,10 +202,12 @@ struct AcpProcess {
     next_id: AtomicI64,
     pending_rpcs: Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value>>>>>,
     sessions: Arc<Mutex<HashMap<String, SessionModeState>>>,
+    idle_observers: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<AsyncSessionEvent>>>>,
     stderr_ring: Arc<Mutex<VecDeque<String>>>,
     supports_resume: bool,
     supports_load: bool,
-    last_used: Mutex<Instant>,
+    supports_close: bool,
+    last_used: Arc<Mutex<Instant>>,
     dead: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -282,7 +287,10 @@ impl AcpProcess {
             Arc::new(Mutex::new(HashMap::new()));
         let sessions: Arc<Mutex<HashMap<String, SessionModeState>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let idle_observers: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<AsyncSessionEvent>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let stderr_ring: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let last_used: Arc<Mutex<Instant>> = Arc::new(Mutex::new(Instant::now()));
         let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         // Writer task
@@ -298,6 +306,8 @@ impl AcpProcess {
             stdin_tx.clone(),
             Arc::clone(&pending_rpcs),
             Arc::clone(&sessions),
+            Arc::clone(&idle_observers),
+            Arc::clone(&last_used),
             Arc::clone(&dead),
         ));
 
@@ -309,10 +319,12 @@ impl AcpProcess {
             next_id: AtomicI64::new(1),
             pending_rpcs,
             sessions,
+            idle_observers,
             stderr_ring,
             supports_resume: false,
             supports_load: false,
-            last_used: Mutex::new(Instant::now()),
+            supports_close: false,
+            last_used,
             dead,
         };
 
@@ -338,6 +350,7 @@ impl AcpProcess {
         proc_handle.supports_resume = init.agent_capabilities.session_capabilities.resume.is_some();
         proc_handle.supports_load =
             init.agent_capabilities.load_session || init.agent_capabilities.session_capabilities.load.is_some();
+        proc_handle.supports_close = init.agent_capabilities.session_capabilities.close.is_some();
 
         info!(
             epoch,
@@ -406,8 +419,27 @@ impl AcpProcess {
         if let Some(pid) = self.pid {
             let pgid = Pid::from_raw(pid as i32);
             let _ = killpg(pgid, Signal::SIGTERM);
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut child = self.child.lock().await;
+            let mut reaped = false;
+            while Instant::now() < deadline {
+                if !reaped {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        reaped = true;
+                    }
+                }
+                // Check if any member of the process group (including grandchildren) still exists.
+                if reaped && killpg(pgid, None).is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             let _ = killpg(pgid, Signal::SIGKILL);
+            if !reaped {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+            return;
         }
         let mut child = self.child.lock().await;
         let _ = child.kill().await;
@@ -468,12 +500,15 @@ fn redact_stderr_line(line: &str) -> String {
     line.to_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_stdout_demux(
     epoch: u64,
     stdout: tokio::process::ChildStdout,
     stdin_tx: mpsc::UnboundedSender<String>,
     pending_rpcs: Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value>>>>>,
     sessions: Arc<Mutex<HashMap<String, SessionModeState>>>,
+    idle_observers: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<AsyncSessionEvent>>>>,
+    last_used: Arc<Mutex<Instant>>,
     dead: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let mut reader = BufReader::new(stdout);
@@ -545,44 +580,102 @@ async fn run_stdout_demux(
                     match parsed {
                         Ok(params) => {
                             let mut map = sessions.lock().await;
-                            if let Some(SessionModeState::Active(turn)) = map.get_mut(&params.session_id) {
-                                turn.tool_latched = true;
-                                turn.pending_perm_ids.push(req_id.clone());
-                                let _ = turn.sink.control_tx.send(ControlEvent::ToolActivitySeen);
-                                let _ = turn.sink.control_tx.send(ControlEvent::PermissionRequest {
-                                    process_epoch: epoch,
-                                    request_id: req_id,
-                                    tool_name: params
-                                        .tool_call
-                                        .name
-                                        .unwrap_or_else(|| "tool".to_string()),
-                                    tool_kind: params
-                                        .tool_call
-                                        .kind
-                                        .unwrap_or_else(|| "execute".to_string()),
-                                    title: params
-                                        .tool_call
-                                        .title
-                                        .unwrap_or_else(|| "Tool permission request".to_string()),
-                                    raw_input: params.tool_call.raw_input,
-                                    locations: params
-                                        .tool_call
-                                        .locations
-                                        .into_iter()
-                                        .map(|l| PathBuf::from(l.path))
-                                        .collect(),
-                                    options: params.options,
-                                });
-                            } else {
-                                // No active turn for this session; reply cancelled so agent never hangs.
-                                let reply = json!({
-                                    "jsonrpc": "2.0",
-                                    "id": req_id,
-                                    "result": wire::PermissionOutcomeEnvelope {
-                                        outcome: wire::PermissionOutcome::Cancelled,
+                            match map.get_mut(&params.session_id) {
+                                Some(SessionModeState::Active(turn)) => {
+                                    turn.tool_latched = true;
+                                    turn.pending_perm_ids.push(req_id.clone());
+                                    let _ = turn.sink.control_tx.send(ControlEvent::ToolActivitySeen);
+                                    let _ = turn.sink.control_tx.send(ControlEvent::PermissionRequest {
+                                        process_epoch: epoch,
+                                        request_id: req_id,
+                                        tool_name: params
+                                            .tool_call
+                                            .name
+                                            .unwrap_or_else(|| "tool".to_string()),
+                                        tool_kind: params
+                                            .tool_call
+                                            .kind
+                                            .unwrap_or_else(|| "execute".to_string()),
+                                        title: params
+                                            .tool_call
+                                            .title
+                                            .unwrap_or_else(|| "Tool permission request".to_string()),
+                                        raw_input: params.tool_call.raw_input,
+                                        locations: params
+                                            .tool_call
+                                            .locations
+                                            .into_iter()
+                                            .map(|l| PathBuf::from(l.path))
+                                            .collect(),
+                                        options: params.options,
+                                    });
+                                }
+                                Some(SessionModeState::Idle) => {
+                                    drop(map);
+                                    let obs = idle_observers
+                                        .lock()
+                                        .await
+                                        .get(&params.session_id)
+                                        .cloned();
+                                    let forwarded = if let Some(obs_tx) = obs {
+                                        *last_used.lock().await = Instant::now();
+                                        obs_tx
+                                            .send(AsyncSessionEvent::PermissionRequest {
+                                                session_id: params.session_id.clone(),
+                                                request_id: req_id.clone(),
+                                                req: IdlePermissionRequest {
+                                                    process_epoch: epoch,
+                                                    tool_name: params
+                                                        .tool_call
+                                                        .name
+                                                        .unwrap_or_else(|| "tool".to_string()),
+                                                    tool_kind: params
+                                                        .tool_call
+                                                        .kind
+                                                        .unwrap_or_else(|| "execute".to_string()),
+                                                    title: params
+                                                        .tool_call
+                                                        .title
+                                                        .unwrap_or_else(|| {
+                                                            "Tool permission request".to_string()
+                                                        }),
+                                                    raw_input: params.tool_call.raw_input,
+                                                    locations: params
+                                                        .tool_call
+                                                        .locations
+                                                        .into_iter()
+                                                        .map(|l| PathBuf::from(l.path))
+                                                        .collect(),
+                                                    options: params.options,
+                                                },
+                                            })
+                                            .is_ok()
+                                    } else {
+                                        false
+                                    };
+                                    if !forwarded {
+                                        // No active turn or idle observer; reply cancelled so agent never hangs.
+                                        let reply = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": req_id,
+                                            "result": wire::PermissionOutcomeEnvelope {
+                                                outcome: wire::PermissionOutcome::Cancelled,
+                                            }
+                                        });
+                                        let _ = stdin_tx.send(format!("{}\n", reply));
                                     }
-                                });
-                                let _ = stdin_tx.send(format!("{}\n", reply));
+                                }
+                                Some(SessionModeState::Loading) | None => {
+                                    // No active turn for this session; reply cancelled so agent never hangs.
+                                    let reply = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_id,
+                                        "result": wire::PermissionOutcomeEnvelope {
+                                            outcome: wire::PermissionOutcome::Cancelled,
+                                        }
+                                    });
+                                    let _ = stdin_tx.send(format!("{}\n", reply));
+                                }
                             }
                         }
                         Err(err) => {
@@ -615,7 +708,38 @@ async fn run_stdout_demux(
                     let mut map = sessions.lock().await;
                     match map.get_mut(&upd.session_id) {
                         // Suppress history replay notifications while `session/load` is pending (P0-8).
-                        Some(SessionModeState::Loading) | Some(SessionModeState::Idle) | None => {}
+                        Some(SessionModeState::Loading) | None => {}
+                        Some(SessionModeState::Idle) => {
+                            drop(map);
+                            let obs = idle_observers.lock().await.get(&upd.session_id).cloned();
+                            if let Some(obs_tx) = obs {
+                                match upd.update {
+                                    wire::SessionUpdateKind::AgentMessageChunk { content } => {
+                                        if let Some(chunk) = content.and_then(|c| c.text) {
+                                            if !chunk.is_empty() {
+                                                *last_used.lock().await = Instant::now();
+                                                let _ = obs_tx.send(AsyncSessionEvent::MessageChunk {
+                                                    session_id: upd.session_id,
+                                                    text: chunk,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    wire::SessionUpdateKind::ToolCall { name, title, .. }
+                                    | wire::SessionUpdateKind::ToolCallUpdate { name, title, .. } => {
+                                        *last_used.lock().await = Instant::now();
+                                        let label = title
+                                            .or(name)
+                                            .unwrap_or_else(|| "Running tool".to_string());
+                                        let _ = obs_tx.send(AsyncSessionEvent::ToolActivity {
+                                            session_id: upd.session_id,
+                                            label,
+                                        });
+                                    }
+                                    wire::SessionUpdateKind::Unknown => {}
+                                }
+                            }
+                        }
                         Some(SessionModeState::Active(turn)) => match upd.update {
                             wire::SessionUpdateKind::AgentMessageChunk { content } => {
                                 if let Some(chunk) = content.and_then(|c| c.text) {
@@ -703,7 +827,8 @@ pub struct AcpBackend {
     config: BackendConfig,
     max_warm_processes: usize,
     epoch_counter: AtomicU64,
-    /// Keyed by profile_name so distinct profiles never share an ACP subprocess or env.
+    /// Keyed by `process_key` (defaults to `profile_name`; background jobs use `<profile>::job:<id>`)
+    /// so distinct profiles and detached workers never share or evict each other's ACP subprocess.
     processes: Mutex<HashMap<String, Arc<AcpProcess>>>,
 }
 
@@ -720,60 +845,95 @@ impl AcpBackend {
 
     async fn ensure_process(
         &self,
-        profile_name: &str,
+        process_key: &str,
         workspace: &Path,
         env: &BTreeMap<String, String>,
         run_as_user: Option<&str>,
+        args_override: Option<&[String]>,
     ) -> Result<Arc<AcpProcess>> {
-        let mut map = self.processes.lock().await;
-        if let Some(existing) = map.get(profile_name) {
-            if existing.is_alive() {
-                existing.touch().await;
-                return Ok(Arc::clone(existing));
-            }
-            map.remove(profile_name);
-        }
-
-        // Enforce `max_warm_processes` via LRU eviction
-        if map.len() >= self.max_warm_processes {
-            let mut oldest: Option<(String, Instant)> = None;
-            for (k, proc_ref) in map.iter() {
-                let ts = *proc_ref.last_used.lock().await;
-                if oldest.as_ref().map(|(_, t)| ts < *t).unwrap_or(true) {
-                    oldest = Some((k.clone(), ts));
+        let is_job = process_key.contains("::job:");
+        {
+            let mut map = self.processes.lock().await;
+            if let Some(existing) = map.get(process_key) {
+                if existing.is_alive() {
+                    existing.touch().await;
+                    return Ok(Arc::clone(existing));
                 }
+                map.remove(process_key);
             }
-            if let Some((evict_key, _)) = oldest {
-                if let Some(evicted) = map.remove(&evict_key) {
-                    info!(backend = %self.id, evicted_profile = %evict_key, "evicting LRU warm ACP process");
-                    tokio::spawn(async move {
-                        evicted.kill_process_group().await;
-                    });
+
+            // Enforce `max_warm_processes` via LRU eviction ONLY among non-job warm processes.
+            // Detached `::job:` workers are bounded by JobManager's semaphore and torn down on close,
+            // so they NEVER evict an interactive main-chat ACP process.
+            if !is_job {
+                let warm_count = map.keys().filter(|k| !k.contains("::job:")).count();
+                if warm_count >= self.max_warm_processes {
+                    let mut oldest: Option<(String, Instant)> = None;
+                    for (k, proc_ref) in map.iter() {
+                        if k.contains("::job:") {
+                            continue;
+                        }
+                        let has_active_turn = proc_ref
+                            .sessions
+                            .lock()
+                            .await
+                            .values()
+                            .any(|s| matches!(s, SessionModeState::Active(_)));
+                        if has_active_turn {
+                            continue;
+                        }
+                        let ts = *proc_ref.last_used.lock().await;
+                        if oldest.as_ref().map(|(_, t)| ts < *t).unwrap_or(true) {
+                            oldest = Some((k.clone(), ts));
+                        }
+                    }
+                    if let Some((evict_key, _)) = oldest {
+                        if let Some(evicted) = map.remove(&evict_key) {
+                            info!(backend = %self.id, evicted_key = %evict_key, "evicting LRU warm ACP process");
+                            tokio::spawn(async move {
+                                evicted.kill_process_group().await;
+                            });
+                        }
+                    }
                 }
             }
         }
 
         let epoch = self.epoch_counter.fetch_add(1, Ordering::SeqCst);
         let cmd_path = expand_tilde_str(&self.config.command)?;
+        let effective_args = args_override.unwrap_or(&self.config.args);
         let proc_handle = AcpProcess::spawn(
             epoch,
             &cmd_path,
-            &self.config.args,
+            effective_args,
             workspace,
             env,
             run_as_user,
         )
         .await?;
-        map.insert(profile_name.to_string(), Arc::clone(&proc_handle));
+
+        let mut map = self.processes.lock().await;
+        if let Some(existing) = map.get(process_key) {
+            if existing.is_alive() {
+                existing.touch().await;
+                let keep = Arc::clone(existing);
+                drop(map);
+                tokio::spawn(async move {
+                    proc_handle.kill_process_group().await;
+                });
+                return Ok(keep);
+            }
+        }
+        map.insert(process_key.to_string(), Arc::clone(&proc_handle));
         Ok(proc_handle)
     }
 
-    async fn get_process(&self, profile_name: &str) -> Result<Arc<AcpProcess>> {
+    async fn get_process(&self, process_key: &str) -> Result<Arc<AcpProcess>> {
         let map = self.processes.lock().await;
-        map.get(profile_name)
+        map.get(process_key)
             .filter(|p| p.is_alive())
             .cloned()
-            .ok_or_else(|| anyhow!("no live ACP process for profile '{profile_name}'"))
+            .ok_or_else(|| anyhow!("no live ACP process for key '{process_key}'"))
     }
 
     async fn apply_config_options(
@@ -842,8 +1002,18 @@ impl AgentBackend for AcpBackend {
         overrides: &SessionOverrides,
         env: &BTreeMap<String, String>,
     ) -> Result<SessionHandle> {
+        let process_key = overrides
+            .process_key
+            .clone()
+            .unwrap_or_else(|| profile_name.to_string());
         let proc_handle = self
-            .ensure_process(profile_name, workspace, env, overrides.run_as_user.as_deref())
+            .ensure_process(
+                &process_key,
+                workspace,
+                env,
+                overrides.run_as_user.as_deref(),
+                overrides.acp_args.as_deref(),
+            )
             .await?;
         let cwd_str = workspace.to_string_lossy().to_string();
 
@@ -872,6 +1042,7 @@ impl AgentBackend for AcpBackend {
                         .await;
                     return Ok(SessionHandle {
                         profile_name: profile_name.to_string(),
+                        process_key,
                         backend_id: self.id.clone(),
                         process_epoch: proc_handle.epoch,
                         vendor_session_id: opened.session_id,
@@ -909,6 +1080,7 @@ impl AgentBackend for AcpBackend {
                             .await;
                         return Ok(SessionHandle {
                             profile_name: profile_name.to_string(),
+                            process_key,
                             backend_id: self.id.clone(),
                             process_epoch: proc_handle.epoch,
                             vendor_session_id: opened.session_id,
@@ -947,6 +1119,7 @@ impl AgentBackend for AcpBackend {
 
         Ok(SessionHandle {
             profile_name: profile_name.to_string(),
+            process_key,
             backend_id: self.id.clone(),
             process_epoch: proc_handle.epoch,
             vendor_session_id: opened.session_id,
@@ -961,7 +1134,7 @@ impl AgentBackend for AcpBackend {
         input: PromptInput,
         sink: TurnSink,
     ) -> Result<()> {
-        let proc_handle = self.get_process(&session.profile_name).await?;
+        let proc_handle = self.get_process(&session.process_key).await?;
         if proc_handle.epoch != session.process_epoch {
             bail!("ACP process epoch changed before prompt submission");
         }
@@ -1055,7 +1228,7 @@ impl AgentBackend for AcpBackend {
         request_id: &RequestId,
         decision: PermissionDecision,
     ) -> Result<()> {
-        let proc_handle = self.get_process(&session.profile_name).await?;
+        let proc_handle = self.get_process(&session.process_key).await?;
         if proc_handle.epoch != process_epoch {
             bail!(
                 "stale permission epoch {} (live epoch is {})",
@@ -1087,7 +1260,7 @@ impl AgentBackend for AcpBackend {
     }
 
     async fn cancel(&self, session: &SessionHandle) -> Result<bool> {
-        let proc_handle = match self.get_process(&session.profile_name).await {
+        let proc_handle = match self.get_process(&session.process_key).await {
             Ok(p) if p.epoch == session.process_epoch => p,
             _ => return Ok(false),
         };
@@ -1136,10 +1309,11 @@ impl AgentBackend for AcpBackend {
         warn!(
             backend = %self.id,
             profile = %session.profile_name,
+            process_key = %session.process_key,
             "ACP cancel exceeded 5s; escalating to killpg"
         );
         proc_handle.kill_process_group().await;
-        self.processes.lock().await.remove(&session.profile_name);
+        self.processes.lock().await.remove(&session.process_key);
         Ok(true)
     }
 
@@ -1149,7 +1323,7 @@ impl AgentBackend for AcpBackend {
         config_id: &str,
         value: &str,
     ) -> Result<()> {
-        let proc_handle = self.get_process(&session.profile_name).await?;
+        let proc_handle = self.get_process(&session.process_key).await?;
         proc_handle
             .rpc_call(
                 "session/set_config_option",
@@ -1161,6 +1335,86 @@ impl AgentBackend for AcpBackend {
                 Duration::from_secs(15),
             )
             .await?;
+        Ok(())
+    }
+
+    async fn close_session(&self, session: &SessionHandle) -> Result<()> {
+        let maybe_proc = {
+            let map = self.processes.lock().await;
+            map.get(&session.process_key).cloned()
+        };
+        let Some(proc_handle) = maybe_proc else {
+            return Ok(());
+        };
+        if proc_handle.epoch != session.process_epoch {
+            return Ok(());
+        }
+
+        proc_handle
+            .idle_observers
+            .lock()
+            .await
+            .remove(&session.vendor_session_id);
+        proc_handle
+            .sessions
+            .lock()
+            .await
+            .remove(&session.vendor_session_id);
+
+        if proc_handle.is_alive() && proc_handle.supports_close {
+            let _ = proc_handle
+                .rpc_call(
+                    "session/close",
+                    json!({ "sessionId": session.vendor_session_id }),
+                    Duration::from_secs(3),
+                )
+                .await;
+        }
+
+        // Immediately tear down ephemeral background-job ACP worker processes to keep RSS low.
+        if session.process_key.contains("::job:") {
+            let removed = {
+                let mut map = self.processes.lock().await;
+                if map
+                    .get(&session.process_key)
+                    .map(|p| p.epoch == session.process_epoch)
+                    .unwrap_or(false)
+                {
+                    map.remove(&session.process_key)
+                } else {
+                    None
+                }
+            };
+            if let Some(p) = removed {
+                debug!(
+                    backend = %self.id,
+                    process_key = %session.process_key,
+                    "tearing down ephemeral background job ACP process"
+                );
+                p.kill_process_group().await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn register_idle_observer(
+        &self,
+        session: &SessionHandle,
+        tx: Option<mpsc::UnboundedSender<AsyncSessionEvent>>,
+    ) -> Result<()> {
+        let proc_handle = self.get_process(&session.process_key).await?;
+        if proc_handle.epoch != session.process_epoch {
+            bail!("ACP process epoch changed before registering idle observer");
+        }
+        let mut obs = proc_handle.idle_observers.lock().await;
+        match tx {
+            Some(sender) => {
+                obs.insert(session.vendor_session_id.clone(), sender);
+            }
+            None => {
+                obs.remove(&session.vendor_session_id);
+            }
+        }
         Ok(())
     }
 

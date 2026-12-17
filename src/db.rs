@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
 pub fn unix_now() -> i64 {
@@ -65,6 +66,24 @@ pub struct PermissionAuditEntry {
     pub decision: String,
     pub decided_by: String,
     pub decided_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackgroundJobRow {
+    pub job_id: String,
+    pub profile_name: String,
+    pub chat_id: i64,
+    pub backend_id: String,
+    pub workspace: String,
+    pub prompt_preview: String,
+    pub status: String, // queued | running | completed | failed | cancelled | timed_out
+    pub result_path: Option<String>,
+    pub result_preview: Option<String>,
+    pub delivered_to_chat: bool,
+    pub injected_to_context: bool,
+    pub created_at: i64,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
 }
 
 type DbJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
@@ -625,6 +644,221 @@ impl Db {
         .await
     }
 
+    pub async fn insert_background_job(&self, row: BackgroundJobRow) -> Result<()> {
+        self.exec(move |conn| {
+            conn.execute(
+                "INSERT INTO background_jobs
+                 (job_id, profile_name, chat_id, backend_id, workspace, prompt_preview, status,
+                  result_path, result_preview, delivered_to_chat, injected_to_context,
+                  created_at, started_at, finished_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    row.job_id,
+                    row.profile_name,
+                    row.chat_id,
+                    row.backend_id,
+                    row.workspace,
+                    row.prompt_preview,
+                    row.status,
+                    row.result_path,
+                    row.result_preview,
+                    if row.delivered_to_chat { 1 } else { 0 },
+                    if row.injected_to_context { 1 } else { 0 },
+                    row.created_at,
+                    row.started_at,
+                    row.finished_at,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Transitions a queued job to `running`. Returns `true` if updated (not already terminal).
+    pub async fn mark_background_job_running(
+        &self,
+        job_id: String,
+        started_at: i64,
+    ) -> Result<bool> {
+        self.exec(move |conn| {
+            let changed = conn.execute(
+                "UPDATE background_jobs
+                 SET status = 'running', started_at = COALESCE(started_at, ?2)
+                 WHERE job_id = ?1 AND status IN ('queued', 'running')",
+                params![job_id, started_at],
+            )?;
+            Ok(changed == 1)
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finish_background_job(
+        &self,
+        job_id: String,
+        status: String,
+        result_path: Option<String>,
+        result_preview: Option<String>,
+        delivered_to_chat: bool,
+        finished_at: i64,
+    ) -> Result<()> {
+        self.exec(move |conn| {
+            conn.execute(
+                "UPDATE background_jobs
+                 SET status = ?2,
+                     result_path = COALESCE(?3, result_path),
+                     result_preview = COALESCE(?4, result_preview),
+                     delivered_to_chat = ?5,
+                     finished_at = ?6
+                 WHERE job_id = ?1",
+                params![
+                    job_id,
+                    status,
+                    result_path,
+                    result_preview,
+                    if delivered_to_chat { 1 } else { 0 },
+                    finished_at,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_background_job(&self, job_id: String) -> Result<Option<BackgroundJobRow>> {
+        self.exec(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT job_id, profile_name, chat_id, backend_id, workspace, prompt_preview,
+                            status, result_path, result_preview, delivered_to_chat, injected_to_context,
+                            created_at, started_at, finished_at
+                     FROM background_jobs WHERE job_id = ?1",
+                    params![job_id],
+                    map_background_job_row,
+                )
+                .optional()?;
+            Ok(row)
+        })
+        .await
+    }
+
+    pub async fn list_background_jobs(
+        &self,
+        profile_name: Option<String>,
+        chat_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<BackgroundJobRow>> {
+        let cap = limit.clamp(1, 200) as i64;
+        self.exec(move |conn| {
+            let mut rows = Vec::new();
+            match (profile_name, chat_id) {
+                (Some(p), Some(cid)) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT job_id, profile_name, chat_id, backend_id, workspace, prompt_preview,
+                                status, result_path, result_preview, delivered_to_chat, injected_to_context,
+                                created_at, started_at, finished_at
+                         FROM background_jobs
+                         WHERE profile_name = ?1 AND chat_id = ?2
+                         ORDER BY CASE WHEN status IN ('running', 'queued') THEN 0 ELSE 1 END,
+                                  created_at DESC
+                         LIMIT ?3",
+                    )?;
+                    let mapped = stmt.query_map(params![p, cid, cap], map_background_job_row)?;
+                    for item in mapped {
+                        rows.push(item?);
+                    }
+                }
+                (Some(p), None) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT job_id, profile_name, chat_id, backend_id, workspace, prompt_preview,
+                                status, result_path, result_preview, delivered_to_chat, injected_to_context,
+                                created_at, started_at, finished_at
+                         FROM background_jobs
+                         WHERE profile_name = ?1
+                         ORDER BY CASE WHEN status IN ('running', 'queued') THEN 0 ELSE 1 END,
+                                  created_at DESC
+                         LIMIT ?2",
+                    )?;
+                    let mapped = stmt.query_map(params![p, cap], map_background_job_row)?;
+                    for item in mapped {
+                        rows.push(item?);
+                    }
+                }
+                (None, Some(cid)) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT job_id, profile_name, chat_id, backend_id, workspace, prompt_preview,
+                                status, result_path, result_preview, delivered_to_chat, injected_to_context,
+                                created_at, started_at, finished_at
+                         FROM background_jobs
+                         WHERE chat_id = ?1
+                         ORDER BY CASE WHEN status IN ('running', 'queued') THEN 0 ELSE 1 END,
+                                  created_at DESC
+                         LIMIT ?2",
+                    )?;
+                    let mapped = stmt.query_map(params![cid, cap], map_background_job_row)?;
+                    for item in mapped {
+                        rows.push(item?);
+                    }
+                }
+                (None, None) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT job_id, profile_name, chat_id, backend_id, workspace, prompt_preview,
+                                status, result_path, result_preview, delivered_to_chat, injected_to_context,
+                                created_at, started_at, finished_at
+                         FROM background_jobs
+                         ORDER BY CASE WHEN status IN ('running', 'queued') THEN 0 ELSE 1 END,
+                                  created_at DESC
+                         LIMIT ?1",
+                    )?;
+                    let mapped = stmt.query_map(params![cap], map_background_job_row)?;
+                    for item in mapped {
+                        rows.push(item?);
+                    }
+                }
+            }
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// Atomically returns all finished background jobs for `(profile_name, chat_id)` not yet
+    /// bridged into interactive context, marking `injected_to_context = 1` in the same transaction.
+    pub async fn take_uninjected_completed_jobs(
+        &self,
+        profile_name: String,
+        chat_id: i64,
+    ) -> Result<Vec<BackgroundJobRow>> {
+        self.exec(move |conn| {
+            let tx = conn.transaction()?;
+            let mut stmt = tx.prepare(
+                "SELECT job_id, profile_name, chat_id, backend_id, workspace, prompt_preview,
+                        status, result_path, result_preview, delivered_to_chat, injected_to_context,
+                        created_at, started_at, finished_at
+                 FROM background_jobs
+                 WHERE profile_name = ?1
+                   AND chat_id = ?2
+                   AND injected_to_context = 0
+                   AND status IN ('completed', 'failed', 'cancelled', 'timed_out')
+                 ORDER BY COALESCE(finished_at, created_at) ASC, created_at ASC",
+            )?;
+            let mut rows: Vec<BackgroundJobRow> = stmt
+                .query_map(params![profile_name, chat_id], map_background_job_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+
+            for row in &mut rows {
+                tx.execute(
+                    "UPDATE background_jobs SET injected_to_context = 1 WHERE job_id = ?1",
+                    params![row.job_id],
+                )?;
+                row.injected_to_context = true;
+            }
+            tx.commit()?;
+            Ok(rows)
+        })
+        .await
+    }
+
     /// Periodic janitor pruning expired audit/permission/notification rows (P1-7).
     pub async fn prune_old_rows(&self) -> Result<usize> {
         let now = unix_now();
@@ -642,6 +876,10 @@ impl Db {
             )?;
             total += conn.execute(
                 "DELETE FROM deferred_notifications WHERE delivered_at IS NOT NULL AND delivered_at < ?1",
+                params![cutoff_7d],
+            )?;
+            total += conn.execute(
+                "DELETE FROM background_jobs WHERE finished_at IS NOT NULL AND finished_at < ?1 AND injected_to_context = 1",
                 params![cutoff_7d],
             )?;
             Ok(total)
@@ -762,7 +1000,53 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
             ",
         )?;
     }
+    if version < 3 {
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS background_jobs (
+                job_id TEXT PRIMARY KEY,
+                profile_name TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                backend_id TEXT NOT NULL,
+                workspace TEXT NOT NULL,
+                prompt_preview TEXT NOT NULL,
+                status TEXT NOT NULL,
+                result_path TEXT,
+                result_preview TEXT,
+                delivered_to_chat INTEGER NOT NULL DEFAULT 0,
+                injected_to_context INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                started_at INTEGER,
+                finished_at INTEGER
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_background_jobs_profile_chat_created
+                ON background_jobs (profile_name, chat_id, created_at DESC);
+
+            PRAGMA user_version = 3;
+            ",
+        )?;
+    }
     Ok(())
+}
+
+fn map_background_job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BackgroundJobRow> {
+    Ok(BackgroundJobRow {
+        job_id: r.get(0)?,
+        profile_name: r.get(1)?,
+        chat_id: r.get(2)?,
+        backend_id: r.get(3)?,
+        workspace: r.get(4)?,
+        prompt_preview: r.get(5)?,
+        status: r.get(6)?,
+        result_path: r.get(7)?,
+        result_preview: r.get(8)?,
+        delivered_to_chat: r.get::<_, i64>(9)? != 0,
+        injected_to_context: r.get::<_, i64>(10)? != 0,
+        created_at: r.get(11)?,
+        started_at: r.get(12)?,
+        finished_at: r.get(13)?,
+    })
 }
 
 #[cfg(test)]
@@ -799,5 +1083,81 @@ mod tests {
             db2.get_gate_state("deploy_sha".to_string()).await.unwrap(),
             Some("def456".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn background_jobs_crud_and_atomic_context_take() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("state.db")).unwrap();
+
+        let now = unix_now();
+        db.insert_background_job(BackgroundJobRow {
+            job_id: "job-001".into(),
+            profile_name: "default".into(),
+            chat_id: 10001,
+            backend_id: "agy_default".into(),
+            workspace: "/tmp/ws".into(),
+            prompt_preview: "Run full test suite".into(),
+            status: "queued".into(),
+            result_path: None,
+            result_preview: None,
+            delivered_to_chat: false,
+            injected_to_context: false,
+            created_at: now,
+            started_at: None,
+            finished_at: None,
+        })
+        .await
+        .unwrap();
+
+        assert!(db
+            .mark_background_job_running("job-001".into(), now + 1)
+            .await
+            .unwrap());
+
+        // Still running -> take_uninjected_completed_jobs returns empty
+        let uninjected = db
+            .take_uninjected_completed_jobs("default".into(), 10001)
+            .await
+            .unwrap();
+        assert!(uninjected.is_empty());
+
+        db.finish_background_job(
+            "job-001".into(),
+            "completed".into(),
+            Some("/tmp/ws/.tau-jobs/job-001.md".into()),
+            Some("All tests passed".into()),
+            true,
+            now + 5,
+        )
+        .await
+        .unwrap();
+
+        let fetched = db.get_background_job("job-001".into()).await.unwrap().unwrap();
+        assert_eq!(fetched.status, "completed");
+        assert!(fetched.delivered_to_chat);
+        assert!(!fetched.injected_to_context);
+
+        let listed = db
+            .list_background_jobs(Some("default".into()), Some(10001), 10)
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].job_id, "job-001");
+
+        // Atomic take marks injected_to_context = 1 so a second take returns empty
+        let taken = db
+            .take_uninjected_completed_jobs("default".into(), 10001)
+            .await
+            .unwrap();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].job_id, "job-001");
+        assert!(taken[0].injected_to_context);
+
+        let taken_again = db
+            .take_uninjected_completed_jobs("default".into(), 10001)
+            .await
+            .unwrap();
+        assert!(taken_again.is_empty());
     }
 }

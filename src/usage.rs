@@ -850,6 +850,7 @@ Single Space Provider Weekly Limit Remaining 100% 2026-12-24 00:00 UTC\n";
                 daily_turn_budget: None,
                 allowed_origins: vec!["telegram".to_string()],
                 env: BTreeMap::new(),
+                permissions: None,
             },
         );
 
@@ -863,6 +864,10 @@ Single Space Provider Weekly Limit Remaining 100% 2026-12-24 00:00 UTC\n";
                 quiet_hours_end: "05:00".to_string(),
                 max_warm_processes: 2,
                 process_idle_ttl_secs: 1800,
+                max_background_workers: 2,
+                update_repo: None,
+                service_name: None,
+                codesign_identity: None,
             },
             security: SecurityConfig {
                 allowed_telegram_user_ids: vec![10001],
@@ -905,6 +910,10 @@ Single Space Provider Weekly Limit Remaining 100% 2026-12-24 00:00 UTC\n";
                 quiet_hours_end: "05:00".to_string(),
                 max_warm_processes: 2,
                 process_idle_ttl_secs: 1800,
+                max_background_workers: 2,
+                update_repo: None,
+                service_name: None,
+                codesign_identity: None,
             },
             security: SecurityConfig {
                 allowed_telegram_user_ids: vec![10001],

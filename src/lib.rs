@@ -1,3 +1,4 @@
+pub mod agy_perms;
 pub mod approval;
 pub mod backend;
 pub mod board;
@@ -5,8 +6,12 @@ pub mod config;
 pub mod db;
 pub mod http;
 pub mod init;
+pub mod jobs;
 pub mod kanban;
+pub mod markdown;
 pub mod session;
 pub mod telegram;
+pub mod update;
 pub mod usage;
+pub mod usage_card;
 pub mod watch;
