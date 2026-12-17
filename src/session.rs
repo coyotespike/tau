@@ -23,6 +23,7 @@ use crate::backend::{
     PromptInput, RequestId, SessionHandle, SessionOverrides, StopReason, TurnSink, TurnView,
 };
 use crate::board::{format_board_telegram, BoardStore};
+use crate::chat_update::collect_known_secrets;
 use crate::config::{
     ensure_agent_doc_symlinks, expand_tilde_str, AgyPermissionMode, ApprovalPolicy, BackendConfig,
     BackendKind, ProfileConfig, ResolvedConfig,
@@ -33,7 +34,8 @@ use crate::db::{
 };
 use crate::http::{is_no_reply, quiet_hours_defer_until};
 use crate::jobs::{
-    format_context_bridge_lines, format_jobs_telegram, ActiveJobSummary, DelegateRequest,
+    decode_job_callback_data, format_context_bridge_lines, render_job_peek_telegram,
+    render_jobs_card_telegram, short_job_id, ActiveJobSummary, DelegateRequest, JobCallbackAction,
     JobManager, SteerError,
 };
 use crate::markdown::truncate_streaming_preview;
@@ -1494,7 +1496,7 @@ impl ProfileRunner {
                     • `/workspace [path|default]` — switch working directory (forces `/new`)\n\
                     • `/bg <task>` / `/delegate <task>` — run a task in a detached background worker\n\
                     • `/solveit <task>` — background Sonnet worker, captcha clicks authorized\n\
-                    • `/jobs` — list active and recent background jobs\n\
+                    • `/jobs` — live background jobs card (peek, refresh, cancel)\n\
                     • `/steer [job_id|bg] <msg>` — steer active turn or running background job mid-flight\n\
                     • `/cancel [job_id|all]` — abort active turn, a specific job, or all\n\
                     • `/pause` / `/resume_hub` — pause or resume background dispatch\n\
@@ -1684,9 +1686,14 @@ impl ProfileRunner {
                     .await
                 {
                     Ok(jobs) => {
-                        let text = format_jobs_telegram(&jobs, unix_now());
+                        let progress = self.jobs.snapshot_live_progress().await;
+                        let known_secrets = collect_known_secrets(&self.config);
+                        let (html, rows) =
+                            render_jobs_card_telegram(&jobs, &progress, unix_now(), &known_secrets);
                         let _ = tg
-                            .send_message_in_thread(chat_id, &text, true, None, thread_id)
+                            .send_html_with_keyboard_rows_in_thread(
+                                chat_id, &html, &rows, None, thread_id,
+                            )
                             .await;
                     }
                     Err(err) => {
@@ -3524,6 +3531,94 @@ impl ProfileRunner {
             .await;
     }
 
+    async fn handle_job_callback_query(
+        &self,
+        tg: &TelegramClient,
+        cb_id: &str,
+        chat_id: i64,
+        message_id: i64,
+        action: JobCallbackAction,
+    ) {
+        let known_secrets = collect_known_secrets(&self.config);
+        match action {
+            JobCallbackAction::Refresh | JobCallbackAction::Back => {
+                let toast = if matches!(action, JobCallbackAction::Back) {
+                    "Back to /jobs"
+                } else {
+                    "Refreshed"
+                };
+                tg.answer_callback_query(cb_id, Some(toast)).await;
+                if let Ok(jobs) = self
+                    .jobs
+                    .list_jobs(Some(self.profile_name.clone()), Some(chat_id), 20)
+                    .await
+                {
+                    let progress = self.jobs.snapshot_live_progress().await;
+                    let (html, rows) =
+                        render_jobs_card_telegram(&jobs, &progress, unix_now(), &known_secrets);
+                    let _ = tg
+                        .edit_raw_html_with_keyboard_rows(chat_id, message_id, &html, &rows)
+                        .await;
+                }
+            }
+            JobCallbackAction::Peek(job_id) => {
+                let maybe_job = self.jobs.get_job(&job_id).await.ok().flatten();
+                let Some(job) = maybe_job
+                    .filter(|j| j.profile_name == self.profile_name && j.chat_id == chat_id)
+                else {
+                    tg.answer_callback_query(cb_id, Some("Job not found")).await;
+                    return;
+                };
+                let progress = self.jobs.get_job_live_progress(&job_id).await;
+                tg.answer_callback_query(cb_id, Some("Updated peek")).await;
+                let (html, rows) = render_job_peek_telegram(
+                    &job,
+                    progress.as_ref(),
+                    unix_now(),
+                    &known_secrets,
+                );
+                let _ = tg
+                    .edit_raw_html_with_keyboard_rows(chat_id, message_id, &html, &rows)
+                    .await;
+            }
+            JobCallbackAction::Cancel(job_id) => {
+                let maybe_job = self.jobs.get_job(&job_id).await.ok().flatten();
+                let Some(_job) = maybe_job
+                    .filter(|j| j.profile_name == self.profile_name && j.chat_id == chat_id)
+                else {
+                    tg.answer_callback_query(cb_id, Some("Job not found")).await;
+                    return;
+                };
+                match self.jobs.cancel_job(&job_id).await {
+                    Ok(true) => {
+                        let toast = format!("Cancelling {}", short_job_id(&job_id));
+                        tg.answer_callback_query(cb_id, Some(&toast)).await;
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                    }
+                    Ok(false) => {
+                        tg.answer_callback_query(cb_id, Some("Job already finished"))
+                            .await;
+                    }
+                    Err(_) => {
+                        tg.answer_callback_query(cb_id, Some("Cancel failed")).await;
+                    }
+                }
+                if let Ok(jobs) = self
+                    .jobs
+                    .list_jobs(Some(self.profile_name.clone()), Some(chat_id), 20)
+                    .await
+                {
+                    let progress = self.jobs.snapshot_live_progress().await;
+                    let (html, rows) =
+                        render_jobs_card_telegram(&jobs, &progress, unix_now(), &known_secrets);
+                    let _ = tg
+                        .edit_raw_html_with_keyboard_rows(chat_id, message_id, &html, &rows)
+                        .await;
+                }
+            }
+        }
+    }
+
     /// Handle Telegram inline button callback queries immediately (P1-2: answerCallbackQuery first, then atomic CAS).
     pub async fn handle_callback_query(self: &Arc<Self>, update_id: i64, cb: TgCallbackQuery) {
         let Some(ref tg) = self.tg else {
@@ -3570,6 +3665,12 @@ impl ProfileRunner {
                 action,
             )
             .await;
+            return;
+        }
+
+        if let Some(action) = decode_job_callback_data(data) {
+            self.handle_job_callback_query(tg, &cb.id, chat_id, msg.message_id, action)
+                .await;
             return;
         }
 
@@ -5462,6 +5563,31 @@ impl ProfileRunner {
 
             let (view_tx, view_rx) = watch::channel(TurnView::default());
             let view_rx_watchdog = view_rx.clone();
+            let known_secrets = if opts.job_id.is_some() {
+                collect_known_secrets(&self.config)
+            } else {
+                Vec::new()
+            };
+            let job_progress_handle = opts.job_id.as_ref().map(|jid| {
+                let mut rx = view_rx.clone();
+                let jobs = Arc::clone(&self.jobs);
+                let job_id_owned = jid.clone();
+                let secrets = known_secrets.clone();
+                tokio::spawn(async move {
+                    while rx.changed().await.is_ok() {
+                        let snap = rx.borrow().clone();
+                        if let Some(ref tool) = snap.active_tool {
+                            jobs.record_job_tool_event(&job_id_owned, tool, &secrets)
+                                .await;
+                        } else if !snap.text.trim().is_empty() {
+                            jobs.record_job_assistant_progress(&job_id_owned, &snap.text, &secrets)
+                                .await;
+                        } else {
+                            jobs.record_job_thinking(&job_id_owned).await;
+                        }
+                    }
+                })
+            });
             let (control_tx, mut control_rx) = mpsc::unbounded_channel::<ControlEvent>();
 
             let typing_handle = if opts.send_typing {
@@ -5687,6 +5813,11 @@ impl ProfileRunner {
                             }
                             ControlEvent::ToolLabelObserved { label } => {
                                 tool_seen = true;
+                                if let Some(ref jid) = opts.job_id {
+                                    self.jobs
+                                        .record_job_tool_event(jid, &label, &known_secrets)
+                                        .await;
+                                }
                                 let text_len = view_rx_watchdog.borrow().text.len();
                                 if let Some((rep_label, count)) =
                                     loop_watchdog.observe_tool(&label, text_len)
@@ -5723,6 +5854,17 @@ impl ProfileRunner {
                                 options,
                             } => {
                                 tool_seen = true;
+                                if let Some(ref jid) = opts.job_id {
+                                    let detail = if !title.trim().is_empty() {
+                                        title.as_str()
+                                    } else {
+                                        tool_name.as_str()
+                                    };
+                                    let msg = format!("awaiting approval: {detail}");
+                                    self.jobs
+                                        .record_job_lifecycle_event(jid, &msg, &msg, &known_secrets)
+                                        .await;
+                                }
                                 let text_len = view_rx_watchdog.borrow().text.len();
                                 if let Some((rep_label, count)) = loop_watchdog.observe_approval(
                                     &tool_name,
@@ -5820,6 +5962,9 @@ impl ProfileRunner {
                 h.abort();
             }
             if let Some(h) = stream_handle {
+                h.abort();
+            }
+            if let Some(h) = job_progress_handle {
                 h.abort();
             }
             self.active_turns.lock().await.remove(&opts.turn_key);

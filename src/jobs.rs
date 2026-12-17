@@ -5,7 +5,7 @@
 //! wakes the originating interactive chat with a synthetic turn (default `"orchestrator"` mode) or
 //! posts directly to Telegram (`"direct"` mode / fallback), and reconciles stale jobs across restarts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,17 +13,21 @@ use std::sync::{Arc, RwLock, Weak};
 use std::time::UNIX_EPOCH;
 
 use anyhow::{bail, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify, Semaphore};
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::approval::escape_html;
 use crate::backend::{PromptInput, SessionHandle};
+use crate::chat_update::scrub_secrets;
 use crate::config::JobCompletionMode;
 use crate::db::{unix_now, BackgroundJobRow, Db};
 use crate::self_review::WorkspaceLearningSnapshot;
 use crate::session::{BackgroundJobRunResult, ProfileRunner, TurnKey};
-use crate::telegram::normalize_thread_id;
+use crate::telegram::{
+    normalize_thread_id, InlineButton, TELEGRAM_MAX_CALLBACK_DATA_BYTES, TELEGRAM_MAX_MESSAGE_CHARS,
+};
 
 /// Env var set on every background worker child process so nested `tau update` can exclude
 /// itself from the active-job drain wait.
@@ -31,6 +35,58 @@ pub const JOB_ID_ENV: &str = "TAU_JOB_ID";
 
 /// Maximum excerpt characters included in a synthetic orchestrator wake-up turn.
 pub const MAX_INJECTED_REPORT_EXCERPT_CHARS: usize = 4_000;
+
+/// Maximum number of live progress events kept in memory per active background job.
+pub const MAX_JOB_PROGRESS_EVENTS: usize = 12;
+
+/// One timestamped progress event recorded for an active background job.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JobProgressEvent {
+    pub ts: i64,
+    pub kind: String, // "tool" | "status" | "lifecycle"
+    pub summary: String,
+}
+
+/// Snapshot of live in-memory progress for an active background job.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JobLiveProgress {
+    pub current_activity: Option<String>,
+    #[serde(default)]
+    pub recent_events: Vec<JobProgressEvent>,
+    /// Bounded tail of latest partial assistant output (used by Telegram Peek card).
+    #[serde(skip)]
+    pub output_tail: Option<String>,
+}
+
+/// Additive HTTP/API projection of `BackgroundJobRow` enriched with live progress fields.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JobStatusView {
+    #[serde(flatten)]
+    pub row: BackgroundJobRow,
+    pub current_activity: Option<String>,
+    #[serde(default)]
+    pub recent_events: Vec<JobProgressEvent>,
+}
+
+impl JobStatusView {
+    pub fn from_row_and_progress(
+        row: BackgroundJobRow,
+        progress: Option<JobLiveProgress>,
+    ) -> Self {
+        match progress {
+            Some(p) => Self {
+                row,
+                current_activity: p.current_activity,
+                recent_events: p.recent_events,
+            },
+            None => Self {
+                row,
+                current_activity: None,
+                recent_events: Vec::new(),
+            },
+        }
+    }
+}
 
 /// Returns true if a job status represents a non-terminal (still-active) lifecycle state.
 pub fn is_non_terminal_job_status(status: &str) -> bool {
@@ -121,6 +177,51 @@ struct ActiveJobState {
     cancel_reason: CancelReason,
     created_at: i64,
     started_at: Option<i64>,
+    current_activity: Option<String>,
+    recent_events: VecDeque<JobProgressEvent>,
+    output_tail: Option<String>,
+}
+
+impl ActiveJobState {
+    fn push_event(&mut self, ts: i64, kind: &str, summary: String, coalesce_status: bool) {
+        let trimmed = summary.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(last) = self.recent_events.back_mut() {
+            if last.kind == kind && last.summary == trimmed {
+                last.ts = ts;
+                return;
+            }
+            if coalesce_status
+                && kind == "status"
+                && last.kind == "status"
+                && ((ts - last.ts).abs() <= 3
+                    || trimmed.starts_with(&last.summary)
+                    || last.summary.starts_with(trimmed))
+            {
+                last.ts = ts;
+                last.summary = trimmed.to_string();
+                return;
+            }
+        }
+        if self.recent_events.len() >= MAX_JOB_PROGRESS_EVENTS {
+            self.recent_events.pop_front();
+        }
+        self.recent_events.push_back(JobProgressEvent {
+            ts,
+            kind: kind.to_string(),
+            summary: trimmed.to_string(),
+        });
+    }
+
+    fn snapshot_progress(&self) -> JobLiveProgress {
+        JobLiveProgress {
+            current_activity: self.current_activity.clone(),
+            recent_events: self.recent_events.iter().cloned().collect(),
+            output_tail: self.output_tail.clone(),
+        }
+    }
 }
 
 struct ActiveJobControl {
@@ -226,6 +327,12 @@ impl JobManager {
         };
         let created_at = unix_now();
 
+        let mut initial_events = VecDeque::with_capacity(MAX_JOB_PROGRESS_EVENTS);
+        initial_events.push_back(JobProgressEvent {
+            ts: created_at,
+            kind: "lifecycle".to_string(),
+            summary: "queued".to_string(),
+        });
         let state = Arc::new(Mutex::new(ActiveJobState {
             status: "queued".to_string(),
             queued_prompt: Some(req.prompt),
@@ -234,6 +341,9 @@ impl JobManager {
             cancel_reason: CancelReason::None,
             created_at,
             started_at: None,
+            current_activity: Some("queued".to_string()),
+            recent_events: initial_events,
+            output_tail: None,
         }));
         let interrupt_flag = Arc::new(AtomicBool::new(false));
         let cancel_notify = Arc::new(Notify::new());
@@ -347,6 +457,8 @@ impl JobManager {
                 }
                 st.status = "running".to_string();
                 st.started_at = Some(started_at);
+                st.current_activity = Some("thinking".to_string());
+                st.push_event(started_at, "lifecycle", "started".to_string(), false);
                 let mut text = st.queued_prompt.take().unwrap_or_default();
                 if let Some(extra) = st.pending_steer.take() {
                     if !text.is_empty() {
@@ -443,6 +555,13 @@ impl JobManager {
                                     120,
                                 );
                                 st.prompt_preview = updated_preview.clone();
+                                st.current_activity = Some("thinking".to_string());
+                                st.push_event(
+                                    unix_now(),
+                                    "lifecycle",
+                                    format!("steered: {}", make_prompt_preview(&steer_msg, 64)),
+                                    false,
+                                );
                                 Some((steer_msg, updated_preview))
                             } else {
                                 st.status = "finishing".to_string();
@@ -719,6 +838,13 @@ impl JobManager {
                         }
                     }
                     st.cancel_reason = CancelReason::Steer;
+                    st.current_activity = Some("steering".to_string());
+                    st.push_event(
+                        unix_now(),
+                        "lifecycle",
+                        format!("steering: {}", make_prompt_preview(trimmed, 64)),
+                        false,
+                    );
                     interrupt_flag.store(true, Ordering::SeqCst);
                     should_notify_running = true;
                 }
@@ -820,6 +946,8 @@ impl JobManager {
             }
             st.cancel_reason = CancelReason::UserCancel;
             st.pending_steer = None;
+            st.current_activity = Some("cancelling…".to_string());
+            st.push_event(unix_now(), "lifecycle", "cancelling".to_string(), false);
         }
         interrupt_flag.store(true, Ordering::SeqCst);
         cancel_notify.notify_waiters();
@@ -874,6 +1002,137 @@ impl JobManager {
             Some(row) => Ok(Some(self.reconcile_row_if_gone(row).await)),
             None => Ok(None),
         }
+    }
+
+    /// Record a tool activity event for an active background job (ring buffer + `current_activity`).
+    pub async fn record_job_tool_event(
+        &self,
+        job_id: &str,
+        tool_summary: &str,
+        known_secrets: &[String],
+    ) {
+        let scrubbed = scrub_secrets(tool_summary, known_secrets);
+        let clean = make_prompt_preview(&scrubbed, 80);
+        if clean.is_empty() {
+            return;
+        }
+        let state = {
+            let guard = self.active_jobs.lock().await;
+            guard.get(job_id).map(|c| Arc::clone(&c.state))
+        };
+        if let Some(state) = state {
+            let mut st = state.lock().await;
+            if st.cancel_reason == CancelReason::UserCancel {
+                return;
+            }
+            st.current_activity = Some(clean.clone());
+            st.push_event(unix_now(), "tool", clean, false);
+        }
+    }
+
+    /// Record partial assistant text for an active background job: extracts a 1-line status
+    /// update (coalesced in the ring buffer) and keeps a bounded output tail for Peek.
+    pub async fn record_job_assistant_progress(
+        &self,
+        job_id: &str,
+        partial_text: &str,
+        known_secrets: &[String],
+    ) {
+        let scrubbed = scrub_secrets(partial_text, known_secrets);
+        let status_line = extract_latest_status_line(&scrubbed);
+        let tail = extract_output_tail(&scrubbed, 8, 600);
+        if status_line.is_none() && tail.is_none() {
+            return;
+        }
+        let state = {
+            let guard = self.active_jobs.lock().await;
+            guard.get(job_id).map(|c| Arc::clone(&c.state))
+        };
+        if let Some(state) = state {
+            let mut st = state.lock().await;
+            if st.cancel_reason == CancelReason::UserCancel {
+                return;
+            }
+            if let Some(t) = tail {
+                st.output_tail = Some(t);
+            }
+            if let Some(line) = status_line {
+                st.current_activity = Some(line.clone());
+                st.push_event(unix_now(), "status", line, true);
+            }
+        }
+    }
+
+    /// Mark an active background job's `current_activity` back to `"thinking"` when a tool
+    /// finishes and no assistant text has started streaming yet.
+    pub async fn record_job_thinking(&self, job_id: &str) {
+        let state = {
+            let guard = self.active_jobs.lock().await;
+            guard.get(job_id).map(|c| Arc::clone(&c.state))
+        };
+        if let Some(state) = state {
+            let mut st = state.lock().await;
+            if st.cancel_reason == CancelReason::UserCancel {
+                return;
+            }
+            st.current_activity = Some("thinking".to_string());
+        }
+    }
+
+    /// Record a lifecycle/approval progress event for an active background job.
+    pub async fn record_job_lifecycle_event(
+        &self,
+        job_id: &str,
+        activity: &str,
+        summary: &str,
+        known_secrets: &[String],
+    ) {
+        let act = make_prompt_preview(&scrub_secrets(activity, known_secrets), 80);
+        let sum = make_prompt_preview(&scrub_secrets(summary, known_secrets), 80);
+        let state = {
+            let guard = self.active_jobs.lock().await;
+            guard.get(job_id).map(|c| Arc::clone(&c.state))
+        };
+        if let Some(state) = state {
+            let mut st = state.lock().await;
+            if st.cancel_reason == CancelReason::UserCancel {
+                return;
+            }
+            if !act.is_empty() {
+                st.current_activity = Some(act);
+            }
+            if !sum.is_empty() {
+                st.push_event(unix_now(), "lifecycle", sum, false);
+            }
+        }
+    }
+
+    /// Snapshot live in-memory progress (`current_activity`, `recent_events`, `output_tail`) for
+    /// one active job, or `None` if the job is not currently active in memory.
+    pub async fn get_job_live_progress(&self, job_id: &str) -> Option<JobLiveProgress> {
+        let state = {
+            let guard = self.active_jobs.lock().await;
+            guard.get(job_id).map(|c| Arc::clone(&c.state))
+        }?;
+        let st = state.lock().await;
+        Some(st.snapshot_progress())
+    }
+
+    /// Snapshot live in-memory progress for all currently active jobs.
+    pub async fn snapshot_live_progress(&self) -> HashMap<String, JobLiveProgress> {
+        let entries: Vec<(String, Arc<Mutex<ActiveJobState>>)> = {
+            let guard = self.active_jobs.lock().await;
+            guard
+                .iter()
+                .map(|(id, c)| (id.clone(), Arc::clone(&c.state)))
+                .collect()
+        };
+        let mut out = HashMap::with_capacity(entries.len());
+        for (job_id, state) in entries {
+            let st = state.lock().await;
+            out.insert(job_id, st.snapshot_progress());
+        }
+        out
     }
 
     /// Snapshot all currently live active jobs tracked in memory (for update drain-waiting).
@@ -1416,6 +1675,395 @@ pub fn format_jobs_telegram(jobs: &[BackgroundJobRow], now: i64) -> String {
     lines.join("\n")
 }
 
+/// Extract the latest meaningful single-line assistant status from streaming text.
+pub fn extract_latest_status_line(text: &str) -> Option<String> {
+    for raw_line in text.lines().rev() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("```")
+            || trimmed.starts_with("~~~")
+            || trimmed.chars().all(|c| matches!(c, '-' | '*' | '_' | '=' | '`'))
+        {
+            continue;
+        }
+        let cleaned = trimmed
+            .trim_start_matches(['#', '>', '-', '*', '•'])
+            .trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let preview = make_prompt_preview(cleaned, 76);
+        if !preview.is_empty() {
+            return Some(preview);
+        }
+    }
+    None
+}
+
+/// Extract a compact bounded tail of assistant text for the Telegram Peek card.
+pub fn extract_output_tail(text: &str, max_lines: usize, max_chars: usize) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let start = lines.len().saturating_sub(max_lines.max(1));
+    let joined = lines[start..].join("\n");
+    let total_chars = joined.chars().count();
+    if total_chars <= max_chars {
+        Some(joined)
+    } else {
+        let skip = total_chars.saturating_sub(max_chars.saturating_sub(1));
+        let tail: String = joined.chars().skip(skip).collect();
+        Some(format!("…{}", tail.trim_start()))
+    }
+}
+
+/// Compact mobile-friendly elapsed time (`42s`, `4m`, `1h12m`).
+pub fn format_elapsed_compact(secs: i64) -> String {
+    let s = secs.max(0);
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m", s / 60)
+    } else {
+        let h = s / 3600;
+        let m = (s % 3600) / 60;
+        if m == 0 {
+            format!("{h}h")
+        } else {
+            format!("{h}h{m}m")
+        }
+    }
+}
+
+/// Compact relative age label for a progress event (`now`, `14s`, `3m`, `1h2m`).
+fn format_event_age(age_secs: i64) -> String {
+    let s = age_secs.max(0);
+    if s < 2 {
+        "now".to_string()
+    } else {
+        format_elapsed_compact(s)
+    }
+}
+
+/// Short display ID for inline button labels (e.g. `job-a1b2c3d4` -> `a1b2c3`).
+pub fn short_job_id(job_id: &str) -> String {
+    let core = job_id.strip_prefix("job-").unwrap_or(job_id);
+    core.chars().take(6).collect()
+}
+
+/// Decoded interactive `/jobs` Telegram inline button callback action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobCallbackAction {
+    Refresh,
+    Back,
+    Peek(String),
+    Cancel(String),
+}
+
+pub fn encode_job_refresh_cb() -> String {
+    "job:refresh".to_string()
+}
+
+pub fn encode_job_back_cb() -> String {
+    "job:back".to_string()
+}
+
+pub fn encode_job_peek_cb(job_id: &str) -> Option<String> {
+    if job_id.is_empty() || job_id.contains(':') {
+        return None;
+    }
+    let data = format!("job:peek:{job_id}");
+    (data.len() <= TELEGRAM_MAX_CALLBACK_DATA_BYTES).then_some(data)
+}
+
+pub fn encode_job_cancel_cb(job_id: &str) -> Option<String> {
+    if job_id.is_empty() || job_id.contains(':') {
+        return None;
+    }
+    let data = format!("job:cancel:{job_id}");
+    (data.len() <= TELEGRAM_MAX_CALLBACK_DATA_BYTES).then_some(data)
+}
+
+pub fn decode_job_callback_data(data: &str) -> Option<JobCallbackAction> {
+    if data.len() > TELEGRAM_MAX_CALLBACK_DATA_BYTES {
+        return None;
+    }
+    if data == "job:refresh" {
+        return Some(JobCallbackAction::Refresh);
+    }
+    if data == "job:back" {
+        return Some(JobCallbackAction::Back);
+    }
+    if let Some(id) = data.strip_prefix("job:peek:") {
+        if !id.is_empty() && !id.contains(':') {
+            return Some(JobCallbackAction::Peek(id.to_string()));
+        }
+        return None;
+    }
+    if let Some(id) = data.strip_prefix("job:cancel:") {
+        if !id.is_empty() && !id.contains(':') {
+            return Some(JobCallbackAction::Cancel(id.to_string()));
+        }
+        return None;
+    }
+    None
+}
+
+fn job_status_icon(status: &str) -> &'static str {
+    match status {
+        "running" | "steering" | "finishing" => "🔄",
+        "queued" => "⏳",
+        "completed" => "✅",
+        "cancelled" => "🚫",
+        "timed_out" => "⏱",
+        "interrupted" => "⚠️",
+        _ => "❌",
+    }
+}
+
+fn default_activity_for_status(status: &str) -> &str {
+    match status {
+        "queued" => "queued",
+        "running" => "thinking",
+        "steering" => "steering",
+        "finishing" => "finishing",
+        other => other,
+    }
+}
+
+/// Render the interactive mobile-friendly Telegram `/jobs` live card (HTML + inline keyboard).
+pub fn render_jobs_card_telegram(
+    jobs: &[BackgroundJobRow],
+    progress_map: &HashMap<String, JobLiveProgress>,
+    now: i64,
+    known_secrets: &[String],
+) -> (String, Vec<Vec<InlineButton>>) {
+    let refresh_row = vec![InlineButton {
+        text: "🔄 Refresh".to_string(),
+        callback_data: encode_job_refresh_cb(),
+    }];
+
+    if jobs.is_empty() {
+        return (
+            "No background jobs yet. Start one with <code>/bg &lt;task&gt;</code>.".to_string(),
+            vec![refresh_row],
+        );
+    }
+
+    let mut active = Vec::new();
+    let mut recent = Vec::new();
+    for j in jobs {
+        if is_non_terminal_job_status(&j.status) {
+            active.push(j);
+        } else if recent.len() < 5 {
+            recent.push(j);
+        }
+    }
+
+    let mut lines = Vec::new();
+    let mut rows: Vec<Vec<InlineButton>> = Vec::new();
+
+    if !active.is_empty() {
+        lines.push(format!("<b>Active jobs ({})</b>", active.len()));
+        for j in &active {
+            let icon = job_status_icon(&j.status);
+            let elapsed = format_elapsed_compact((now - j.started_at.unwrap_or(j.created_at)).max(0));
+            let raw_activity = progress_map
+                .get(&j.job_id)
+                .and_then(|p| p.current_activity.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| default_activity_for_status(&j.status));
+            let activity = make_prompt_preview(&scrub_secrets(raw_activity, known_secrets), 52);
+            lines.push(format!(
+                "{icon} <code>{}</code> · {elapsed} · {}",
+                escape_html(&j.job_id),
+                escape_html(&activity)
+            ));
+
+            if rows.len() < 8 {
+                let short = short_job_id(&j.job_id);
+                let mut row = Vec::with_capacity(2);
+                if let Some(cb) = encode_job_peek_cb(&j.job_id) {
+                    row.push(InlineButton {
+                        text: format!("🔍 Peek {short}"),
+                        callback_data: cb,
+                    });
+                }
+                if let Some(cb) = encode_job_cancel_cb(&j.job_id) {
+                    row.push(InlineButton {
+                        text: format!("✖ Cancel {short}"),
+                        callback_data: cb,
+                    });
+                }
+                if !row.is_empty() {
+                    rows.push(row);
+                }
+            }
+        }
+    }
+
+    if !recent.is_empty() {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.push("<b>Recent jobs</b>".to_string());
+        for j in &recent {
+            let icon = job_status_icon(&j.status);
+            let elapsed_secs = match (j.started_at, j.finished_at) {
+                (Some(s), Some(f)) => (f - s).max(0),
+                _ => (j.finished_at.unwrap_or(now) - j.created_at).max(0),
+            };
+            let elapsed = format_elapsed_compact(elapsed_secs);
+            let preview = make_prompt_preview(&scrub_secrets(&j.prompt_preview, known_secrets), 48);
+            lines.push(format!(
+                "{icon} <code>{}</code> · {elapsed} · {}",
+                escape_html(&j.job_id),
+                escape_html(&preview)
+            ));
+        }
+    }
+
+    rows.push(refresh_row);
+    let mut html = lines.join("\n");
+    if html.chars().count() > TELEGRAM_MAX_MESSAGE_CHARS {
+        html = html
+            .chars()
+            .take(TELEGRAM_MAX_MESSAGE_CHARS.saturating_sub(1))
+            .collect::<String>()
+            + "…";
+    }
+    (html, rows)
+}
+
+/// Render the interactive Telegram Peek detail card for a single background job.
+pub fn render_job_peek_telegram(
+    job: &BackgroundJobRow,
+    progress: Option<&JobLiveProgress>,
+    now: i64,
+    known_secrets: &[String],
+) -> (String, Vec<Vec<InlineButton>>) {
+    let icon = job_status_icon(&job.status);
+    let is_active = is_non_terminal_job_status(&job.status);
+    let elapsed_secs = if is_active {
+        (now - job.started_at.unwrap_or(job.created_at)).max(0)
+    } else {
+        match (job.started_at, job.finished_at) {
+            (Some(s), Some(f)) => (f - s).max(0),
+            _ => (job.finished_at.unwrap_or(now) - job.created_at).max(0),
+        }
+    };
+    let elapsed = format_elapsed_compact(elapsed_secs);
+
+    let activity_raw = if is_active {
+        progress
+            .and_then(|p| p.current_activity.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| default_activity_for_status(&job.status))
+    } else {
+        &job.status
+    };
+    let activity = make_prompt_preview(&scrub_secrets(activity_raw, known_secrets), 80);
+    let prompt_preview = make_prompt_preview(&scrub_secrets(&job.prompt_preview, known_secrets), 140);
+
+    let mut lines = vec![
+        format!(
+            "{icon} <b>Job</b> <code>{}</code> · {} · {elapsed}",
+            escape_html(&job.job_id),
+            escape_html(&job.status),
+        ),
+        format!("<b>Backend:</b> <code>{}</code>", escape_html(&job.backend_id)),
+        format!("<b>Activity:</b> {}", escape_html(&activity)),
+        format!("<b>Task:</b> {}", escape_html(&prompt_preview)),
+    ];
+
+    let events: Vec<&JobProgressEvent> = progress
+        .map(|p| {
+            let start = p.recent_events.len().saturating_sub(8);
+            p.recent_events[start..].iter().collect()
+        })
+        .unwrap_or_default();
+
+    if !events.is_empty() {
+        lines.push(String::new());
+        lines.push("<b>Recent progress</b>".to_string());
+        for ev in events {
+            let age = format_event_age(now - ev.ts);
+            let ev_icon = match ev.kind.as_str() {
+                "tool" => "🔧",
+                "status" => "💬",
+                _ => "•",
+            };
+            let summary = make_prompt_preview(&scrub_secrets(&ev.summary, known_secrets), 72);
+            lines.push(format!(
+                "{ev_icon} <code>{age}</code> {}",
+                escape_html(&summary)
+            ));
+        }
+    }
+
+    let tail_raw = progress
+        .and_then(|p| p.output_tail.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            if !is_active {
+                job.result_preview.as_deref().filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            }
+        });
+    if let Some(raw_tail) = tail_raw {
+        let scrubbed_tail = scrub_secrets(raw_tail, known_secrets);
+        if let Some(compact_tail) = extract_output_tail(&scrubbed_tail, 6, 480) {
+            lines.push(String::new());
+            lines.push("<b>Output tail</b>".to_string());
+            lines.push(format!("<pre>{}</pre>", escape_html(&compact_tail)));
+        }
+    }
+
+    let mut nav_row = vec![InlineButton {
+        text: "⬅ Back".to_string(),
+        callback_data: encode_job_back_cb(),
+    }];
+    if let Some(cb) = encode_job_peek_cb(&job.job_id) {
+        nav_row.push(InlineButton {
+            text: "🔄 Refresh".to_string(),
+            callback_data: cb,
+        });
+    }
+    if is_active {
+        if let Some(cb) = encode_job_cancel_cb(&job.job_id) {
+            nav_row.push(InlineButton {
+                text: "✖ Cancel".to_string(),
+                callback_data: cb,
+            });
+        }
+    }
+
+    let mut html = lines.join("\n");
+    if html.chars().count() > TELEGRAM_MAX_MESSAGE_CHARS {
+        // Keep well inside Telegram's 4096-char cap without splitting an open HTML tag.
+        let safe_lines: Vec<&str> = lines
+            .iter()
+            .map(String::as_str)
+            .filter(|l| !l.starts_with("<pre>"))
+            .collect();
+        html = safe_lines.join("\n");
+        if html.chars().count() > TELEGRAM_MAX_MESSAGE_CHARS {
+            html = html
+                .chars()
+                .take(TELEGRAM_MAX_MESSAGE_CHARS.saturating_sub(1))
+                .collect::<String>()
+                + "…";
+        }
+    }
+
+    (html, vec![nav_row])
+}
+
 async fn write_job_result_file(
     workspace: &Path,
     job_id: &str,
@@ -1700,5 +2348,265 @@ mod tests {
         assert!(capped.starts_with("[Background job job-big1 completed in 45s] Huge audit\nReport: /tmp/ws/.tau-jobs/job-big1.md\n"));
         assert!(capped.contains("more chars in report file"));
         assert!(capped.chars().count() <= MAX_INJECTED_REPORT_EXCERPT_CHARS + 250);
+    }
+
+    #[test]
+    fn progress_ring_buffer_caps_at_twelve_and_coalesces_status_lines() {
+        let mut st = ActiveJobState {
+            status: "running".into(),
+            queued_prompt: None,
+            prompt_preview: "Build release".into(),
+            pending_steer: None,
+            cancel_reason: CancelReason::None,
+            created_at: 1000,
+            started_at: Some(1001),
+            current_activity: Some("thinking".into()),
+            recent_events: VecDeque::new(),
+            output_tail: None,
+        };
+
+        // Push 16 distinct tool events -> strictly bounded at MAX_JOB_PROGRESS_EVENTS (12).
+        for i in 0..16 {
+            st.push_event(1000 + i, "tool", format!("running step {i}"), false);
+        }
+        assert_eq!(st.recent_events.len(), MAX_JOB_PROGRESS_EVENTS);
+        assert_eq!(st.recent_events.front().unwrap().summary, "running step 4");
+        assert_eq!(st.recent_events.back().unwrap().summary, "running step 15");
+
+        // Consecutive identical tool event updates ts without adding duplicate slot.
+        st.push_event(1050, "tool", "running step 15".into(), false);
+        assert_eq!(st.recent_events.len(), MAX_JOB_PROGRESS_EVENTS);
+        assert_eq!(st.recent_events.back().unwrap().ts, 1050);
+
+        // Streaming partial status line updates coalesce in place instead of flooding ring buffer.
+        st.push_event(1060, "status", "Checking".into(), true);
+        st.push_event(1061, "status", "Checking cargo".into(), true);
+        st.push_event(1062, "status", "Checking cargo clippy".into(), true);
+        assert_eq!(st.recent_events.len(), MAX_JOB_PROGRESS_EVENTS);
+        let status_count = st
+            .recent_events
+            .iter()
+            .filter(|e| e.kind == "status")
+            .count();
+        assert_eq!(status_count, 1);
+        assert_eq!(
+            st.recent_events.back().unwrap().summary,
+            "Checking cargo clippy"
+        );
+    }
+
+    #[test]
+    fn format_elapsed_compact_and_extract_status_line_work() {
+        assert_eq!(format_elapsed_compact(-5), "0s");
+        assert_eq!(format_elapsed_compact(0), "0s");
+        assert_eq!(format_elapsed_compact(45), "45s");
+        assert_eq!(format_elapsed_compact(60), "1m");
+        assert_eq!(format_elapsed_compact(250), "4m");
+        assert_eq!(format_elapsed_compact(3600), "1h");
+        assert_eq!(format_elapsed_compact(3725), "1h2m");
+
+        assert_eq!(
+            extract_latest_status_line("## Summary\n\n- Running unit tests\n```\n"),
+            Some("Running unit tests".to_string())
+        );
+        assert_eq!(extract_latest_status_line("   \n```\n---\n"), None);
+    }
+
+    #[test]
+    fn render_jobs_card_telegram_layout_and_callback_bounds() {
+        let mut jobs = vec![
+            BackgroundJobRow {
+                job_id: "job-a1b2c3d4".into(),
+                profile_name: "default".into(),
+                chat_id: 10001,
+                thread_id: None,
+                backend_id: "agy_neon".into(),
+                workspace: "/tmp/ws".into(),
+                prompt_preview: "Run full test suite".into(),
+                status: "running".into(),
+                result_path: None,
+                result_preview: None,
+                delivered_to_chat: false,
+                injected_to_context: false,
+                created_at: 1000,
+                started_at: Some(1000),
+                finished_at: None,
+            },
+            BackgroundJobRow {
+                job_id: "job-q9w8e7r6".into(),
+                profile_name: "default".into(),
+                chat_id: 10001,
+                thread_id: None,
+                backend_id: "agy_neon".into(),
+                workspace: "/tmp/ws".into(),
+                prompt_preview: "Queued follow-up".into(),
+                status: "queued".into(),
+                result_path: None,
+                result_preview: None,
+                delivered_to_chat: false,
+                injected_to_context: false,
+                created_at: 1225,
+                started_at: None,
+                finished_at: None,
+            },
+        ];
+        for i in 0..7 {
+            jobs.push(BackgroundJobRow {
+                job_id: format!("job-done000{i}"),
+                profile_name: "default".into(),
+                chat_id: 10001,
+                thread_id: None,
+                backend_id: "agy_neon".into(),
+                workspace: "/tmp/ws".into(),
+                prompt_preview: format!("Completed task {i}"),
+                status: "completed".into(),
+                result_path: None,
+                result_preview: None,
+                delivered_to_chat: true,
+                injected_to_context: false,
+                created_at: 900 - i,
+                started_at: Some(901 - i),
+                finished_at: Some(915 - i),
+            });
+        }
+
+        let mut progress = HashMap::new();
+        progress.insert(
+            "job-a1b2c3d4".to_string(),
+            JobLiveProgress {
+                current_activity: Some("running cargo test".to_string()),
+                recent_events: vec![],
+                output_tail: None,
+            },
+        );
+
+        let (html, rows) = render_jobs_card_telegram(&jobs, &progress, 1245, &[]);
+        assert!(html.contains("Active jobs (2)"));
+        assert!(html.contains("🔄 <code>job-a1b2c3d4</code> · 4m · running cargo test"));
+        assert!(html.contains("⏳ <code>job-q9w8e7r6</code> · 20s · queued"));
+        assert!(html.contains("Recent jobs"));
+        assert!(html.contains("job-done0004"));
+        assert!(!html.contains("job-done0005"));
+
+        // 2 active rows + 1 Refresh footer row
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0][0].text, "🔍 Peek a1b2c3");
+        assert_eq!(rows[0][0].callback_data, "job:peek:job-a1b2c3d4");
+        assert_eq!(rows[0][1].text, "✖ Cancel a1b2c3");
+        assert_eq!(rows[0][1].callback_data, "job:cancel:job-a1b2c3d4");
+        assert_eq!(rows[2][0].text, "🔄 Refresh");
+        assert_eq!(rows[2][0].callback_data, "job:refresh");
+
+        // Every callback_data must respect Telegram's 64-byte bound
+        for row in &rows {
+            for btn in row {
+                assert!(
+                    btn.callback_data.len() <= TELEGRAM_MAX_CALLBACK_DATA_BYTES,
+                    "callback_data '{}' exceeded 64 bytes",
+                    btn.callback_data
+                );
+                assert!(decode_job_callback_data(&btn.callback_data).is_some());
+            }
+        }
+
+        // Oversized or colon-containing job IDs are rejected by encoders & decoder
+        let long_id = "job-".to_string() + &"a".repeat(60);
+        assert!(encode_job_peek_cb(&long_id).is_none());
+        assert!(encode_job_cancel_cb(&long_id).is_none());
+        assert!(encode_job_peek_cb("job:bad").is_none());
+        assert!(decode_job_callback_data(&format!("job:peek:{long_id}")).is_none());
+        assert_eq!(
+            decode_job_callback_data("job:back"),
+            Some(JobCallbackAction::Back)
+        );
+        assert_eq!(
+            decode_job_callback_data("job:refresh"),
+            Some(JobCallbackAction::Refresh)
+        );
+        assert_eq!(
+            decode_job_callback_data("job:peek:job-a1b2c3d4"),
+            Some(JobCallbackAction::Peek("job-a1b2c3d4".into()))
+        );
+        assert_eq!(
+            decode_job_callback_data("job:cancel:job-a1b2c3d4"),
+            Some(JobCallbackAction::Cancel("job-a1b2c3d4".into()))
+        );
+    }
+
+    #[test]
+    fn render_job_peek_telegram_scrubs_secrets_and_shows_events_and_tail() {
+        let job = BackgroundJobRow {
+            job_id: "job-peek1234".into(),
+            profile_name: "default".into(),
+            chat_id: 10001,
+            thread_id: None,
+            backend_id: "agy_claude_sonnet".into(),
+            workspace: "/tmp/ws".into(),
+            prompt_preview: "Deploy with token=my-top-secret-9999".into(),
+            status: "running".into(),
+            result_path: None,
+            result_preview: None,
+            delivered_to_chat: false,
+            injected_to_context: false,
+            created_at: 1000,
+            started_at: Some(1000),
+            finished_at: None,
+        };
+        let events: Vec<JobProgressEvent> = (0..10)
+            .map(|i| JobProgressEvent {
+                ts: 1010 + i * 5,
+                kind: if i % 2 == 0 { "tool" } else { "status" }.to_string(),
+                summary: if i == 9 {
+                    "running curl -H Bearer super-bearer-secret-42".to_string()
+                } else {
+                    format!("step {i}")
+                },
+            })
+            .collect();
+        let progress = JobLiveProgress {
+            current_activity: Some("editing src/jobs.rs".into()),
+            recent_events: events,
+            output_tail: Some("Line 1 <script>\nUsing KNOWN_SECRET_VALUE_XYZ".into()),
+        };
+        let known = vec!["KNOWN_SECRET_VALUE_XYZ".to_string()];
+
+        let (html, rows) = render_job_peek_telegram(&job, Some(&progress), 1120, &known);
+        assert!(html.contains("<code>job-peek1234</code>"));
+        assert!(html.contains("<code>agy_claude_sonnet</code>"));
+        assert!(html.contains("2m"));
+        assert!(html.contains("editing src/jobs.rs"));
+        assert!(html.contains("Recent progress"));
+        assert!(html.contains("Output tail"));
+        // Last 8 events only (step 0 and step 1 omitted, step 2..=9 shown)
+        assert!(!html.contains("step 0"));
+        assert!(!html.contains("step 1"));
+        assert!(html.contains("step 2"));
+        // Secrets scrubbed & HTML escaped
+        assert!(!html.contains("my-top-secret-9999"));
+        assert!(!html.contains("super-bearer-secret-42"));
+        assert!(!html.contains("KNOWN_SECRET_VALUE_XYZ"));
+        assert!(html.contains("[REDACTED]"));
+        assert!(html.contains("&lt;script&gt;"));
+
+        // Active job peek has [⬅ Back] [🔄 Refresh] [✖ Cancel]
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].len(), 3);
+        assert_eq!(rows[0][0].callback_data, "job:back");
+        assert_eq!(rows[0][1].callback_data, "job:peek:job-peek1234");
+        assert_eq!(rows[0][2].callback_data, "job:cancel:job-peek1234");
+        for btn in &rows[0] {
+            assert!(btn.callback_data.len() <= TELEGRAM_MAX_CALLBACK_DATA_BYTES);
+        }
+
+        // Completed job peek omits [✖ Cancel]
+        let mut done_job = job.clone();
+        done_job.status = "completed".into();
+        done_job.finished_at = Some(1090);
+        done_job.result_preview = Some("All checks green".into());
+        let (done_html, done_rows) = render_job_peek_telegram(&done_job, None, 1120, &known);
+        assert!(done_html.contains("All checks green"));
+        assert_eq!(done_rows[0].len(), 2);
+        assert_eq!(done_rows[0][0].callback_data, "job:back");
+        assert_eq!(done_rows[0][1].callback_data, "job:peek:job-peek1234");
     }
 }

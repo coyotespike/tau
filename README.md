@@ -98,6 +98,7 @@ Every claim above maps to an automated test in [`tests/integration_tests.rs`](./
 - **`tau send` & `tau send-media`** — Direct Telegram text (`POST /send-message`) and photo/document (`POST /send-media`) delivery with quiet-hours support, idempotency keys, and workspace path/size guards.
 - **`tau watch`** — Lightweight log-file tailer with regex matching, rotation handling, and fenced prompt dispatch to localhost `POST /trigger`.
 - **`tau solveit` / `/solveit`** — `tau delegate` with a built-in captcha-authorization preamble and a Sonnet backend default (see below).
+- **`/jobs` (Interactive Live Card) & `GET /jobs`** — Mobile-friendly Telegram card listing one compact live line per active background worker (`🔄 job-xxxx · 4m · <current_activity>`) with inline **`Peek`**, **`Cancel`**, and **`Refresh`** buttons (in-place peek view with prompt preview, backend, elapsed time, recent progress events, and secret-scrubbed output tail) plus recent completed jobs below; `GET /jobs` and `GET /jobs/{id}` expose the same `current_activity` and `recent_events` fields.
 - **`tau trigger`** — OS-timer-friendly trigger client with `--wait`, `--until`, period-scoped `--idempotency-prefix` / `--idempotency-period`, and deterministic pre-dispatch gates via `--gate` + `--gate-mode` (`exit-code`, `json-key-change`, `int-gt-zero`).
 
 ### `tau solveit`

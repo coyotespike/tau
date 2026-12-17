@@ -24,7 +24,7 @@ use crate::config::{
     check_workspace_not_forbidden, expand_tilde_str, HttpTokenConfig, ResolvedConfig,
 };
 use crate::db::{unix_now, Db};
-use crate::jobs::{DelegateRequest, SteerError};
+use crate::jobs::{DelegateRequest, JobStatusView, SteerError};
 use crate::session::{ProfileRunner, TriggerRequest};
 use crate::telegram::MAX_ATTACHMENT_BYTES;
 
@@ -756,11 +756,16 @@ async fn handle_get_job(
                     })),
                 );
             }
-            let job = match state.runners.get(&job.profile_name) {
-                Some(runner) => runner.jobs.reconcile_row_if_gone(job).await,
-                None => job,
+            let (job, progress) = match state.runners.get(&job.profile_name) {
+                Some(runner) => {
+                    let row = runner.jobs.reconcile_row_if_gone(job).await;
+                    let progress = runner.jobs.get_job_live_progress(&row.job_id).await;
+                    (row, progress)
+                }
+                None => (job, None),
             };
-            let body = serde_json::to_value(&job).unwrap_or_else(|_| json!({}));
+            let view = JobStatusView::from_row_and_progress(job, progress);
+            let body = serde_json::to_value(&view).unwrap_or_else(|_| json!({}));
             (StatusCode::OK, Json(body))
         }
         Ok(None) => (
@@ -1018,11 +1023,15 @@ async fn handle_list_jobs(
                 if !token_cfg.profiles.iter().any(|p| p == &row.profile_name) {
                     continue;
                 }
-                let row = match state.runners.get(&row.profile_name) {
-                    Some(runner) => runner.jobs.reconcile_row_if_gone(row).await,
-                    None => row,
+                let (row, progress) = match state.runners.get(&row.profile_name) {
+                    Some(runner) => {
+                        let row = runner.jobs.reconcile_row_if_gone(row).await;
+                        let progress = runner.jobs.get_job_live_progress(&row.job_id).await;
+                        (row, progress)
+                    }
+                    None => (row, None),
                 };
-                scoped.push(row);
+                scoped.push(JobStatusView::from_row_and_progress(row, progress));
             }
             (StatusCode::OK, Json(json!({ "jobs": scoped })))
         }

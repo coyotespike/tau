@@ -114,9 +114,15 @@ pub mod wire {
             #[serde(default)]
             name: Option<String>,
             #[serde(default)]
+            kind: Option<String>,
+            #[serde(default)]
             title: Option<String>,
             #[serde(default)]
             status: Option<String>,
+            #[serde(rename = "rawInput", default)]
+            raw_input: Value,
+            #[serde(default)]
+            locations: Vec<ToolLocation>,
         },
         #[serde(rename = "tool_call_update")]
         ToolCallUpdate {
@@ -127,9 +133,15 @@ pub mod wire {
             #[serde(default)]
             name: Option<String>,
             #[serde(default)]
+            kind: Option<String>,
+            #[serde(default)]
             title: Option<String>,
             #[serde(default)]
             status: Option<String>,
+            #[serde(rename = "rawInput", default)]
+            raw_input: Value,
+            #[serde(default)]
+            locations: Vec<ToolLocation>,
         },
         #[serde(other)]
         Unknown,
@@ -759,12 +771,30 @@ async fn run_stdout_demux(
                                             }
                                         }
                                     }
-                                    wire::SessionUpdateKind::ToolCall { name, title, .. }
-                                    | wire::SessionUpdateKind::ToolCallUpdate { name, title, .. } => {
+                                    wire::SessionUpdateKind::ToolCall {
+                                        name,
+                                        kind,
+                                        title,
+                                        raw_input,
+                                        locations,
+                                        ..
+                                    }
+                                    | wire::SessionUpdateKind::ToolCallUpdate {
+                                        name,
+                                        kind,
+                                        title,
+                                        raw_input,
+                                        locations,
+                                        ..
+                                    } => {
                                         *last_used.lock().await = Instant::now();
-                                        let label = title
-                                            .or(name)
-                                            .unwrap_or_else(|| "Running tool".to_string());
+                                        let label = format_acp_tool_label(
+                                            name.as_deref(),
+                                            kind.as_deref(),
+                                            title.as_deref(),
+                                            &raw_input,
+                                            &locations,
+                                        );
                                         let _ = obs_tx.send(AsyncSessionEvent::ToolActivity {
                                             session_id: upd.session_id,
                                             label,
@@ -791,16 +821,23 @@ async fn run_stdout_demux(
                                 tool_call_id,
                                 id,
                                 name,
+                                kind,
                                 title,
                                 status,
+                                raw_input,
+                                locations,
                             } => {
                                 if !turn.tool_latched {
                                     turn.tool_latched = true;
                                     let _ = turn.sink.control_tx.send(ControlEvent::ToolActivitySeen);
                                 }
-                                let label = title
-                                    .or(name)
-                                    .unwrap_or_else(|| "Running tool".to_string());
+                                let label = format_acp_tool_label(
+                                    name.as_deref(),
+                                    kind.as_deref(),
+                                    title.as_deref(),
+                                    &raw_input,
+                                    &locations,
+                                );
                                 let is_new_call =
                                     if let Some(cid) = tool_call_id.or(id).filter(|s| !s.is_empty()) {
                                         turn.seen_tool_call_ids.insert(cid)
@@ -828,16 +865,23 @@ async fn run_stdout_demux(
                                 tool_call_id,
                                 id,
                                 name,
+                                kind,
                                 title,
                                 status,
+                                raw_input,
+                                locations,
                             } => {
                                 if !turn.tool_latched {
                                     turn.tool_latched = true;
                                     let _ = turn.sink.control_tx.send(ControlEvent::ToolActivitySeen);
                                 }
-                                let label = title
-                                    .or(name)
-                                    .unwrap_or_else(|| "Running tool".to_string());
+                                let label = format_acp_tool_label(
+                                    name.as_deref(),
+                                    kind.as_deref(),
+                                    title.as_deref(),
+                                    &raw_input,
+                                    &locations,
+                                );
                                 if let Some(cid) = tool_call_id.or(id).filter(|s| !s.is_empty()) {
                                     if turn.seen_tool_call_ids.insert(cid) {
                                         let _ = turn.sink.control_tx.send(ControlEvent::ToolCallCounted);
@@ -1707,5 +1751,198 @@ impl AgentBackend for AcpBackend {
         for p in drained {
             p.kill_process_group().await;
         }
+    }
+}
+
+fn compact_tool_detail(raw: &str, max_chars: usize) -> String {
+    let first_non_empty = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let collapsed: String = first_non_empty
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.chars().count() > max_chars {
+        let cut: String = collapsed.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{cut}…")
+    } else {
+        collapsed
+    }
+}
+
+fn compact_tool_path(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<&str> = trimmed
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    match parts.len() {
+        0 => trimmed.to_string(),
+        1 => parts[0].to_string(),
+        n => format!("{}/{}", parts[n - 2], parts[n - 1]),
+    }
+}
+
+fn extract_raw_input_str<'a>(raw_input: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    let obj = raw_input.as_object()?;
+    for key in keys {
+        if let Some(s) = obj.get(*key).and_then(|v| v.as_str()).map(str::trim) {
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+/// Format an ACP `tool_call` / `tool_call_update` payload into a concise 1-line human activity
+/// label (e.g. `"running cargo test"`, `"editing src/jobs.rs"`, `"reading README.md"`).
+pub fn format_acp_tool_label(
+    name: Option<&str>,
+    kind: Option<&str>,
+    title: Option<&str>,
+    raw_input: &Value,
+    locations: &[wire::ToolLocation],
+) -> String {
+    let name_clean = name.map(str::trim).filter(|s| !s.is_empty());
+    let kind_clean = kind.map(str::trim).filter(|s| !s.is_empty());
+    let title_clean = title.map(str::trim).filter(|s| !s.is_empty());
+    let summary_clean = extract_raw_input_str(raw_input, &["toolSummary", "summary", "description"]);
+    let cmd_clean = extract_raw_input_str(raw_input, &["CommandLine", "command", "cmd"]);
+    let path_clean = locations
+        .first()
+        .map(|l| l.path.trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            extract_raw_input_str(
+                raw_input,
+                &["Path", "TargetFile", "path", "file_path", "target_file"],
+            )
+        });
+
+    let lower_name = name_clean.map(|s| s.to_ascii_lowercase());
+    let lower_kind = kind_clean.map(|s| s.to_ascii_lowercase());
+
+    let is_exec = matches!(
+        lower_name.as_deref(),
+        Some("run_command" | "bash" | "shell" | "terminal" | "execute")
+    ) || lower_kind.as_deref() == Some("execute");
+    if is_exec {
+        if let Some(cmd) = cmd_clean {
+            return format!("running {}", compact_tool_detail(cmd, 64));
+        }
+        if let Some(t) = title_clean {
+            if lower_name.as_deref() != Some(t.to_ascii_lowercase().as_str()) {
+                let d = compact_tool_detail(t, 64);
+                if d.to_ascii_lowercase().starts_with("running ") {
+                    return d;
+                }
+                return format!("running {d}");
+            }
+        }
+        if let Some(s) = summary_clean {
+            return compact_tool_detail(s, 72);
+        }
+        return "running command".to_string();
+    }
+
+    let is_edit = matches!(
+        lower_name.as_deref(),
+        Some(
+            "edit_file"
+                | "write_file"
+                | "replace_file_content"
+                | "multi_replace_file_content"
+                | "write_to_file"
+                | "apply_patch"
+        )
+    ) || lower_kind.as_deref() == Some("edit");
+    if is_edit {
+        if let Some(p) = path_clean {
+            let short = compact_tool_path(p);
+            if !short.is_empty() {
+                return format!("editing {short}");
+            }
+        }
+        if let Some(t) = title_clean {
+            return compact_tool_detail(t, 72);
+        }
+        return "editing file".to_string();
+    }
+
+    let is_read = matches!(
+        lower_name.as_deref(),
+        Some("read_file" | "view_file" | "view_file_outline" | "view_code_item")
+    ) || lower_kind.as_deref() == Some("read");
+    if is_read {
+        if let Some(p) = path_clean {
+            let short = compact_tool_path(p);
+            if !short.is_empty() {
+                return format!("reading {short}");
+            }
+        }
+        if let Some(t) = title_clean {
+            return compact_tool_detail(t, 72);
+        }
+        return "reading file".to_string();
+    }
+
+    if let Some(t) = title_clean {
+        return compact_tool_detail(t, 72);
+    }
+    if let Some(s) = summary_clean {
+        return compact_tool_detail(s, 72);
+    }
+    if let Some(n) = name_clean {
+        return compact_tool_detail(n, 72);
+    }
+    "Running tool".to_string()
+}
+
+#[cfg(test)]
+mod tool_label_tests {
+    use super::*;
+
+    #[test]
+    fn format_acp_tool_label_formats_exec_edit_read_and_fallback() {
+        let exec = format_acp_tool_label(
+            Some("run_command"),
+            Some("execute"),
+            Some("run_command"),
+            &json!({ "CommandLine": "cargo test --locked" }),
+            &[],
+        );
+        assert_eq!(exec, "running cargo test --locked");
+
+        let edit = format_acp_tool_label(
+            Some("edit_file"),
+            Some("edit"),
+            None,
+            &json!({ "Path": "/workspace/project/src/jobs.rs" }),
+            &[],
+        );
+        assert_eq!(edit, "editing src/jobs.rs");
+
+        let read = format_acp_tool_label(
+            Some("read_file"),
+            Some("read"),
+            None,
+            &json!({}),
+            &[wire::ToolLocation {
+                path: "/workspace/project/README.md".to_string(),
+            }],
+        );
+        assert_eq!(read, "reading project/README.md");
+
+        let custom = format_acp_tool_label(None, None, Some("Custom Step"), &json!({}), &[]);
+        assert_eq!(custom, "Custom Step");
+
+        let empty = format_acp_tool_label(None, None, None, &json!({}), &[]);
+        assert_eq!(empty, "Running tool");
     }
 }
