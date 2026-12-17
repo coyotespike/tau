@@ -459,11 +459,9 @@ fn parse_headless_event(
                                 });
                             }
                         }
-                        Some("command_execution") | Some("mcp_tool_call") => {
-                            if !*tool_latched {
-                                *tool_latched = true;
-                                let _ = sink.control_tx.send(ControlEvent::ToolActivitySeen);
-                            }
+                        Some("command_execution") | Some("mcp_tool_call") if !*tool_latched => {
+                            *tool_latched = true;
+                            let _ = sink.control_tx.send(ControlEvent::ToolActivitySeen);
                         }
                         _ => {}
                     }
