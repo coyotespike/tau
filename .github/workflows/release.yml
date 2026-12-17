@@ -16,6 +16,12 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Oldest glibc the Linux release binaries may require. Linux targets are
+  # built with cargo-zigbuild against this glibc version (instead of the
+  # runner's much newer glibc) and the build fails if any binary references a
+  # newer GLIBC_* symbol version. Asset names keep the plain target triple.
+  GLIBC_BASELINE: "2.31"
+  ZIG_VERSION: "0.17.1"
 
 jobs:
   preflight:
@@ -86,31 +92,40 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-latest
             cross: false
+            zig: false
+          # Both Linux targets build on standard ubuntu-latest with cargo-zigbuild
+          # pinned to GLIBC_BASELINE, so the binaries run on older distros (e.g.
+          # Debian 11+, Raspberry Pi OS) regardless of the runner's own glibc.
+          # tau uses rustls (ring) and bundled rusqlite; zig provides the C
+          # cross compiler for both, so no system cross toolchain is needed.
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             cross: false
-          # Cross-compile ARM64 Linux on standard ubuntu-latest so releases work
-          # identically on both public and private repositories (without requiring
-          # paid/restricted ARM64 Linux runners). tau uses rustls-tls and bundled
-          # rusqlite, so gcc-aarch64-linux-gnu + libc6-dev-arm64-cross is sufficient.
+            zig: true
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
             cross: true
+            zig: true
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Install Linux ARM64 cross-compiler
-        if: ${{ matrix.cross }}
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+
+      - name: Install Zig
+        if: ${{ matrix.zig }}
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Install cargo-zigbuild
+        if: ${{ matrix.zig }}
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -120,13 +135,25 @@ jobs:
       - name: Build release binary
         env:
           TARGET: ${{ matrix.target }}
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
-          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+          USE_ZIG: ${{ matrix.zig }}
         run: |
           set -euo pipefail
-          cargo build --release --locked --target "${TARGET}"
+          if [[ "${USE_ZIG}" == "true" ]]; then
+            # "<triple>.<glibc>" pins the glibc version; output still lands in
+            # target/<triple>/release so packaging and asset names are unchanged.
+            cargo zigbuild --release --locked --target "${TARGET}.${GLIBC_BASELINE}"
+          else
+            cargo build --release --locked --target "${TARGET}"
+          fi
           file "target/${TARGET}/release/tau"
+
+      - name: Check glibc baseline
+        if: ${{ matrix.zig }}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/check-glibc-baseline.sh "${GLIBC_BASELINE}" "target/${TARGET}/release/tau"
 
       - name: Smoke test native binary
         if: ${{ !matrix.cross }}

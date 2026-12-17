@@ -342,7 +342,7 @@ tau/
 ```
 
 - **Logging:** Redact prompt/tool payloads at all default log levels; optional `wire_trace_path` (`chmod 600`, rotated, off by default).
-- **Pi 5 builds:** Build natively on `pi5.local` (or `cargo zigbuild --target aarch64-unknown-linux-gnu.2.36` with `reqwest` `ring` provider so CMake isn't needed); stay on the system allocator (no `jemalloc` due to Pi 5 16 KiB pages).
+- **Pi 5 builds:** Build natively on `pi5.local` (or `cargo zigbuild --target aarch64-unknown-linux-gnu.2.36` with `reqwest` `ring` provider so CMake isn't needed); stay on the system allocator (no `jemalloc` due to Pi 5 16 KiB pages). GitHub Release Linux binaries are built with `cargo zigbuild --target <triple>.2.31`, and CI fails if any of them needs a `GLIBC_*` symbol newer than 2.31.
 
 ---
 
