@@ -111,6 +111,21 @@ tau solveit --profile <p> --task "<what to get done>" [--url <url>] [--done "<do
 
 Backend default (when `--backend` is omitted): the profile's `solveit_backend`, else the first configured backend (alphabetical config key order) whose name contains `sonnet` (e.g. `agy_claude_sonnet`), else the profile's `worker_backend`, else the daemon's normal delegate default (primary backend). The chosen backend's `allowed_origins` must still admit `delegate`/`trigger` (CLI) or `telegram` (`/solveit`). Telegram: `/solveit <task>` works like `/bg` with the preamble and the same backend default.
 
+### Orchestrator Permission Mode (`mode = "orchestrator"`)
+Keep interactive Telegram main chat fast and structurally unable to run heavy shell/code work inline, while detached background workers (`tau delegate`, `/bg`, `tau solveit`, isolated triggers, self-review) automatically run with full permissions in a separate `agy` `--cli_dir_name`:
+
+```toml
+[profiles.antigravity.permissions]
+mode = "orchestrator"
+worker_mode = "trusted"          # default when mode = "orchestrator" (also supports "managed" | "locked")
+# cli_dir_name = "tau-antigravity-orchestrator"   # auto-derived if omitted
+# worker_cli_dir_name = "tau-antigravity-worker"  # auto-derived if omitted
+# allow_memory_writes = true                      # allow MEMORY.md, STATE.md, memory/* in main chat
+```
+
+- **Interactive main chat (`tau-<profile>-orchestrator`):** spawns `agy acp --sandbox` (never `--dangerously-skip-permissions`), forces `agentMode = ""` / `toolPermission = "request-review"` / `allowNonWorkspaceAccess = false`, allowlists fast `tau` subcommands (`delegate`, `job`, `status`, `search`, `memory`, `board`, `usage`, `peer`, `kv`, `insights`, `review`, `doctor`, `send`, `send-media`, `skills`, `solveit`) + workspace read-only + memory file writes, explicitly denies heavy binaries (`bash`, `sh`, `cargo`, `git`, `ssh`, `python`, `node`, `curl`, etc.), and auto-denies any non-allowlisted inbound ACP permission request fail-closed.
+- **Background workers (`tau-<profile>-worker`):** automatically spawn with `worker_mode` (`trusted` by default → `--dangerously-skip-permissions`, or customizable via `[profiles.<name>.worker_permissions]`).
+
 ---
 
 ## Architecture & Documents

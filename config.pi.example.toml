@@ -138,7 +138,12 @@ env_passthrough = ["HOME", "USER", "TMPDIR", "XDG_RUNTIME_DIR", "DBUS_SESSION_BU
 
 [profiles.chief.permissions]
 cli_dir_name = "tau-chief"
-mode = "managed"
+mode = "managed" # managed | trusted | locked | orchestrator
+# Optional orchestrator split (fast main chat + full-permission delegated workers):
+# mode = "orchestrator"
+# worker_mode = "trusted"
+# cli_dir_name = "tau-chief-orchestrator"
+# worker_cli_dir_name = "tau-chief-worker"
 
 [profiles.chief.memory]
 flush_on_idle_reset = true

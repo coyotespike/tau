@@ -10,7 +10,10 @@ use anyhow::{Context, Result};
 use tokio::sync::{mpsc, watch, Mutex, Notify};
 use tracing::{debug, error, info, warn};
 
-use crate::agy_perms::resolve_managed_plan;
+use crate::agy_perms::{
+    format_orchestrator_denial_hint, format_orchestrator_session_note,
+    resolve_effective_plan_for_turn, resolve_managed_plan, resolve_worker_managed_plan,
+};
 use crate::approval::{
     decode_callback_data, encode_callback_data, escape_html, evaluate_policy, new_perm_token,
     record_audit, reject_or_cancel_decision, PolicyResolution,
@@ -172,6 +175,7 @@ struct TurnOptions {
     reuse_session: Option<SessionHandle>,
     interrupt_flag: Option<Arc<AtomicBool>>,
     interrupt_notify: Option<Arc<Notify>>,
+    use_worker_permissions: bool,
 }
 
 struct ActiveTurnMeta {
@@ -1120,11 +1124,35 @@ impl ProfileRunner {
             ) {
                 Ok(Some(plan)) => {
                     let tier = match plan.mode {
-                        AgyPermissionMode::Trusted => "Trusted",
-                        AgyPermissionMode::Managed => "Managed",
-                        AgyPermissionMode::Locked => "Locked",
+                        AgyPermissionMode::Trusted => "Trusted".to_string(),
+                        AgyPermissionMode::Managed => "Managed".to_string(),
+                        AgyPermissionMode::Locked => "Locked".to_string(),
+                        AgyPermissionMode::Orchestrator => {
+                            let worker_label = resolve_worker_managed_plan(
+                                &self.config,
+                                &self.profile_name,
+                                &self.profile_cfg,
+                                &session.active_backend_id,
+                                bcfg,
+                                None,
+                                None,
+                            )
+                            .ok()
+                            .flatten()
+                            .filter(|wp| wp.is_worker)
+                            .map(|wp| match wp.mode {
+                                AgyPermissionMode::Trusted => "Trusted",
+                                AgyPermissionMode::Managed => "Managed",
+                                AgyPermissionMode::Locked => "Locked",
+                                AgyPermissionMode::Orchestrator => "Orchestrator",
+                            });
+                            match worker_label {
+                                Some(w) => format!("Orchestrator (workers: {w})"),
+                                None => "Orchestrator".to_string(),
+                            }
+                        }
                     };
-                    (tier.to_string(), Some(plan.cli_dir_name))
+                    (tier, Some(plan.cli_dir_name))
                 }
                 _ => {
                     let tier = if self.profile_cfg.approval_policy == ApprovalPolicy::DenyAll
@@ -2729,6 +2757,7 @@ impl ProfileRunner {
                     reuse_session: None,
                     interrupt_flag: None,
                     interrupt_notify: None,
+                    use_worker_permissions: false,
                 },
                 PromptInput {
                     text: prompt,
@@ -3966,6 +3995,7 @@ impl ProfileRunner {
                     reuse_session: None,
                     interrupt_flag: None,
                     interrupt_notify: None,
+                    use_worker_permissions: is_isolated,
                 },
                 prompt_input,
                 &session_row,
@@ -4044,6 +4074,7 @@ impl ProfileRunner {
                 reuse_session: None,
                 interrupt_flag: None,
                 interrupt_notify: None,
+                use_worker_permissions: true,
             },
             prompt_input,
             &session_row,
@@ -4097,6 +4128,7 @@ impl ProfileRunner {
                 reuse_session,
                 interrupt_flag: Some(interrupt_flag),
                 interrupt_notify: Some(interrupt_notify),
+                use_worker_permissions: true,
             },
             prompt_input,
             &session_row,
@@ -4424,6 +4456,7 @@ impl ProfileRunner {
                     reuse_session: None,
                     interrupt_flag: None,
                     interrupt_notify: None,
+                    use_worker_permissions: false,
                 },
                 PromptInput {
                     text: item.text.clone(),
@@ -4670,6 +4703,7 @@ impl ProfileRunner {
                     reuse_session: None,
                     interrupt_flag: None,
                     interrupt_notify: None,
+                    use_worker_permissions: false,
                 },
                 prompt_input,
                 &session_row,
@@ -5046,6 +5080,7 @@ impl ProfileRunner {
                     reuse_session: None,
                     interrupt_flag: None,
                     interrupt_notify: None,
+                    use_worker_permissions: true,
                 },
                 PromptInput {
                     text: prompt,
@@ -5271,8 +5306,22 @@ impl ProfileRunner {
                 .get(backend_id)
                 .with_context(|| format!("missing backend config '{backend_id}'"))?;
 
-            let handle = if let Some(ref existing) = opts.reuse_session {
-                existing.clone()
+            let effective_plan = resolve_effective_plan_for_turn(
+                &self.config,
+                &self.profile_name,
+                &self.profile_cfg,
+                backend_id,
+                backend_cfg,
+                opts.use_worker_permissions,
+                None,
+                None,
+            )?;
+            let effective_plan_mode = effective_plan.as_ref().map(|p| p.mode);
+            let orchestrator_enforce = !opts.use_worker_permissions
+                && effective_plan_mode == Some(AgyPermissionMode::Orchestrator);
+
+            let (handle, opened_fresh) = if let Some(ref existing) = opts.reuse_session {
+                (existing.clone(), false)
             } else {
                 let existing_vs = if opts.persist_session {
                     self.db
@@ -5287,20 +5336,20 @@ impl ProfileRunner {
                 if let Some(ref jid) = opts.job_id {
                     env.insert(crate::jobs::JOB_ID_ENV.to_string(), jid.clone());
                 }
-                let acp_args = resolve_managed_plan(
-                    &self.config,
-                    &self.profile_name,
-                    &self.profile_cfg,
-                    backend_id,
-                    backend_cfg,
-                    None,
-                    None,
-                )?
-                .map(|plan| plan.build_effective_args(&backend_cfg.args));
+                let acp_args = effective_plan
+                    .as_ref()
+                    .map(|plan| plan.build_effective_args(&backend_cfg.args));
+                let mode_override = if orchestrator_enforce {
+                    // Prevent a shared backend's `acp_mode = "auto"` or `"accept-edits"` from
+                    // bypassing orchestrator permission guardrails on interactive main chat.
+                    Some("default".to_string())
+                } else {
+                    None
+                };
                 let overrides = SessionOverrides {
                     model: session_row.model_override.clone(),
                     thought_level: session_row.effort_override.clone(),
-                    mode: None,
+                    mode: mode_override,
                     run_as_user: self.profile_cfg.run_as_user.clone(),
                     acp_args,
                     process_key: opts.process_key.clone(),
@@ -5318,6 +5367,7 @@ impl ProfileRunner {
                 let opened = backend
                     .open_session(&self.profile_name, workspace, resume_id, &overrides, &env)
                     .await?;
+                let fresh = !opened.resumed;
 
                 // P0-8: explicit notice on failed load; reject active_chat trigger unless allow_fresh=true
                 if resume_id.is_some() && !opened.resumed {
@@ -5372,7 +5422,7 @@ impl ProfileRunner {
                     .await;
                 }
 
-                opened
+                (opened, fresh)
             };
 
             if opts
@@ -5518,6 +5568,22 @@ impl ProfileRunner {
             };
 
             let mut attempt_input = prompt_input.clone();
+            if orchestrator_enforce && opened_fresh {
+                let worker_mode = resolve_worker_managed_plan(
+                    &self.config,
+                    &self.profile_name,
+                    &self.profile_cfg,
+                    backend_id,
+                    backend_cfg,
+                    None,
+                    None,
+                )
+                .ok()
+                .flatten()
+                .map(|wp| wp.mode);
+                let note = format_orchestrator_session_note(&self.profile_name, worker_mode);
+                attempt_input.text = format!("{note}\n\n{}", attempt_input.text);
+            }
             if idx > 0 {
                 attempt_input.text = format!(
                     "[Fallback from {} due to quota cooldown; read STATE.md / daily note if needed]\n\n{}",
@@ -5691,6 +5757,7 @@ impl ProfileRunner {
                                     Some(&opts.turn_key),
                                     opts.job_id.as_deref(),
                                     policy,
+                                    orchestrator_enforce,
                                     &backend,
                                     backend_id,
                                     backend_cfg,
@@ -5964,6 +6031,7 @@ impl ProfileRunner {
         turn_key: Option<&TurnKey>,
         job_id: Option<&str>,
         policy: ApprovalPolicy,
+        orchestrator_enforce: bool,
         backend: &Arc<dyn AgentBackend>,
         backend_id: &str,
         backend_cfg: &BackendConfig,
@@ -5978,6 +6046,39 @@ impl ProfileRunner {
         locations: Vec<PathBuf>,
         options: Vec<PermissionOption>,
     ) {
+        if orchestrator_enforce {
+            let decision = reject_or_cancel_decision(&options);
+            let need_cancel = matches!(decision, PermissionDecision::Cancelled);
+            let hint = format_orchestrator_denial_hint(&self.profile_name, &tool_name, &title);
+            info!(
+                profile = %self.profile_name,
+                chat_id,
+                tool = %tool_name,
+                tool_kind = %tool_kind,
+                hint = %hint,
+                "auto-denied non-allowlisted tool call in orchestrator mode"
+            );
+            let _ = backend
+                .respond_permission(handle, process_epoch, &request_id, decision)
+                .await;
+            if need_cancel {
+                let _ = backend.cancel(handle).await;
+            }
+            let _ = record_audit(
+                &self.db,
+                "auto",
+                &self.profile_name,
+                chat_id,
+                &tool_name,
+                &tool_kind,
+                &raw_input,
+                "policy_orchestrator_deny",
+                "policy",
+            )
+            .await;
+            return;
+        }
+
         let resolution = evaluate_policy(
             policy,
             self.profile_cfg.effective_allow_always_mode(Some(backend_cfg)),
@@ -6194,6 +6295,18 @@ impl ProfileRunner {
         let backend_cfg_obs = backend_cfg.clone();
         let workspace_obs = workspace.to_path_buf();
         let debounce_ms_ref = Arc::clone(&self.idle_flush_debounce_ms);
+        let orchestrator_enforce_obs = resolve_managed_plan(
+            &self.config,
+            &self.profile_name,
+            &self.profile_cfg,
+            backend_id,
+            backend_cfg,
+            None,
+            None,
+        )
+        .ok()
+        .flatten()
+        .is_some_and(|p| p.mode == AgyPermissionMode::Orchestrator);
 
         let jh = tokio::spawn(async move {
             let mut buf = String::new();
@@ -6246,6 +6359,7 @@ impl ProfileRunner {
                                         None,
                                         None,
                                         policy,
+                                        orchestrator_enforce_obs,
                                         &backend_obs,
                                         &backend_id_obs,
                                         &backend_cfg_obs,
@@ -6294,6 +6408,7 @@ impl ProfileRunner {
                                     None,
                                     None,
                                     policy,
+                                    orchestrator_enforce_obs,
                                     &backend_obs,
                                     &backend_id_obs,
                                     &backend_cfg_obs,

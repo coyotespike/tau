@@ -293,6 +293,18 @@ pub enum AgyPermissionMode {
     Managed,
     Trusted,
     Locked,
+    Orchestrator,
+}
+
+impl AgyPermissionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Managed => "managed",
+            Self::Trusted => "trusted",
+            Self::Locked => "locked",
+            Self::Orchestrator => "orchestrator",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
@@ -301,6 +313,18 @@ pub struct AgyPermissionsConfig {
     pub cli_dir_name: Option<String>,
     #[serde(default)]
     pub mode: Option<AgyPermissionMode>,
+    /// Optional separate permission mode for detached background workers (`tau delegate`, `/bg`,
+    /// isolated triggers, self-review). Defaults to `"trusted"` when `mode = "orchestrator"`.
+    #[serde(default)]
+    pub worker_mode: Option<AgyPermissionMode>,
+    /// Optional explicit `--cli_dir_name` for detached background workers (defaults to
+    /// `tau-<profile>-worker` whenever separate worker permissions are active).
+    #[serde(default)]
+    pub worker_cli_dir_name: Option<String>,
+    /// In `mode = "orchestrator"`, allow writing `MEMORY.md`, `STATE.md`, and `memory/*` inside
+    /// the profile workspace while keeping code/other files read-only (default: `true`).
+    #[serde(default)]
+    pub allow_memory_writes: Option<bool>,
     #[serde(default)]
     pub extra_dirs: Vec<String>,
     #[serde(default)]
@@ -415,6 +439,10 @@ pub struct ProfileConfig {
     pub telegram: Option<TelegramProfileConfig>,
     #[serde(default)]
     pub permissions: Option<AgyPermissionsConfig>,
+    /// Optional dedicated `[profiles.<name>.worker_permissions]` override for detached background
+    /// workers (`tau delegate`, `/bg`, isolated triggers, self-review).
+    #[serde(default)]
+    pub worker_permissions: Option<AgyPermissionsConfig>,
     #[serde(default)]
     pub memory: Option<ProfileMemoryConfig>,
     #[serde(default)]
@@ -455,7 +483,8 @@ impl ProfileConfig {
     /// Resolve effective `AllowAlwaysMode` for this profile (optionally considering its backend's
     /// managed permission mode).
     ///
-    /// - Locked permission mode (`mode = "locked"`) always forces `AllowAlwaysMode::Hide`.
+    /// - Locked (`mode = "locked"`) and Orchestrator (`mode = "orchestrator"`) permission modes
+    ///   always force `AllowAlwaysMode::Hide`.
     /// - Explicit `approval_allow_always` in `config.toml` is honored otherwise.
     /// - When omitted, unlocked `telegram_interactive` profiles default to `AllowAlwaysMode::Show`,
     ///   while `policy_locked = true` or non-interactive profiles default safely to `AllowAlwaysMode::Hide`.
@@ -470,7 +499,10 @@ impl ProfileConfig {
                     .and_then(|p| p.mode)
             });
 
-        if effective_perm_mode == Some(AgyPermissionMode::Locked) {
+        if matches!(
+            effective_perm_mode,
+            Some(AgyPermissionMode::Locked | AgyPermissionMode::Orchestrator)
+        ) {
             return AllowAlwaysMode::Hide;
         }
         if let Some(explicit) = self.approval_allow_always {
@@ -710,6 +742,13 @@ impl ResolvedConfig {
                 crate::agy_perms::validate_permissions_config(
                     &format!("profiles.{name}.permissions"),
                     perms,
+                )?;
+            }
+
+            if let Some(ref wperms) = p.worker_permissions {
+                crate::agy_perms::validate_permissions_config(
+                    &format!("profiles.{name}.worker_permissions"),
+                    wperms,
                 )?;
             }
 
@@ -1226,5 +1265,75 @@ mod tests {
                 Path::new("NONEXISTENT.md")
             );
         }
+    }
+
+    #[test]
+    fn orchestrator_mode_config_parsing_and_validation() {
+        let valid_toml = r#"
+[hub]
+name = "orch-test"
+state_db = "/tmp/tau-orch-cfg/tau.sqlite"
+[security]
+allowed_telegram_user_ids = [123456789]
+[backends.agy]
+kind = "acp"
+command = "/usr/local/bin/agy"
+args = ["acp", "--stdio", "--sandbox"]
+acp_mode = "auto"
+
+[profiles.main]
+enabled = true
+workspace = "/tmp/tau-orch-ws"
+primary_backend = "agy"
+approval_policy = "telegram_interactive"
+approval_allow_always = "show"
+
+[profiles.main.permissions]
+mode = "orchestrator"
+worker_mode = "trusted"
+worker_cli_dir_name = "tau-main-custom-worker"
+allow_memory_writes = true
+
+[profiles.main.worker_permissions]
+extra_dirs = ["/tmp/tau-orch-code"]
+"#;
+        let raw: TauConfig = toml::from_str(valid_toml).expect("valid TOML");
+        let resolved = ResolvedConfig::from_raw(raw).expect("valid ResolvedConfig");
+        let prof = &resolved.raw.profiles["main"];
+        let perms = prof.permissions.as_ref().unwrap();
+        assert_eq!(perms.mode, Some(AgyPermissionMode::Orchestrator));
+        assert_eq!(perms.worker_mode, Some(AgyPermissionMode::Trusted));
+        assert_eq!(
+            perms.worker_cli_dir_name.as_deref(),
+            Some("tau-main-custom-worker")
+        );
+        assert_eq!(perms.allow_memory_writes, Some(true));
+        assert_eq!(
+            prof.worker_permissions.as_ref().unwrap().extra_dirs,
+            vec!["/tmp/tau-orch-code".to_string()]
+        );
+        // Orchestrator always hides `Always Allow` even when `approval_allow_always = "show"`
+        assert_eq!(
+            prof.effective_allow_always_mode(resolved.raw.backends.get("agy")),
+            AllowAlwaysMode::Hide
+        );
+
+        // Reject invalid worker_cli_dir_name
+        let bad_worker_dir = valid_toml.replace("tau-main-custom-worker", "../escape");
+        let raw_bad: TauConfig = toml::from_str(&bad_worker_dir).unwrap();
+        let err = ResolvedConfig::from_raw(raw_bad).unwrap_err();
+        assert!(
+            err.to_string().contains("worker_cli_dir_name"),
+            "expected worker_cli_dir_name error, got: {err}"
+        );
+
+        // Reject relative path inside worker_permissions
+        let bad_worker_path = valid_toml.replace("/tmp/tau-orch-code", "relative/dir");
+        let raw_bad2: TauConfig = toml::from_str(&bad_worker_path).unwrap();
+        let err2 = ResolvedConfig::from_raw(raw_bad2).unwrap_err();
+        assert!(
+            err2.to_string().contains("worker_permissions"),
+            "expected worker_permissions path error, got: {err2}"
+        );
     }
 }

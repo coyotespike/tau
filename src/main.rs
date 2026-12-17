@@ -1170,9 +1170,10 @@ async fn main() -> Result<()> {
             let agy_summary: Vec<String> = managed_plans
                 .iter()
                 .map(|p| {
+                    let role = if p.is_worker { "[worker]" } else { "" };
                     format!(
-                        "{}/{}:{:?}({})",
-                        p.profile_name, p.backend_id, p.mode, p.cli_dir_name
+                        "{}/{}{}:{:?}({})",
+                        p.profile_name, p.backend_id, role, p.mode, p.cli_dir_name
                     )
                 })
                 .collect();

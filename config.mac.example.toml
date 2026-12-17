@@ -95,7 +95,7 @@ PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 LANG = "en_US.UTF-8"
 [backends.agy_neon_high.permissions]
 # Synced to ~/.gemini/antigravity-cli/<cli_dir_name>/settings.json (never touches personal settings.json)
-mode = "managed" # managed | trusted | locked
+mode = "managed" # managed | trusted | locked | orchestrator
 auto_add_state_dir = true
 seed_tau_commands = true
 # extra_dirs = ["~/Projects"]
@@ -166,7 +166,13 @@ env_passthrough = ["HOME", "USER", "TMPDIR"]
 
 [profiles.antigravity.permissions]
 cli_dir_name = "tau-antigravity"
-mode = "managed" # switch to "trusted" to opt into --dangerously-skip-permissions for local dev
+mode = "managed" # managed | trusted | locked | orchestrator
+# To enforce fast, non-blocking main chat while giving delegated workers full permissions:
+# mode = "orchestrator"
+# worker_mode = "trusted"          # defaults to "trusted" when mode = "orchestrator"
+# cli_dir_name = "tau-antigravity-orchestrator"
+# worker_cli_dir_name = "tau-antigravity-worker"
+# allow_memory_writes = true       # allow MEMORY.md, STATE.md, memory/* writes in main chat
 
 [profiles.antigravity.self_review]
 enabled = true

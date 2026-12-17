@@ -20,9 +20,10 @@ use crate::config::{
     BackendKind, ProfileConfig, ResolvedConfig,
 };
 
-const TAU_SEED_SUBCOMMANDS: [&str; 14] = [
+const TAU_SEED_SUBCOMMANDS: [&str; 16] = [
     "board",
     "usage",
+    "send",
     "send-media",
     "status",
     "delegate",
@@ -35,13 +36,53 @@ const TAU_SEED_SUBCOMMANDS: [&str; 14] = [
     "kv",
     "skills",
     "peer",
+    "solveit",
 ];
 
-/// Fully resolved managed `agy` permission plan for one `(profile, backend)` pair.
+/// Fast, non-blocking `tau` subcommands allowlisted in `mode = "orchestrator"`.
+pub const ORCHESTRATOR_TAU_SUBCOMMANDS: [&str; 16] = [
+    "delegate",
+    "job",
+    "status",
+    "search",
+    "memory",
+    "board",
+    "usage",
+    "peer",
+    "kv",
+    "insights",
+    "review",
+    "doctor",
+    "send",
+    "send-media",
+    "skills",
+    "solveit",
+];
+
+/// Heavy shell, build, VCS, runtime, network, and file-mutation binaries explicitly denied
+/// in `mode = "orchestrator"` so code/shell work must be delegated to background workers.
+pub const ORCHESTRATOR_DENY_COMMANDS: [&str; 42] = [
+    "bash", "sh", "zsh", "dash", "fish",
+    "cargo", "rustc", "rustup",
+    "git", "gh",
+    "ssh", "scp", "rsync", "sftp",
+    "python", "python3", "pip", "pip3", "uv",
+    "node", "npm", "npx", "pnpm", "yarn", "bun",
+    "curl", "wget",
+    "make", "cmake", "docker", "kubectl",
+    "sudo", "su",
+    "brew", "apt", "apt-get",
+    "rm", "mv", "cp", "chmod", "chown",
+    "go",
+];
+
+/// Fully resolved managed `agy` permission plan for one `(profile, backend)` pair
+/// (either the interactive session plan or its isolated background worker plan).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagedAgyPlan {
     pub profile_name: String,
     pub backend_id: String,
+    pub is_worker: bool,
     pub mode: AgyPermissionMode,
     pub cli_dir_name: String,
     pub run_as_user: Option<String>,
@@ -50,6 +91,10 @@ pub struct ManagedAgyPlan {
     pub allow_rules: Vec<String>,
     pub ask_rules: Vec<String>,
     pub deny_rules: Vec<String>,
+    /// When true (`mode = "orchestrator"`), seeds strict `agy` top-level settings
+    /// (`agentMode = ""`, `toolPermission = "request-review"`, `allowNonWorkspaceAccess = false`,
+    /// `enableTerminalSandbox = true`) and replaces `permissions.{allow,ask,deny}` cleanly.
+    pub strict_orchestrator_settings: bool,
 }
 
 /// Result summary for a synced managed `agy` settings file.
@@ -57,9 +102,30 @@ pub struct ManagedAgyPlan {
 pub struct SyncedAgyProfile {
     pub profile_name: String,
     pub backend_id: String,
+    pub is_worker: bool,
     pub mode: AgyPermissionMode,
     pub cli_dir_name: String,
     pub settings_path: PathBuf,
+}
+
+/// Factual runtime context note injected once when opening a fresh interactive session
+/// in `mode = "orchestrator"` so the agent immediately knows to delegate heavy work.
+pub fn format_orchestrator_session_note(
+    profile_name: &str,
+    worker_mode: Option<AgyPermissionMode>,
+) -> String {
+    let worker_desc = worker_mode.map(|m| m.as_str()).unwrap_or("trusted");
+    format!(
+        "[Runtime permissions: orchestrator mode — read-only workspace + memory writes + fast `tau` CLI commands only. Direct shell/code/file edits outside memory are auto-denied here; delegate heavy work with `tau delegate --profile {profile_name} --prompt \"...\"` (background workers run with `{worker_desc}` permissions).]"
+    )
+}
+
+/// Diagnostic hint logged whenever an interactive `mode = "orchestrator"` session attempts
+/// a non-allowlisted tool call that is auto-denied.
+pub fn format_orchestrator_denial_hint(profile_name: &str, tool_name: &str, title: &str) -> String {
+    format!(
+        "orchestrator mode auto-denied tool '{tool_name}' ({title}); delegate via `tau delegate --profile {profile_name} --prompt \"...\"`"
+    )
 }
 
 impl ManagedAgyPlan {
@@ -164,7 +230,9 @@ impl ManagedAgyPlan {
                     out.push("--dangerously-skip-permissions".to_string());
                 }
             }
-            AgyPermissionMode::Managed | AgyPermissionMode::Locked => {
+            AgyPermissionMode::Managed
+            | AgyPermissionMode::Locked
+            | AgyPermissionMode::Orchestrator => {
                 if !has_sandbox {
                     out.push("--sandbox".to_string());
                 }
@@ -189,10 +257,14 @@ impl ManagedAgyPlan {
     }
 }
 
-/// Validate a single `[backends.<name>.permissions]` or `[profiles.<name>.permissions]` block.
+/// Validate a single `[backends.<name>.permissions]`, `[profiles.<name>.permissions]`,
+/// or `[profiles.<name>.worker_permissions]` block.
 pub fn validate_permissions_config(scope: &str, perms: &AgyPermissionsConfig) -> Result<()> {
     if let Some(ref name) = perms.cli_dir_name {
         validate_cli_dir_name(scope, name)?;
+    }
+    if let Some(ref name) = perms.worker_cli_dir_name {
+        validate_cli_dir_name(&format!("{scope}.worker_cli_dir_name"), name)?;
     }
 
     for (field, paths) in [
@@ -259,27 +331,48 @@ pub fn validate_cli_dir_name(scope: &str, name: &str) -> Result<()> {
 pub fn validate_resolved_permissions(cfg: &ResolvedConfig) -> Result<()> {
     let plans = collect_managed_plans(cfg, None, None)?;
 
-    // Ensure no locked profile shares the same (user, cli_dir_name) as a non-locked profile.
-    type ProfileModeList<'a> = Vec<(&'a str, AgyPermissionMode)>;
+    // Ensure no locked profile shares the same (user, cli_dir_name) as a non-locked profile,
+    // and no orchestrator plan shares the same (user, cli_dir_name) as a non-orchestrator plan.
+    type ProfileModeList<'a> = Vec<(String, AgyPermissionMode)>;
     let mut by_key: BTreeMap<(Option<String>, String), ProfileModeList<'_>> = BTreeMap::new();
     for plan in &plans {
+        let role_tag = if plan.is_worker { "[worker]" } else { "" };
         validate_cli_dir_name(
-            &format!("profile '{}' / backend '{}'", plan.profile_name, plan.backend_id),
+            &format!(
+                "profile '{}{role_tag}' / backend '{}'",
+                plan.profile_name, plan.backend_id
+            ),
             &plan.cli_dir_name,
         )?;
         by_key
             .entry((plan.run_as_user.clone(), plan.cli_dir_name.clone()))
             .or_default()
-            .push((plan.profile_name.as_str(), plan.mode));
+            .push((format!("{}{role_tag}", plan.profile_name), plan.mode));
     }
 
     for ((user, cli_dir), entries) in by_key {
         let has_locked = entries.iter().any(|(_, m)| *m == AgyPermissionMode::Locked);
         let has_non_locked = entries.iter().any(|(_, m)| *m != AgyPermissionMode::Locked);
         if has_locked && has_non_locked {
-            let names: Vec<&str> = entries.iter().map(|(n, _)| *n).collect();
+            let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
             bail!(
                 "cli_dir_name '{}' (run_as_user={:?}) is shared by both locked and non-locked profiles: {:?}. Assign distinct cli_dir_name values for trust-tier isolation.",
+                cli_dir,
+                user,
+                names
+            );
+        }
+
+        let has_orch = entries
+            .iter()
+            .any(|(_, m)| *m == AgyPermissionMode::Orchestrator);
+        let has_non_orch = entries
+            .iter()
+            .any(|(_, m)| *m != AgyPermissionMode::Orchestrator);
+        if has_orch && has_non_orch {
+            let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
+            bail!(
+                "cli_dir_name '{}' (run_as_user={:?}) is shared by both orchestrator and non-orchestrator profiles/workers: {:?}. Assign distinct cli_dir_name / worker_cli_dir_name values for trust-tier isolation.",
                 cli_dir,
                 user,
                 names
@@ -290,7 +383,8 @@ pub fn validate_resolved_permissions(cfg: &ResolvedConfig) -> Result<()> {
     Ok(())
 }
 
-/// Collect all resolved managed `agy` plans across enabled profiles and their ACP backends.
+/// Collect all resolved managed `agy` plans across enabled profiles and their ACP backends
+/// (including separate background worker plans whenever configured or implied by `orchestrator`).
 /// Pure read-only (never touches disk).
 pub fn collect_managed_plans(
     cfg: &ResolvedConfig,
@@ -302,11 +396,26 @@ pub fn collect_managed_plans(
         if !profile.enabled {
             continue;
         }
-        let mut backend_ids: Vec<&str> = Vec::with_capacity(1 + profile.fallback_backends.len());
+        let mut backend_ids: Vec<&str> = Vec::with_capacity(4 + profile.fallback_backends.len());
         backend_ids.push(profile.primary_backend.as_str());
         for fb in &profile.fallback_backends {
             if !backend_ids.contains(&fb.as_str()) {
                 backend_ids.push(fb.as_str());
+            }
+        }
+        if let Some(ref wb) = profile.worker_backend {
+            if !backend_ids.contains(&wb.as_str()) {
+                backend_ids.push(wb.as_str());
+            }
+        }
+        if let Some(ref sb) = profile.solveit_backend {
+            if !backend_ids.contains(&sb.as_str()) {
+                backend_ids.push(sb.as_str());
+            }
+        }
+        if let Some(ref rb) = profile.self_review.backend {
+            if !backend_ids.contains(&rb.as_str()) {
+                backend_ids.push(rb.as_str());
             }
         }
         for backend_id in backend_ids {
@@ -322,13 +431,63 @@ pub fn collect_managed_plans(
                 )? {
                     plans.push(plan);
                 }
+                if let Some(wplan) = resolve_worker_managed_plan(
+                    cfg,
+                    profile_name,
+                    profile,
+                    backend_id,
+                    backend,
+                    gemini_dir_override,
+                    tau_exe_override,
+                )? {
+                    if wplan.is_worker {
+                        plans.push(wplan);
+                    }
+                }
             }
         }
     }
     Ok(plans)
 }
 
-/// Resolve the effective managed `agy` permission plan for a single `(profile, backend)` pair.
+/// Resolve the effective managed `agy` plan for a turn, dispatching to the isolated worker
+/// plan when `is_worker == true` (detached background jobs, isolated triggers, self-review)
+/// and the interactive plan otherwise.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_effective_plan_for_turn(
+    cfg: &ResolvedConfig,
+    profile_name: &str,
+    profile: &ProfileConfig,
+    backend_id: &str,
+    backend: &BackendConfig,
+    is_worker: bool,
+    gemini_dir_override: Option<&Path>,
+    tau_exe_override: Option<&Path>,
+) -> Result<Option<ManagedAgyPlan>> {
+    if is_worker {
+        resolve_worker_managed_plan(
+            cfg,
+            profile_name,
+            profile,
+            backend_id,
+            backend,
+            gemini_dir_override,
+            tau_exe_override,
+        )
+    } else {
+        resolve_managed_plan(
+            cfg,
+            profile_name,
+            profile,
+            backend_id,
+            backend,
+            gemini_dir_override,
+            tau_exe_override,
+        )
+    }
+}
+
+/// Resolve the effective managed `agy` permission plan for an interactive `(profile, backend)` pair.
 /// Returns `Ok(None)` when managed permissions are not configured for this pair (preserving
 /// 100% backward compatibility with existing configs and non-`agy` ACP backends).
 pub fn resolve_managed_plan(
@@ -362,15 +521,159 @@ pub fn resolve_managed_plan(
             }
         });
 
-    // Determine effective cli_dir_name (auto-derived if omitted so personal settings.json is never touched)
-    let cli_dir_name = p_perms
-        .and_then(|p| p.cli_dir_name.clone())
-        .or_else(|| b_perms.and_then(|b| b.cli_dir_name.clone()))
-        .or_else(|| extract_flag_value(&backend.args, "--cli_dir_name"))
-        .unwrap_or_else(|| format!("tau-{}", sanitize_cli_dir_component(profile_name)));
+    // Determine effective cli_dir_name (auto-derived if omitted so personal settings.json is never touched).
+    // If a profile explicitly opts into `orchestrator`, avoid inheriting a shared backend `cli_dir_name`
+    // that might belong to a non-orchestrator profile.
+    let cli_dir_name = if mode == AgyPermissionMode::Orchestrator && p_perms.is_some() {
+        p_perms
+            .and_then(|p| p.cli_dir_name.clone())
+            .unwrap_or_else(|| {
+                format!("tau-{}-orchestrator", sanitize_cli_dir_component(profile_name))
+            })
+    } else {
+        p_perms
+            .and_then(|p| p.cli_dir_name.clone())
+            .or_else(|| b_perms.and_then(|b| b.cli_dir_name.clone()))
+            .or_else(|| extract_flag_value(&backend.args, "--cli_dir_name"))
+            .unwrap_or_else(|| {
+                if mode == AgyPermissionMode::Orchestrator {
+                    format!("tau-{}-orchestrator", sanitize_cli_dir_component(profile_name))
+                } else {
+                    format!("tau-{}", sanitize_cli_dir_component(profile_name))
+                }
+            })
+    };
 
+    build_plan_from_sources(
+        cfg,
+        profile_name,
+        profile,
+        backend_id,
+        backend,
+        false,
+        mode,
+        cli_dir_name,
+        b_perms,
+        p_perms,
+        gemini_dir_override,
+        tau_exe_override,
+    )
+    .map(Some)
+}
+
+/// Resolve the effective managed `agy` permission plan for detached background workers
+/// (`tau delegate`, `/bg`, isolated triggers, self-review).
+///
+/// When the profile's interactive mode is `Orchestrator`, or when `worker_mode`,
+/// `worker_cli_dir_name`, or `[profiles.<name>.worker_permissions]` is configured,
+/// returns an isolated worker plan (defaulting to `Trusted` + `tau-<profile>-worker` for
+/// `Orchestrator` profiles). Otherwise falls back identically to `resolve_managed_plan`.
+pub fn resolve_worker_managed_plan(
+    cfg: &ResolvedConfig,
+    profile_name: &str,
+    profile: &ProfileConfig,
+    backend_id: &str,
+    backend: &BackendConfig,
+    gemini_dir_override: Option<&Path>,
+    tau_exe_override: Option<&Path>,
+) -> Result<Option<ManagedAgyPlan>> {
+    if backend.kind != BackendKind::Acp {
+        return Ok(None);
+    }
+    if backend.permissions.is_none()
+        && profile.permissions.is_none()
+        && profile.worker_permissions.is_none()
+    {
+        return Ok(None);
+    }
+
+    let b_perms = backend.permissions.as_ref();
+    let p_perms = profile.permissions.as_ref();
+    let w_perms = profile.worker_permissions.as_ref();
+
+    let main_mode = p_perms
+        .and_then(|p| p.mode)
+        .or_else(|| b_perms.and_then(|b| b.mode))
+        .unwrap_or_else(|| {
+            if profile.approval_policy == ApprovalPolicy::DenyAll && profile.policy_locked {
+                AgyPermissionMode::Locked
+            } else {
+                AgyPermissionMode::Managed
+            }
+        });
+
+    let has_worker_override = w_perms.is_some()
+        || p_perms.and_then(|p| p.worker_mode).is_some()
+        || p_perms.and_then(|p| p.worker_cli_dir_name.as_ref()).is_some()
+        || b_perms.and_then(|b| b.worker_mode).is_some()
+        || b_perms.and_then(|b| b.worker_cli_dir_name.as_ref()).is_some()
+        || main_mode == AgyPermissionMode::Orchestrator;
+
+    if !has_worker_override {
+        return resolve_managed_plan(
+            cfg,
+            profile_name,
+            profile,
+            backend_id,
+            backend,
+            gemini_dir_override,
+            tau_exe_override,
+        );
+    }
+
+    let worker_mode = w_perms
+        .and_then(|w| w.mode)
+        .or_else(|| p_perms.and_then(|p| p.worker_mode))
+        .or_else(|| b_perms.and_then(|b| b.worker_mode))
+        .unwrap_or_else(|| {
+            if main_mode == AgyPermissionMode::Orchestrator {
+                AgyPermissionMode::Trusted
+            } else {
+                main_mode
+            }
+        });
+
+    let worker_cli_dir_name = w_perms
+        .and_then(|w| w.cli_dir_name.clone())
+        .or_else(|| p_perms.and_then(|p| p.worker_cli_dir_name.clone()))
+        .or_else(|| b_perms.and_then(|b| b.worker_cli_dir_name.clone()))
+        .unwrap_or_else(|| format!("tau-{}-worker", sanitize_cli_dir_component(profile_name)));
+
+    build_plan_from_sources(
+        cfg,
+        profile_name,
+        profile,
+        backend_id,
+        backend,
+        true,
+        worker_mode,
+        worker_cli_dir_name,
+        b_perms,
+        w_perms,
+        gemini_dir_override,
+        tau_exe_override,
+    )
+    .map(Some)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_plan_from_sources(
+    cfg: &ResolvedConfig,
+    profile_name: &str,
+    profile: &ProfileConfig,
+    backend_id: &str,
+    backend: &BackendConfig,
+    is_worker: bool,
+    mode: AgyPermissionMode,
+    cli_dir_name: String,
+    b_perms: Option<&AgyPermissionsConfig>,
+    p_perms: Option<&AgyPermissionsConfig>,
+    gemini_dir_override: Option<&Path>,
+    tau_exe_override: Option<&Path>,
+) -> Result<ManagedAgyPlan> {
+    let role_tag = if is_worker { "[worker]" } else { "" };
     validate_cli_dir_name(
-        &format!("profile '{profile_name}' / backend '{backend_id}'"),
+        &format!("profile '{profile_name}{role_tag}' / backend '{backend_id}'"),
         &cli_dir_name,
     )?;
 
@@ -381,12 +684,21 @@ pub fn resolve_managed_plan(
     };
 
     // Determine boolean defaults based on mode
-    let (auto_add_state_dir, seed_tau_commands) = match mode {
+    let (auto_add_state_dir, seed_tau_commands, allow_memory_writes) = match mode {
         AgyPermissionMode::Locked => {
             let src = p_perms.or(b_perms);
             (
                 src.and_then(|s| s.auto_add_state_dir).unwrap_or(false),
                 src.and_then(|s| s.seed_tau_commands).unwrap_or(false),
+                false,
+            )
+        }
+        AgyPermissionMode::Orchestrator => {
+            let src = p_perms.or(b_perms);
+            (
+                src.and_then(|s| s.auto_add_state_dir).unwrap_or(false),
+                src.and_then(|s| s.seed_tau_commands).unwrap_or(true),
+                src.and_then(|s| s.allow_memory_writes).unwrap_or(true),
             )
         }
         AgyPermissionMode::Managed | AgyPermissionMode::Trusted => (
@@ -398,12 +710,17 @@ pub fn resolve_managed_plan(
                 .and_then(|p| p.seed_tau_commands)
                 .or_else(|| b_perms.and_then(|b| b.seed_tau_commands))
                 .unwrap_or(true),
+            false,
         ),
     };
 
-    // In `Locked` mode on a profile, NEVER inherit permissive allowlists from a shared backend.
-    let inherit_backend_allowlists =
-        !(mode == AgyPermissionMode::Locked && p_perms.is_some());
+    // In `Locked` or `Orchestrator` mode, NEVER inherit permissive allowlists or extra_dirs
+    // from a shared backend.
+    let inherit_backend_allowlists = match mode {
+        AgyPermissionMode::Locked => p_perms.is_none(),
+        AgyPermissionMode::Orchestrator => false,
+        AgyPermissionMode::Managed | AgyPermissionMode::Trusted => true,
+    };
 
     let collect_merged = |f: fn(&AgyPermissionsConfig) -> &[String], inherit_backend: bool| -> Vec<String> {
         let mut combined = Vec::new();
@@ -463,6 +780,25 @@ pub fn resolve_managed_plan(
 
     // Build `allow_rules`
     let mut allow_rules: Vec<String> = Vec::new();
+    if mode == AgyPermissionMode::Orchestrator {
+        // Read-only workspace access (MEMORY.md, STATE.md, AGENTS.md, .tau-jobs/*, etc.)
+        let ws = expand_path_for_home(profile.workspace.trim(), target_home.as_deref())?;
+        push_unique(&mut allow_rules, format!("read_file({})", ws.display()));
+        if allow_memory_writes {
+            push_unique(
+                &mut allow_rules,
+                format!("write_file({})", ws.join("MEMORY.md").display()),
+            );
+            push_unique(
+                &mut allow_rules,
+                format!("write_file({})", ws.join("STATE.md").display()),
+            );
+            push_unique(
+                &mut allow_rules,
+                format!("write_file({})", ws.join("memory").display()),
+            );
+        }
+    }
     for raw in &raw_read_paths {
         let expanded = expand_path_for_home(raw.trim(), target_home.as_deref())?;
         push_unique(&mut allow_rules, format!("read_file({})", expanded.display()));
@@ -487,13 +823,25 @@ pub fn resolve_managed_plan(
         let detected_exe = tau_exe_override
             .map(PathBuf::from)
             .or_else(|| std::env::current_exe().ok());
-        for sub in TAU_SEED_SUBCOMMANDS {
+        let subs: &[&str] = if mode == AgyPermissionMode::Orchestrator {
+            &ORCHESTRATOR_TAU_SUBCOMMANDS
+        } else {
+            &TAU_SEED_SUBCOMMANDS
+        };
+        for sub in subs {
+            if mode == AgyPermissionMode::Orchestrator {
+                // Seed both POSIX word-prefix (`agy` v1.5+ schema) and glob-prefix forms.
+                push_unique(&mut allow_rules, format!("command(tau {sub})"));
+            }
             push_unique(&mut allow_rules, format!("command(tau {sub}*)"));
         }
         if let Some(ref exe) = detected_exe {
             let exe_str = exe.display().to_string();
             if !exe_str.is_empty() && exe_str != "tau" {
-                for sub in TAU_SEED_SUBCOMMANDS {
+                for sub in subs {
+                    if mode == AgyPermissionMode::Orchestrator {
+                        push_unique(&mut allow_rules, format!("command({exe_str} {sub})"));
+                    }
                     push_unique(&mut allow_rules, format!("command({exe_str} {sub}*)"));
                 }
             }
@@ -528,6 +876,29 @@ pub fn resolve_managed_plan(
                 );
             }
         }
+    } else if mode == AgyPermissionMode::Orchestrator {
+        for cmd in ORCHESTRATOR_DENY_COMMANDS {
+            push_unique(&mut deny_rules, format!("command({cmd})"));
+        }
+        if let Some(ref home) = target_home {
+            for rel in [".ssh", ".gemini"] {
+                let sensitive = home.join(rel);
+                push_unique(
+                    &mut deny_rules,
+                    format!("read_file({})", sensitive.display()),
+                );
+                push_unique(
+                    &mut deny_rules,
+                    format!("write_file({})", sensitive.display()),
+                );
+            }
+            // Block writing to ~/.config/tau (keep read access so `tau delegate` can load config/secrets).
+            let tau_cfg_dir = home.join(".config/tau");
+            push_unique(
+                &mut deny_rules,
+                format!("write_file({})", tau_cfg_dir.display()),
+            );
+        }
     }
 
     // Ensure deny rules never remain in allow_rules
@@ -545,9 +916,10 @@ pub fn resolve_managed_plan(
         profile.run_as_user.as_deref(),
     );
 
-    Ok(Some(ManagedAgyPlan {
+    Ok(ManagedAgyPlan {
         profile_name: profile_name.to_string(),
         backend_id: backend_id.to_string(),
+        is_worker,
         mode,
         cli_dir_name,
         run_as_user: profile.run_as_user.clone(),
@@ -556,7 +928,8 @@ pub fn resolve_managed_plan(
         allow_rules,
         ask_rules,
         deny_rules,
-    }))
+        strict_orchestrator_settings: mode == AgyPermissionMode::Orchestrator,
+    })
 }
 
 /// Sync all managed `agy` `settings.json` files for enabled profiles.
@@ -586,11 +959,18 @@ pub fn sync_all_managed_permissions(
             );
         };
 
-        match sync_settings_file(path, &plan.allow_rules, &plan.ask_rules, &plan.deny_rules) {
+        match sync_settings_file_with_options(
+            path,
+            &plan.allow_rules,
+            &plan.ask_rules,
+            &plan.deny_rules,
+            plan.strict_orchestrator_settings,
+        ) {
             Ok(()) => {
                 info!(
                     profile = %plan.profile_name,
                     backend = %plan.backend_id,
+                    is_worker = plan.is_worker,
                     mode = ?plan.mode,
                     cli_dir_name = %plan.cli_dir_name,
                     settings_path = %path.display(),
@@ -602,6 +982,7 @@ pub fn sync_all_managed_permissions(
                 synced.push(SyncedAgyProfile {
                     profile_name: plan.profile_name,
                     backend_id: plan.backend_id,
+                    is_worker: plan.is_worker,
                     mode: plan.mode,
                     cli_dir_name: plan.cli_dir_name,
                     settings_path: path.clone(),
@@ -632,6 +1013,23 @@ pub fn merge_settings_json(
     managed_ask: &[String],
     managed_deny: &[String],
 ) -> Result<String> {
+    merge_settings_json_with_options(existing, managed_allow, managed_ask, managed_deny, false)
+}
+
+/// Merge managed permission rules into `settings.json`.
+///
+/// When `strict_orchestrator` is `true` (`mode = "orchestrator"`), writes schema-valid `agy`
+/// top-level guardrails (`agentMode = ""`, `toolPermission = "request-review"`,
+/// `allowNonWorkspaceAccess = false`, `enableTerminalSandbox = true`) and replaces
+/// `permissions.{allow,ask,deny}` cleanly with the exact managed lists so stale permissive
+/// grants cannot persist while still preserving unrelated keys (`$schema`, `theme`, etc.).
+pub fn merge_settings_json_with_options(
+    existing: Option<&str>,
+    managed_allow: &[String],
+    managed_ask: &[String],
+    managed_deny: &[String],
+    strict_orchestrator: bool,
+) -> Result<String> {
     let mut root: Map<String, Value> = match existing {
         Some(raw) if !raw.trim().is_empty() => {
             let val: Value =
@@ -644,6 +1042,16 @@ pub fn merge_settings_json(
         _ => Map::new(),
     };
 
+    if strict_orchestrator {
+        root.insert("agentMode".to_string(), Value::String(String::new()));
+        root.insert(
+            "toolPermission".to_string(),
+            Value::String("request-review".to_string()),
+        );
+        root.insert("allowNonWorkspaceAccess".to_string(), Value::Bool(false));
+        root.insert("enableTerminalSandbox".to_string(), Value::Bool(true));
+    }
+
     let perms_entry = root
         .entry("permissions".to_string())
         .or_insert_with(|| Value::Object(Map::new()));
@@ -653,12 +1061,22 @@ pub fn merge_settings_json(
 
     let deny_set: HashSet<&str> = managed_deny.iter().map(String::as_str).collect();
 
-    let mut merged_allow = merge_rule_array(perms_obj.get("allow"), managed_allow)?;
+    let (mut merged_allow, merged_ask, merged_deny) = if strict_orchestrator {
+        (
+            merge_rule_array(None, managed_allow)?,
+            merge_rule_array(None, managed_ask)?,
+            merge_rule_array(None, managed_deny)?,
+        )
+    } else {
+        (
+            merge_rule_array(perms_obj.get("allow"), managed_allow)?,
+            merge_rule_array(perms_obj.get("ask"), managed_ask)?,
+            merge_rule_array(perms_obj.get("deny"), managed_deny)?,
+        )
+    };
     if !deny_set.is_empty() {
         merged_allow.retain(|r| !deny_set.contains(r.as_str()));
     }
-    let merged_ask = merge_rule_array(perms_obj.get("ask"), managed_ask)?;
-    let merged_deny = merge_rule_array(perms_obj.get("deny"), managed_deny)?;
 
     perms_obj.insert(
         "allow".to_string(),
@@ -685,6 +1103,18 @@ pub fn sync_settings_file(
     managed_ask: &[String],
     managed_deny: &[String],
 ) -> Result<()> {
+    sync_settings_file_with_options(path, managed_allow, managed_ask, managed_deny, false)
+}
+
+/// Atomically read-merge-write a managed `settings.json` file with optional strict orchestrator
+/// enforcement and `0600` permissions on Unix.
+pub fn sync_settings_file_with_options(
+    path: &Path,
+    managed_allow: &[String],
+    managed_ask: &[String],
+    managed_deny: &[String],
+    strict_orchestrator: bool,
+) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| anyhow!("settings path {} has no parent directory", path.display()))?;
@@ -698,11 +1128,12 @@ pub fn sync_settings_file(
         None
     };
 
-    let merged = merge_settings_json(
+    let merged = merge_settings_json_with_options(
         existing.as_deref(),
         managed_allow,
         managed_ask,
         managed_deny,
+        strict_orchestrator,
     )
     .with_context(|| format!("failed to merge managed permissions into {}", path.display()))?;
 
@@ -1140,6 +1571,7 @@ primary_backend = "agy"
         let managed_plan = ManagedAgyPlan {
             profile_name: "dev".into(),
             backend_id: "agy".into(),
+            is_worker: false,
             mode: AgyPermissionMode::Managed,
             cli_dir_name: "tau-dev".into(),
             run_as_user: None,
@@ -1151,6 +1583,7 @@ primary_backend = "agy"
             allow_rules: vec![],
             ask_rules: vec![],
             deny_rules: vec![],
+            strict_orchestrator_settings: false,
         };
         let base = vec![
             "acp".into(),
@@ -1206,6 +1639,7 @@ primary_backend = "agy"
         let locked_plan = ManagedAgyPlan {
             profile_name: "gmail".into(),
             backend_id: "agy".into(),
+            is_worker: false,
             mode: AgyPermissionMode::Locked,
             cli_dir_name: "tau-gmail".into(),
             run_as_user: None,
@@ -1214,6 +1648,7 @@ primary_backend = "agy"
             allow_rules: vec![],
             ask_rules: vec![],
             deny_rules: vec![],
+            strict_orchestrator_settings: false,
         };
         let eff_locked = locked_plan.build_effective_args(&[
             "acp".into(),
@@ -1521,5 +1956,329 @@ mode = "locked"
             allow.iter().filter(|r| **r == "command(cargo test*)").count(),
             1
         );
+    }
+
+    #[test]
+    fn orchestrator_plan_seeds_fast_tau_commands_memory_writes_and_isolated_trusted_worker() {
+        let tmp = TempDir::new().unwrap();
+        let gemini_dir = tmp.path().join(".gemini");
+        let cfg = parse_resolved(
+            r#"
+[hub]
+name = "orch-unit"
+state_db = "/tmp/tau-orch-state/tau.sqlite"
+[security]
+allowed_telegram_user_ids = [123456789]
+[backends.agy]
+kind = "acp"
+command = "/usr/local/bin/agy"
+args = ["acp", "--stdio", "--dangerously-skip-permissions"]
+[backends.agy.permissions]
+mode = "managed"
+extra_dirs = ["/tmp/dev-projects"]
+allowed_commands = ["cargo test*", "git status*"]
+
+[profiles.main]
+enabled = true
+workspace = "/tmp/tau-orch-main"
+primary_backend = "agy"
+[profiles.main.permissions]
+mode = "orchestrator"
+"#,
+        );
+
+        let plans = collect_managed_plans(&cfg, Some(&gemini_dir), Some(Path::new("/opt/bin/tau")))
+            .unwrap();
+        assert_eq!(plans.len(), 2, "expected interactive orchestrator + worker plans");
+
+        let orch = plans.iter().find(|p| !p.is_worker).unwrap();
+        let worker = plans.iter().find(|p| p.is_worker).unwrap();
+
+        // Interactive orchestrator plan checks
+        assert_eq!(orch.mode, AgyPermissionMode::Orchestrator);
+        assert_eq!(orch.cli_dir_name, "tau-main-orchestrator");
+        assert!(orch.strict_orchestrator_settings);
+        assert!(
+            orch.extra_dirs.is_empty(),
+            "orchestrator must not inherit backend extra_dirs or state_dir by default; got {:?}",
+            orch.extra_dirs
+        );
+        assert!(
+            !orch.allow_rules.contains(&"command(cargo test*)".to_string()),
+            "orchestrator must not inherit backend allowed_commands"
+        );
+        assert!(
+            orch.allow_rules
+                .contains(&"read_file(/tmp/tau-orch-main)".to_string())
+        );
+        assert!(
+            orch.allow_rules
+                .contains(&"write_file(/tmp/tau-orch-main/MEMORY.md)".to_string())
+        );
+        assert!(
+            orch.allow_rules
+                .contains(&"write_file(/tmp/tau-orch-main/STATE.md)".to_string())
+        );
+        assert!(
+            orch.allow_rules
+                .contains(&"write_file(/tmp/tau-orch-main/memory)".to_string())
+        );
+        for sub in [
+            "delegate",
+            "job",
+            "status",
+            "search",
+            "memory",
+            "board",
+            "usage",
+            "peer",
+            "kv",
+            "insights",
+            "review",
+            "doctor",
+            "send",
+            "send-media",
+        ] {
+            assert!(
+                orch.allow_rules.contains(&format!("command(tau {sub})")),
+                "missing command(tau {sub})"
+            );
+            assert!(
+                orch.allow_rules.contains(&format!("command(tau {sub}*)")),
+                "missing command(tau {sub}*)"
+            );
+            assert!(
+                orch.allow_rules
+                    .contains(&format!("command(/opt/bin/tau {sub})")),
+                "missing command(/opt/bin/tau {sub})"
+            );
+        }
+        for denied in ["bash", "sh", "cargo", "git", "ssh", "python3", "curl"] {
+            assert!(
+                orch.deny_rules.contains(&format!("command({denied})")),
+                "missing command({denied}) in orchestrator deny_rules"
+            );
+        }
+
+        let orch_args = orch.build_effective_args(&cfg.raw.backends["agy"].args);
+        assert!(
+            !orch_args.contains(&"--dangerously-skip-permissions".to_string()),
+            "orchestrator must strip --dangerously-skip-permissions; got {orch_args:?}"
+        );
+        assert!(orch_args.contains(&"--sandbox".to_string()));
+        assert!(
+            orch_args
+                .windows(2)
+                .any(|w| w == ["--cli_dir_name", "tau-main-orchestrator"])
+        );
+
+        // Worker plan checks (auto-defaults to Trusted with isolated cli_dir_name)
+        assert_eq!(worker.mode, AgyPermissionMode::Trusted);
+        assert_eq!(worker.cli_dir_name, "tau-main-worker");
+        assert!(!worker.strict_orchestrator_settings);
+        assert!(worker.extra_dirs.contains(&PathBuf::from("/tmp/dev-projects")));
+        assert!(worker.extra_dirs.contains(&PathBuf::from("/tmp/tau-orch-state")));
+        assert!(worker.allow_rules.contains(&"command(cargo test*)".to_string()));
+
+        let worker_args = worker.build_effective_args(&[
+            "acp".into(),
+            "--stdio".into(),
+            "--sandbox".into(),
+        ]);
+        assert!(worker_args.contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(!worker_args.contains(&"--sandbox".to_string()));
+        assert!(
+            worker_args
+                .windows(2)
+                .any(|w| w == ["--cli_dir_name", "tau-main-worker"])
+        );
+    }
+
+    #[test]
+    fn orchestrator_allow_memory_writes_false_is_strictly_read_only() {
+        let cfg = parse_resolved(
+            r#"
+[hub]
+name = "orch-ro"
+state_db = "/tmp/tau-orch-ro/tau.sqlite"
+[security]
+allowed_telegram_user_ids = [123456789]
+[backends.agy]
+kind = "acp"
+command = "/usr/local/bin/agy"
+[profiles.ro]
+enabled = true
+workspace = "/tmp/tau-ro-ws"
+primary_backend = "agy"
+[profiles.ro.permissions]
+mode = "orchestrator"
+allow_memory_writes = false
+worker_mode = "managed"
+"#,
+        );
+
+        let orch = resolve_managed_plan(
+            &cfg,
+            "ro",
+            &cfg.raw.profiles["ro"],
+            "agy",
+            &cfg.raw.backends["agy"],
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(orch.allow_rules.contains(&"read_file(/tmp/tau-ro-ws)".to_string()));
+        assert!(
+            !orch.allow_rules.iter().any(|r| r.starts_with("write_file(")),
+            "read-only orchestrator must have no write_file allow rules; got {:?}",
+            orch.allow_rules
+        );
+
+        let worker = resolve_worker_managed_plan(
+            &cfg,
+            "ro",
+            &cfg.raw.profiles["ro"],
+            "agy",
+            &cfg.raw.backends["agy"],
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(worker.mode, AgyPermissionMode::Managed);
+        assert_eq!(worker.cli_dir_name, "tau-ro-worker");
+        let wargs = worker.build_effective_args(&["acp".into(), "--stdio".into()]);
+        assert!(wargs.contains(&"--sandbox".to_string()));
+        assert!(!wargs.contains(&"--dangerously-skip-permissions".to_string()));
+    }
+
+    #[test]
+    fn orchestrator_settings_sync_enforces_strict_agy_keys_and_isolates_worker_file() {
+        let tmp = TempDir::new().unwrap();
+        let gemini_dir = tmp.path().join(".gemini");
+        let cfg = parse_resolved(
+            r#"
+[hub]
+name = "orch-sync"
+state_db = "/tmp/tau-orch-sync/tau.sqlite"
+[security]
+allowed_telegram_user_ids = [123456789]
+[backends.agy]
+kind = "acp"
+command = "/usr/local/bin/agy"
+args = ["acp", "--stdio", "--sandbox"]
+[backends.agy.permissions]
+mode = "managed"
+allowed_commands = ["cargo test*"]
+
+[profiles.main]
+enabled = true
+workspace = "/tmp/tau-orch-sync-ws"
+primary_backend = "agy"
+[profiles.main.permissions]
+mode = "orchestrator"
+"#,
+        );
+
+        let orch_path = gemini_dir.join("antigravity-cli/tau-main-orchestrator/settings.json");
+        let worker_path = gemini_dir.join("antigravity-cli/tau-main-worker/settings.json");
+        std::fs::create_dir_all(orch_path.parent().unwrap()).unwrap();
+        // Seed stale permissive keys that strict orchestrator sync must scrub while preserving theme
+        std::fs::write(
+            &orch_path,
+            r#"{
+  "theme": "dark",
+  "agentMode": "auto",
+  "toolPermission": "always-proceed",
+  "allowNonWorkspaceAccess": true,
+  "permissions": {
+    "allow": ["command(cargo test*)", "command(bash *)"],
+    "ask": [],
+    "deny": []
+  }
+}"#,
+        )
+        .unwrap();
+
+        let synced = sync_all_managed_permissions(&cfg, Some(&gemini_dir)).unwrap();
+        assert_eq!(synced.len(), 2);
+        assert!(orch_path.exists());
+        assert!(worker_path.exists());
+        assert!(!gemini_dir.join("antigravity-cli/settings.json").exists());
+
+        let orch_doc: Value =
+            serde_json::from_str(&std::fs::read_to_string(&orch_path).unwrap()).unwrap();
+        assert_eq!(orch_doc["theme"], "dark");
+        assert_eq!(orch_doc["agentMode"], "");
+        assert_eq!(orch_doc["toolPermission"], "request-review");
+        assert_eq!(orch_doc["allowNonWorkspaceAccess"], false);
+        assert_eq!(orch_doc["enableTerminalSandbox"], true);
+
+        let orch_allow: Vec<&str> = orch_doc["permissions"]["allow"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(orch_allow.contains(&"command(tau delegate)"));
+        assert!(orch_allow.contains(&"command(tau delegate*)"));
+        assert!(!orch_allow.contains(&"command(cargo test*)"));
+        assert!(!orch_allow.contains(&"command(bash *)"));
+
+        let orch_deny: Vec<&str> = orch_doc["permissions"]["deny"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(orch_deny.contains(&"command(bash)"));
+        assert!(orch_deny.contains(&"command(cargo)"));
+        assert!(orch_deny.contains(&"command(git)"));
+
+        let worker_doc: Value =
+            serde_json::from_str(&std::fs::read_to_string(&worker_path).unwrap()).unwrap();
+        assert!(worker_doc.get("agentMode").is_none());
+        assert!(worker_doc.get("toolPermission").is_none());
+        let worker_allow: Vec<&str> = worker_doc["permissions"]["allow"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(worker_allow.contains(&"command(cargo test*)"));
+    }
+
+    #[test]
+    fn orchestrator_rejects_cli_dir_collision_with_worker_and_session_note_is_compliant() {
+        let collision = r#"
+[hub]
+name = "orch-collide"
+state_db = "/tmp/tau-orch-col/tau.sqlite"
+[security]
+allowed_telegram_user_ids = [123456789]
+[backends.agy]
+kind = "acp"
+command = "/usr/local/bin/agy"
+[profiles.main]
+enabled = true
+workspace = "/tmp/tau-orch-col-ws"
+primary_backend = "agy"
+[profiles.main.permissions]
+mode = "orchestrator"
+cli_dir_name = "tau-main-worker"
+"#;
+        let raw: TauConfig = toml::from_str(collision).unwrap();
+        let err = ResolvedConfig::from_raw(raw).unwrap_err();
+        assert!(
+            err.to_string().contains("orchestrator and non-orchestrator"),
+            "expected orchestrator collision error, got: {err}"
+        );
+
+        let note = format_orchestrator_session_note("antigravity", Some(AgyPermissionMode::Trusted));
+        assert!(note.contains("tau delegate --profile antigravity --prompt"));
+        assert!(note.contains("trusted"));
+        crate::kanban::lint_prompt_is_compliant(&note)
+            .expect("orchestrator runtime note must pass G1 compliance lint");
     }
 }

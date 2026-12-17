@@ -125,7 +125,10 @@ LANG = "en_US.UTF-8"
 [backends.agy_default.permissions]
 # Managed isolated settings under ~/.gemini/antigravity-cli/tau-<profile>/settings.json
 # Personal ~/.gemini/antigravity-cli/settings.json is never modified.
-mode = "managed" # managed | trusted | locked
+mode = "managed" # managed | trusted | locked | orchestrator
+# Tip: set mode = "orchestrator" + worker_mode = "trusted" on a profile so interactive main
+# chat can only run fast `tau` commands + memory writes while `/bg` & `tau delegate` workers
+# automatically launch with full trusted permissions in `tau-<profile>-worker`.
 auto_add_state_dir = true
 seed_tau_commands = true
 
@@ -273,6 +276,14 @@ approval_allow_always = "show"           # show | downgrade_to_once | hide (unlo
 approval_timeout_secs = 300
 policy_locked = false
 env_passthrough = ["HOME", "USER", "TMPDIR"]
+
+# Optional orchestrator mode: lock interactive main chat to fast `tau` commands + workspace reads/memory
+# writes while background workers (`tau delegate`, `/bg`) automatically get full `trusted` permissions:
+# [profiles.default.permissions]
+# mode = "orchestrator"
+# worker_mode = "trusted"
+# # worker_cli_dir_name = "tau-default-worker"  # auto-derived if omitted
+# # allow_memory_writes = true                  # MEMORY.md, STATE.md, memory/*
 
 [profiles.default.self_review]
 enabled = true
