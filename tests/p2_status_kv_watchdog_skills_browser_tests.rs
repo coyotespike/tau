@@ -399,6 +399,7 @@ default_chat_id = 123456789
         job_id: "bg-1".to_string(),
         profile_name: "default".to_string(),
         chat_id: 123456789,
+        thread_id: None,
         backend_id: "mock_acp".to_string(),
         workspace: ws.display().to_string(),
         prompt_preview: "running task".to_string(),

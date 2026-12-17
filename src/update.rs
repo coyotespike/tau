@@ -40,6 +40,10 @@ const MAX_ANCESTOR_DEPTH: usize = 64;
 const DETECTION_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_HEALTH_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Default maximum wait for active background jobs to drain before restarting (10 minutes).
+pub const DEFAULT_JOB_WAIT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Default poll interval while waiting for active background jobs to drain.
+pub const DEFAULT_JOB_WAIT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// CLI / programmatic options for `tau update`.
 #[derive(Debug, Clone)]
@@ -58,6 +62,11 @@ pub struct UpdateOptions {
     pub detach_restart: bool,
     /// Disable auto-switching to a detached restart when invoked from inside the tau service.
     pub no_auto_detach: bool,
+    /// Skip waiting for active background jobs to drain before restarting.
+    pub no_wait_jobs: bool,
+    /// Maximum seconds to wait for active background jobs to drain before restarting anyway.
+    /// Defaults to `hub.update_job_wait_secs` (600s = 10 min).
+    pub wait_jobs_timeout_secs: Option<u64>,
     pub service: Option<String>,
     pub codesign_identity: Option<String>,
     pub skip_config_check: bool,
@@ -79,6 +88,8 @@ impl UpdateOptions {
             no_restart: false,
             detach_restart: false,
             no_auto_detach: false,
+            no_wait_jobs: false,
+            wait_jobs_timeout_secs: None,
             service: None,
             codesign_identity: None,
             skip_config_check: false,
@@ -94,6 +105,11 @@ pub struct UpdateRuntime {
     pub health_url_override: Option<String>,
     pub health_timeout: Duration,
     pub health_poll_interval: Duration,
+    pub job_wait_poll_interval: Duration,
+    /// Override for `TAU_JOB_ID` self-exclusion in tests (`None` = read process env).
+    pub self_job_id_override: Option<Option<String>>,
+    /// Override for local HTTP `/jobs` endpoint in tests: `(url, optional_bearer_token)`.
+    pub jobs_url_override: Option<(String, Option<String>)>,
 }
 
 impl Default for UpdateRuntime {
@@ -104,8 +120,32 @@ impl Default for UpdateRuntime {
             health_url_override: None,
             health_timeout: DEFAULT_HEALTH_TIMEOUT,
             health_poll_interval: DEFAULT_HEALTH_POLL_INTERVAL,
+            job_wait_poll_interval: DEFAULT_JOB_WAIT_POLL_INTERVAL,
+            self_job_id_override: None,
+            jobs_url_override: None,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveJobInfo {
+    pub job_id: String,
+    pub profile_name: String,
+    pub status: String,
+    pub prompt_preview: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DrainWaitOutcome {
+    NoActiveJobs,
+    Drained {
+        waited_secs: u64,
+        waited_job_ids: Vec<String>,
+    },
+    TimedOut {
+        waited_secs: u64,
+        remaining: Vec<ActiveJobInfo>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,7 +165,10 @@ pub struct UpdateOutcome {
     pub asset_name: Option<String>,
     pub install_path: Option<PathBuf>,
     pub backup_path: Option<PathBuf>,
+    /// Verified SHA-256 of the downloaded release asset (tarball/binary) or built binary.
     pub sha256: Option<String>,
+    /// SHA-256 of the actual extracted/staged binary installed at `install_path` (after codesign).
+    pub installed_sha256: Option<String>,
     pub service_action: Option<String>,
 }
 
@@ -294,13 +337,19 @@ struct PartialConfig {
     #[serde(default)]
     hub: Option<PartialHubConfig>,
     #[serde(default)]
+    security: Option<PartialSecurityConfig>,
+    #[serde(default)]
     http: Option<PartialHttpConfig>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct PartialHubConfig {
     #[serde(default)]
+    state_db: Option<String>,
+    #[serde(default)]
     update_repo: Option<String>,
+    #[serde(default)]
+    update_job_wait_secs: Option<u64>,
     #[serde(default)]
     service_name: Option<String>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -309,15 +358,318 @@ struct PartialHubConfig {
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct PartialSecurityConfig {
+    #[serde(default)]
+    gateway_secrets_file: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PartialHttpTokenConfig {
+    #[serde(default)]
+    token_env: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct PartialHttpConfig {
     #[serde(default)]
     enabled: bool,
     #[serde(default = "default_http_bind")]
     bind: String,
+    #[serde(default)]
+    tokens: Vec<PartialHttpTokenConfig>,
 }
 
 fn default_http_bind() -> String {
     "127.0.0.1:7780".to_string()
+}
+
+/// Format a human-readable list of active jobs being waited on.
+pub fn format_active_jobs_brief(jobs: &[ActiveJobInfo]) -> String {
+    jobs.iter()
+        .map(|j| {
+            let preview: String = j.prompt_preview.chars().take(60).collect();
+            if preview.is_empty() {
+                format!("`{}` ({})", j.job_id, j.status)
+            } else {
+                format!("`{}` ({}, {})", j.job_id, j.status, preview)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Format the initial waiting notice when active background jobs exist before a restart.
+pub fn format_waiting_on_jobs_notice(jobs: &[ActiveJobInfo], timeout: Duration) -> String {
+    let mins = timeout.as_secs() / 60;
+    let rem_secs = timeout.as_secs() % 60;
+    let cap_str = if mins > 0 && rem_secs == 0 {
+        format!("{mins}m")
+    } else if mins > 0 {
+        format!("{mins}m{rem_secs}s")
+    } else {
+        format!("{}s", timeout.as_secs())
+    };
+    format!(
+        "⏳ Waiting for {} active background job(s) to finish before restarting (up to {cap_str}): {}",
+        jobs.len(),
+        format_active_jobs_brief(jobs)
+    )
+}
+
+/// Format the timeout warning when active background jobs did not drain in time.
+pub fn format_wait_timeout_warning(jobs: &[ActiveJobInfo], waited: Duration) -> String {
+    let ids = jobs
+        .iter()
+        .map(|j| format!("`{}`", j.job_id))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "⚠️ Timed out after {}s waiting for {} background job(s) ({ids}) to finish; restarting anyway.",
+        waited.as_secs(),
+        jobs.len()
+    )
+}
+
+/// Filter active jobs to non-terminal jobs excluding `self_job_id`.
+pub fn filter_waitable_jobs(
+    jobs: Vec<ActiveJobInfo>,
+    self_job_id: Option<&str>,
+) -> Vec<ActiveJobInfo> {
+    let self_id = self_job_id.map(str::trim).filter(|s| !s.is_empty());
+    jobs.into_iter()
+        .filter(|j| {
+            crate::jobs::is_non_terminal_job_status(&j.status)
+                && self_id != Some(j.job_id.as_str())
+        })
+        .collect()
+}
+
+/// Poll for active background jobs to drain before restarting, capped by `timeout` and excluding
+/// `self_job_id` (e.g. `TAU_JOB_ID` when a background job itself invokes `tau update`).
+pub async fn wait_for_active_jobs_to_drain<F, Fut, N, NFut>(
+    timeout: Duration,
+    poll_interval: Duration,
+    self_job_id: Option<&str>,
+    mut fetch_active: F,
+    mut on_notice: N,
+) -> DrainWaitOutcome
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<ActiveJobInfo>>>,
+    N: FnMut(String) -> NFut,
+    NFut: std::future::Future<Output = ()>,
+{
+    let initial = match fetch_active().await {
+        Ok(list) => filter_waitable_jobs(list, self_job_id),
+        Err(err) => {
+            warn!(error = %err, "could not probe active background jobs before restart; proceeding");
+            return DrainWaitOutcome::NoActiveJobs;
+        }
+    };
+    if initial.is_empty() {
+        return DrainWaitOutcome::NoActiveJobs;
+    }
+
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let poll_step = poll_interval.max(Duration::from_millis(10));
+
+    let mut active = initial;
+    let mut seen_ids: Vec<String> = active.iter().map(|j| j.job_id.clone()).collect();
+    let mut last_ids: Vec<String> = seen_ids.clone();
+
+    on_notice(format_waiting_on_jobs_notice(&active, timeout)).await;
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            on_notice(format_wait_timeout_warning(&active, started.elapsed())).await;
+            return DrainWaitOutcome::TimedOut {
+                waited_secs: started.elapsed().as_secs(),
+                remaining: active,
+            };
+        }
+
+        let sleep_dur = poll_step.min(deadline.saturating_duration_since(now));
+        tokio::time::sleep(sleep_dur).await;
+
+        match fetch_active().await {
+            Ok(list) => {
+                let next_active = filter_waitable_jobs(list, self_job_id);
+                if next_active.is_empty() {
+                    let waited_secs = started.elapsed().as_secs();
+                    on_notice(format!(
+                        "✅ Background jobs finished after {waited_secs}s; proceeding with restart."
+                    ))
+                    .await;
+                    return DrainWaitOutcome::Drained {
+                        waited_secs,
+                        waited_job_ids: seen_ids,
+                    };
+                }
+                for j in &next_active {
+                    if !seen_ids.contains(&j.job_id) {
+                        seen_ids.push(j.job_id.clone());
+                    }
+                }
+                let next_ids: Vec<String> = next_active.iter().map(|j| j.job_id.clone()).collect();
+                if next_ids != last_ids {
+                    last_ids = next_ids;
+                    on_notice(format!(
+                        "⏳ Still waiting for {} active background job(s): {}",
+                        next_active.len(),
+                        format_active_jobs_brief(&next_active)
+                    ))
+                    .await;
+                }
+                active = next_active;
+            }
+            Err(err) => {
+                warn!(error = %err, "transient error probing active background jobs during drain wait");
+            }
+        }
+    }
+}
+
+fn resolve_partial_http_token(partial: &PartialConfig) -> Option<String> {
+    let http = partial.http.as_ref()?;
+    if http.tokens.is_empty() {
+        return None;
+    }
+    let mut secrets = std::collections::HashMap::new();
+    if let Some(sec_path) = partial
+        .security
+        .as_ref()
+        .and_then(|s| s.gateway_secrets_file.as_deref())
+    {
+        if let Ok(expanded) = crate::config::expand_tilde_str(sec_path) {
+            if expanded.is_file() {
+                let _ = crate::config::load_env_map(&expanded, &mut secrets);
+            }
+        }
+    }
+    for tok in &http.tokens {
+        if let Some(v) = secrets.get(&tok.token_env).filter(|s| !s.is_empty()) {
+            return Some(v.clone());
+        }
+        if let Ok(v) = std::env::var(&tok.token_env) {
+            if !v.trim().is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+async fn fetch_active_jobs_via_http(
+    client: &reqwest::Client,
+    url: &str,
+    bearer: Option<&str>,
+) -> Result<Vec<ActiveJobInfo>> {
+    let mut req = client.get(url).timeout(Duration::from_secs(3));
+    if let Some(tok) = bearer {
+        req = req.header("Authorization", format!("Bearer {tok}"));
+    }
+    let resp = req.send().await?;
+    if !resp.status().is_success() {
+        bail!("HTTP {} from {url}", resp.status());
+    }
+    let val: serde_json::Value = resp.json().await?;
+    let arr = val
+        .get("jobs")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(job_id) = item.get("job_id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let status = item
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if !crate::jobs::is_non_terminal_job_status(&status) {
+            continue;
+        }
+        out.push(ActiveJobInfo {
+            job_id: job_id.to_string(),
+            profile_name: item
+                .get("profile_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            status,
+            prompt_preview: item
+                .get("prompt_preview")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        });
+    }
+    Ok(out)
+}
+
+async fn fetch_active_jobs_via_sqlite(db_path: PathBuf) -> Result<Vec<ActiveJobInfo>> {
+    tokio::task::spawn_blocking(move || {
+        if !db_path.is_file() {
+            return Ok(Vec::new());
+        }
+        let conn = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let _ = conn.pragma_update(None, "busy_timeout", 2000);
+        let mut stmt = match conn.prepare(
+            "SELECT job_id, profile_name, status, prompt_preview
+             FROM background_jobs
+             WHERE status IN ('running', 'queued', 'finishing', 'steering')
+             ORDER BY created_at ASC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Ok(Vec::new()),
+        };
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ActiveJobInfo {
+                    job_id: r.get(0)?,
+                    profile_name: r.get(1)?,
+                    status: r.get(2)?,
+                    prompt_preview: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    })
+    .await?
+}
+
+async fn fetch_active_jobs_for_cli(
+    client: &reqwest::Client,
+    partial: &PartialConfig,
+    runtime: &UpdateRuntime,
+) -> Result<Vec<ActiveJobInfo>> {
+    if let Some((ref url, ref tok)) = runtime.jobs_url_override {
+        return fetch_active_jobs_via_http(client, url, tok.as_deref()).await;
+    }
+    if let Some(ref http) = partial.http {
+        if http.enabled {
+            if let Some(tok) = resolve_partial_http_token(partial) {
+                let url = format!("http://{}/jobs?limit=100", http.bind);
+                if let Ok(jobs) = fetch_active_jobs_via_http(client, &url, Some(&tok)).await {
+                    return Ok(jobs);
+                }
+            }
+        }
+    }
+    if let Some(db_str) = partial.hub.as_ref().and_then(|h| h.state_db.as_deref()) {
+        if let Ok(expanded) = crate::config::expand_tilde_str(db_str) {
+            return fetch_active_jobs_via_sqlite(expanded).await;
+        }
+    }
+    Ok(Vec::new())
 }
 
 fn load_partial_config(path: &Path) -> PartialConfig {
@@ -1364,6 +1716,7 @@ pub async fn run_update_with_runtime(
                 install_path: None,
                 backup_path: None,
                 sha256: Some(actual_digest),
+                installed_sha256: None,
                 service_action: None,
             });
         }
@@ -1471,6 +1824,7 @@ pub async fn run_update_with_runtime(
                 install_path: None,
                 backup_path: None,
                 sha256: None,
+                installed_sha256: None,
                 service_action: None,
             });
         }
@@ -1486,6 +1840,7 @@ pub async fn run_update_with_runtime(
                 install_path: None,
                 backup_path: None,
                 sha256: None,
+                installed_sha256: None,
                 service_action: None,
             });
         }
@@ -1584,6 +1939,11 @@ pub async fn run_update_with_runtime(
     let staged_version =
         verify_staged_binary(&staging_path, &expanded_config_path, opts.skip_config_check).await?;
     let effective_target_version = target_version.or(Some(staged_version));
+    // Compute SHA-256 of the actual staged binary (extracted from tarball & post-codesign) so
+    // RestartMarker verification compares binary-to-binary instead of tarball-to-binary.
+    let installed_sha256 = sha256_file(&staging_path)
+        .ok()
+        .or_else(|| verified_sha256.clone());
 
     // Back up existing binary to <install_dir>/.tau.prev
     let backup_path = install_dir.join(".tau.prev");
@@ -1616,12 +1976,58 @@ pub async fn run_update_with_runtime(
     let service_action = if !opts.no_restart {
         let active = service.is_active().await?;
         if active {
+            // Wait for active background jobs to drain before restarting (unless `--no-wait-jobs`).
+            let drain_note = if !opts.no_wait_jobs {
+                let wait_secs = opts
+                    .wait_jobs_timeout_secs
+                    .or_else(|| partial.hub.as_ref().and_then(|h| h.update_job_wait_secs))
+                    .unwrap_or(DEFAULT_JOB_WAIT_TIMEOUT.as_secs());
+                let self_job_id = match &runtime.self_job_id_override {
+                    Some(overridden) => overridden.clone(),
+                    None => std::env::var(crate::jobs::JOB_ID_ENV)
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                };
+                match wait_for_active_jobs_to_drain(
+                    Duration::from_secs(wait_secs),
+                    runtime.job_wait_poll_interval,
+                    self_job_id.as_deref(),
+                    || fetch_active_jobs_for_cli(&client, &partial, runtime),
+                    |msg| async move {
+                        info!("{msg}");
+                        eprintln!("{msg}");
+                    },
+                )
+                .await
+                {
+                    DrainWaitOutcome::NoActiveJobs => None,
+                    DrainWaitOutcome::Drained { waited_secs, .. } => {
+                        Some(format!("drained active jobs in {waited_secs}s"))
+                    }
+                    DrainWaitOutcome::TimedOut {
+                        waited_secs,
+                        remaining,
+                    } => Some(format!(
+                        "timed out after {waited_secs}s with {} job(s) still active",
+                        remaining.len()
+                    )),
+                }
+            } else {
+                None
+            };
+
+            let append_drain = |base: String| match &drain_note {
+                Some(note) => format!("{base}; {note}"),
+                None => base,
+            };
+
             if opts.detach_restart {
                 service.restart(true).await?;
-                Some(format!(
+                Some(append_drain(format!(
                     "scheduled detached restart for {} (2s delay)",
                     service.describe()
-                ))
+                )))
             } else {
                 let health_url = runtime.health_url_override.clone().or_else(|| {
                     partial
@@ -1675,10 +2081,12 @@ pub async fn run_update_with_runtime(
                 }
 
                 info!(service = %service.describe(), "service restarted and verified healthy");
-                Some(match health_url {
-                    Some(url) => format!("restarted {} (verified healthy at {url})", service.describe()),
+                Some(append_drain(match health_url {
+                    Some(url) => {
+                        format!("restarted {} (verified healthy at {url})", service.describe())
+                    }
                     None => format!("restarted {}", service.describe()),
-                })
+                }))
             }
         } else {
             Some(format!(
@@ -1699,6 +2107,7 @@ pub async fn run_update_with_runtime(
         install_path: Some(install_path),
         backup_path: if had_previous { Some(backup_path) } else { None },
         sha256: verified_sha256,
+        installed_sha256,
         service_action,
     })
 }
@@ -2028,5 +2437,117 @@ mod tests {
         assert_eq!(system_ppid_of(me), Some(parent));
         let found = is_ancestor_pid(me, parent, MAX_ANCESTOR_DEPTH, system_ppid_of);
         assert!(found || parent <= 1);
+    }
+
+    #[tokio::test]
+    async fn wait_for_active_jobs_drains_cleanly_and_excludes_self() {
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let notices = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+        // Only self job is active -> returns NoActiveJobs immediately without waiting.
+        let outcome_self = wait_for_active_jobs_to_drain(
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+            Some("job-self01"),
+            || async {
+                Ok(vec![ActiveJobInfo {
+                    job_id: "job-self01".into(),
+                    profile_name: "main".into(),
+                    status: "running".into(),
+                    prompt_preview: "running update".into(),
+                }])
+            },
+            |m| {
+                let n = std::sync::Arc::clone(&notices);
+                async move {
+                    n.lock().unwrap().push(m);
+                }
+            },
+        )
+        .await;
+        assert_eq!(outcome_self, DrainWaitOutcome::NoActiveJobs);
+        assert!(notices.lock().unwrap().is_empty());
+
+        // Another job finishes on the 3rd poll while self job stays running -> Drained!
+        let polls_c = std::sync::Arc::clone(&polls);
+        let notices_c = std::sync::Arc::clone(&notices);
+        let outcome_drain = wait_for_active_jobs_to_drain(
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+            Some("job-self01"),
+            move || {
+                let p = std::sync::Arc::clone(&polls_c);
+                async move {
+                    let count = p.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut list = vec![ActiveJobInfo {
+                        job_id: "job-self01".into(),
+                        profile_name: "main".into(),
+                        status: "running".into(),
+                        prompt_preview: "self".into(),
+                    }];
+                    if count < 2 {
+                        list.push(ActiveJobInfo {
+                            job_id: "job-other1".into(),
+                            profile_name: "main".into(),
+                            status: "running".into(),
+                            prompt_preview: "other work".into(),
+                        });
+                    }
+                    Ok(list)
+                }
+            },
+            move |m| {
+                let n = std::sync::Arc::clone(&notices_c);
+                async move {
+                    n.lock().unwrap().push(m);
+                }
+            },
+        )
+        .await;
+        match outcome_drain {
+            DrainWaitOutcome::Drained { waited_job_ids, .. } => {
+                assert_eq!(waited_job_ids, vec!["job-other1".to_string()]);
+            }
+            other => panic!("expected Drained, got {other:?}"),
+        }
+        let msgs = notices.lock().unwrap();
+        assert!(msgs.iter().any(|m| m.contains("job-other1") && !m.contains("job-self01")));
+        assert!(msgs.iter().any(|m| m.contains("Background jobs finished")));
+    }
+
+    #[tokio::test]
+    async fn wait_for_active_jobs_times_out_with_warning() {
+        let notices = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let notices_c = std::sync::Arc::clone(&notices);
+        let outcome = wait_for_active_jobs_to_drain(
+            Duration::from_millis(80),
+            Duration::from_millis(20),
+            None,
+            || async {
+                Ok(vec![ActiveJobInfo {
+                    job_id: "job-slow99".into(),
+                    profile_name: "main".into(),
+                    status: "running".into(),
+                    prompt_preview: "slow task".into(),
+                }])
+            },
+            move |m| {
+                let n = std::sync::Arc::clone(&notices_c);
+                async move {
+                    n.lock().unwrap().push(m);
+                }
+            },
+        )
+        .await;
+        match outcome {
+            DrainWaitOutcome::TimedOut { remaining, .. } => {
+                assert_eq!(remaining.len(), 1);
+                assert_eq!(remaining[0].job_id, "job-slow99");
+            }
+            other => panic!("expected TimedOut, got {other:?}"),
+        }
+        let msgs = notices.lock().unwrap();
+        assert!(msgs.iter().any(|m| m.contains("Waiting for 1 active background job")));
+        assert!(msgs.iter().any(|m| m.contains("Timed out") && m.contains("restarting anyway")));
     }
 }

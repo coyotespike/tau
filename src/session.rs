@@ -105,6 +105,16 @@ pub struct SelfReviewRunSummary {
     pub proposals_created: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyntheticTurnOutcome {
+    /// Main chat accepted the synthetic turn and sent a reply to Telegram.
+    Replied,
+    /// Main chat accepted the synthetic turn and answered NO_REPLY (nothing sent).
+    SuppressedNoReply,
+    /// Main chat could not accept/complete the synthetic turn; fell back to direct Telegram post.
+    FallbackDirect { delivered: bool },
+}
+
 #[derive(Debug, Clone)]
 struct PendingPrompt {
     text: String,
@@ -115,10 +125,28 @@ struct PendingPrompt {
     is_private_chat: bool,
 }
 
+#[derive(Debug)]
+struct PendingSyntheticTurn {
+    job_ids: Vec<String>,
+    text: String,
+    fallback_messages: Vec<String>,
+    done_txs: Vec<tokio::sync::oneshot::Sender<SyntheticTurnOutcome>>,
+}
+
 #[derive(Default)]
 struct ChatQueueState {
     running: bool,
     pending: Option<PendingPrompt>,
+    pending_synthetic: Option<PendingSyntheticTurn>,
+}
+
+enum DrainTurnItem {
+    User {
+        prompt: PromptInput,
+        reply_to: Option<i64>,
+        is_private_chat: bool,
+    },
+    Synthetic(PendingSyntheticTurn),
 }
 
 struct TurnOptions {
@@ -1585,6 +1613,7 @@ impl ProfileRunner {
                         prompt,
                         attachments: Vec::new(),
                         chat_id,
+                        thread_id,
                         workspace: None,
                         backend_override,
                         notify: true,
@@ -1594,7 +1623,7 @@ impl ProfileRunner {
                 {
                     Ok(accepted) => {
                         let _ = tg
-                            .send_message(
+                            .send_message_in_thread(
                                 chat_id,
                                 &format!(
                                     "🚀 Background job `{}` ({}).\nUse `/jobs` to inspect or `/cancel {}` to abort.",
@@ -1602,16 +1631,18 @@ impl ProfileRunner {
                                 ),
                                 true,
                                 Some(message_id),
+                                thread_id,
                             )
                             .await;
                     }
                     Err(err) => {
                         let _ = tg
-                            .send_message(
+                            .send_message_in_thread(
                                 chat_id,
                                 &format!("⚠️ Failed to start background job: `{err}`"),
                                 true,
                                 Some(message_id),
+                                thread_id,
                             )
                             .await;
                     }
@@ -1626,15 +1657,18 @@ impl ProfileRunner {
                 {
                     Ok(jobs) => {
                         let text = format_jobs_telegram(&jobs, unix_now());
-                        let _ = tg.send_message(chat_id, &text, true, None).await;
+                        let _ = tg
+                            .send_message_in_thread(chat_id, &text, true, None, thread_id)
+                            .await;
                     }
                     Err(err) => {
                         let _ = tg
-                            .send_message(
+                            .send_message_in_thread(
                                 chat_id,
                                 &format!("⚠️ Failed to list jobs: `{err}`"),
                                 true,
                                 None,
+                                thread_id,
                             )
                             .await;
                     }
@@ -1951,6 +1985,7 @@ impl ProfileRunner {
                 crate::chat_update::handle_update_command(
                     Arc::clone(tg),
                     Arc::clone(&self.config),
+                    Arc::clone(&self.jobs),
                     self.profile_name.clone(),
                     chat_id,
                     thread_id,
@@ -3618,6 +3653,7 @@ impl ProfileRunner {
                             prompt: pending.text,
                             attachments: pending.attachments,
                             chat_id,
+                            thread_id: target.thread_id,
                             workspace: None,
                             backend_override: None,
                             notify: true,
@@ -4170,6 +4206,92 @@ impl ProfileRunner {
         Ok(())
     }
 
+    /// Inject a synthetic background-job completion turn into the originating chat/topic's
+    /// main interactive session, queuing behind any in-flight user turn without interrupting it.
+    ///
+    /// Falls back to posting `fallback_direct_msg` directly to Telegram in the same chat/topic
+    /// when the profile has no interactive session or when executing the synthetic turn fails.
+    pub async fn inject_job_completion_turn(
+        self: &Arc<Self>,
+        job_id: String,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        synthetic_prompt: String,
+        fallback_direct_msg: String,
+    ) -> tokio::sync::oneshot::Receiver<SyntheticTurnOutcome> {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let target = ChatTarget::new(chat_id, thread_id);
+
+        if chat_id == 0 {
+            let _ = done_tx.send(SyntheticTurnOutcome::FallbackDirect { delivered: false });
+            return done_rx;
+        }
+
+        // Profile has no interactive Telegram session -> fall back immediately to direct post (if tg exists).
+        if self.profile_cfg.telegram.is_none() || self.tg.is_none() {
+            let delivered = self
+                .send_direct_job_fallbacks(
+                    target,
+                    std::slice::from_ref(&job_id),
+                    std::slice::from_ref(&fallback_direct_msg),
+                )
+                .await;
+            let _ = done_tx.send(SyntheticTurnOutcome::FallbackDirect { delivered });
+            return done_rx;
+        }
+
+        // Mark injected_to_context now so an intervening user turn won't double-bridge this job
+        // while the synthetic turn is queued. If the synthetic turn later falls back to direct post,
+        // `send_direct_job_fallbacks` resets `injected_to_context = false`.
+        let _ = self.db.set_background_job_injected(job_id.clone(), true).await;
+
+        let start_now = {
+            let mut map = self.chat_queues.lock().await;
+            let entry = map.entry(target).or_default();
+            if entry.running {
+                match entry.pending_synthetic.as_mut() {
+                    Some(existing) => {
+                        existing.job_ids.push(job_id);
+                        if !existing.text.is_empty() {
+                            existing.text.push_str("\n\n");
+                        }
+                        existing.text.push_str(&synthetic_prompt);
+                        existing.fallback_messages.push(fallback_direct_msg);
+                        existing.done_txs.push(done_tx);
+                    }
+                    None => {
+                        entry.pending_synthetic = Some(PendingSyntheticTurn {
+                            job_ids: vec![job_id],
+                            text: synthetic_prompt,
+                            fallback_messages: vec![fallback_direct_msg],
+                            done_txs: vec![done_tx],
+                        });
+                    }
+                }
+                None
+            } else {
+                entry.running = true;
+                Some(PendingSyntheticTurn {
+                    job_ids: vec![job_id],
+                    text: synthetic_prompt,
+                    fallback_messages: vec![fallback_direct_msg],
+                    done_txs: vec![done_tx],
+                })
+            }
+        };
+
+        if let Some(item) = start_now {
+            let runner = Arc::clone(self);
+            tokio::spawn(async move {
+                runner
+                    .run_interactive_drain_loop_item(target, DrainTurnItem::Synthetic(item))
+                    .await;
+            });
+        }
+
+        done_rx
+    }
+
     async fn run_interactive_drain_loop(
         self: &Arc<Self>,
         target: ChatTarget,
@@ -4177,23 +4299,50 @@ impl ProfileRunner {
         first_prompt: PromptInput,
         first_reply_to: Option<i64>,
     ) {
-        let mut current = (first_prompt, first_reply_to, initial_private);
+        self.run_interactive_drain_loop_item(
+            target,
+            DrainTurnItem::User {
+                prompt: first_prompt,
+                reply_to: first_reply_to,
+                is_private_chat: initial_private,
+            },
+        )
+        .await;
+    }
+
+    async fn run_interactive_drain_loop_item(
+        self: &Arc<Self>,
+        target: ChatTarget,
+        first_item: DrainTurnItem,
+    ) {
+        let mut current = first_item;
         loop {
-            if let Err(err) = self
-                .run_single_interactive_turn(target, current.2, current.0, current.1)
-                .await
-            {
-                error!(profile = %self.profile_name, chat_id = target.chat_id, error = %err, "prompt turn failed");
-                if let Some(ref tg) = self.tg {
-                    let _ = tg
-                        .send_message_in_thread(
-                            target.chat_id,
-                            &format!("⚠️ Turn error: `{err}`"),
-                            true,
-                            None,
-                            target.thread_id,
-                        )
-                        .await;
+            match current {
+                DrainTurnItem::User {
+                    prompt,
+                    reply_to,
+                    is_private_chat,
+                } => {
+                    if let Err(err) = self
+                        .run_single_interactive_turn(target, is_private_chat, prompt, reply_to)
+                        .await
+                    {
+                        error!(profile = %self.profile_name, chat_id = target.chat_id, error = %err, "prompt turn failed");
+                        if let Some(ref tg) = self.tg {
+                            let _ = tg
+                                .send_message_in_thread(
+                                    target.chat_id,
+                                    &format!("⚠️ Turn error: `{err}`"),
+                                    true,
+                                    None,
+                                    target.thread_id,
+                                )
+                                .await;
+                        }
+                    }
+                }
+                DrainTurnItem::Synthetic(item) => {
+                    self.run_single_synthetic_turn(target, item).await;
                 }
             }
 
@@ -4201,7 +4350,16 @@ impl ProfileRunner {
                 let mut map = self.chat_queues.lock().await;
                 let entry = map.entry(target).or_default();
                 if let Some(p) = entry.pending.take() {
-                    Some(p)
+                    Some((Some(p.busy_notice_msg_id), DrainTurnItem::User {
+                        prompt: PromptInput {
+                            text: p.text,
+                            attachments: p.attachments,
+                        },
+                        reply_to: Some(p.last_message_id),
+                        is_private_chat: p.is_private_chat,
+                    }))
+                } else if let Some(s) = entry.pending_synthetic.take() {
+                    Some((None, DrainTurnItem::Synthetic(s)))
                 } else {
                     entry.running = false;
                     None
@@ -4209,24 +4367,195 @@ impl ProfileRunner {
             };
 
             match next {
-                Some(p) => {
-                    if let (Some(ref tg), Some(mid)) = (&self.tg, p.busy_notice_msg_id) {
+                Some((busy_mid_opt, item)) => {
+                    if let (Some(ref tg), Some(Some(mid))) = (&self.tg, busy_mid_opt) {
                         let _ = tg
                             .edit_message(target.chat_id, mid, "▶️ Starting queued message…", false, true)
                             .await;
                     }
-                    current = (
-                        PromptInput {
-                            text: p.text,
-                            attachments: p.attachments,
-                        },
-                        Some(p.last_message_id),
-                        p.is_private_chat,
-                    );
+                    current = item;
                 }
                 None => break,
             }
         }
+    }
+
+    async fn run_single_synthetic_turn(
+        self: &Arc<Self>,
+        target: ChatTarget,
+        item: PendingSyntheticTurn,
+    ) {
+        let chat_id = target.chat_id;
+        let thread_id = target.thread_id;
+        let scope_key = self.session_profile_key(thread_id);
+        let is_private_chat = chat_id > 0;
+        let lock = self.chat_lock(target).await;
+        let _guard = lock.lock().await;
+
+        let run_attempt: Result<BackgroundJobRunResult> = async {
+            let mut session_row = self
+                .load_or_default_session_for_scope(&scope_key, chat_id)
+                .await?;
+            let workspace = self.effective_workspace(&session_row)?;
+            session_row.last_activity_at = unix_now();
+            self.db.upsert_session(session_row.clone()).await?;
+
+            self.execute_turn_with_failover(
+                TurnOptions {
+                    chat_id,
+                    thread_id,
+                    session_scope: scope_key.clone(),
+                    is_private_chat,
+                    reply_to: None,
+                    origin: "telegram".to_string(),
+                    turn_key: TurnKey::Interactive(target),
+                    process_key: None,
+                    preferred_backend: None,
+                    persist_session: true,
+                    allow_failover: true,
+                    allow_fresh_on_load_fail: true,
+                    stream_to_telegram: false,
+                    send_final_reply_to_telegram: false,
+                    send_typing: false,
+                    close_session_on_finish: false,
+                    job_id: None,
+                    allow_mode_override: true,
+                    timeout_secs_override: None,
+                    reuse_session: None,
+                    interrupt_flag: None,
+                    interrupt_notify: None,
+                },
+                PromptInput {
+                    text: item.text.clone(),
+                    attachments: Vec::new(),
+                },
+                &session_row,
+                &workspace,
+            )
+            .await
+        }
+        .await;
+
+        let outcome = match run_attempt {
+            Ok(res) if !res.failed && !res.timed_out && !res.cancelled => {
+                let reply_text = res.output.unwrap_or_default();
+                if is_no_reply(&reply_text) || reply_text.trim() == "(no text response)" {
+                    info!(
+                        profile = %self.profile_name,
+                        chat_id,
+                        thread_id = ?thread_id,
+                        jobs = ?item.job_ids,
+                        "suppressed NO_REPLY from background-job orchestrator turn"
+                    );
+                    for jid in &item.job_ids {
+                        let _ = self
+                            .db
+                            .update_background_job_delivery(jid.clone(), true, true)
+                            .await;
+                    }
+                    SyntheticTurnOutcome::SuppressedNoReply
+                } else if let Some(ref tg) = self.tg {
+                    match tg
+                        .send_long_message_in_thread(chat_id, &reply_text, None, None, thread_id)
+                        .await
+                    {
+                        Ok(_) => {
+                            for jid in &item.job_ids {
+                                let _ = self
+                                    .db
+                                    .update_background_job_delivery(jid.clone(), true, true)
+                                    .await;
+                            }
+                            SyntheticTurnOutcome::Replied
+                        }
+                        Err(err) => {
+                            warn!(
+                                profile = %self.profile_name,
+                                chat_id,
+                                error = %err,
+                                "failed sending orchestrator reply for background job; falling back to direct post"
+                            );
+                            let delivered = self
+                                .send_direct_job_fallbacks(
+                                    target,
+                                    &item.job_ids,
+                                    &item.fallback_messages,
+                                )
+                                .await;
+                            SyntheticTurnOutcome::FallbackDirect { delivered }
+                        }
+                    }
+                } else {
+                    SyntheticTurnOutcome::FallbackDirect { delivered: false }
+                }
+            }
+            Ok(res) => {
+                warn!(
+                    profile = %self.profile_name,
+                    chat_id,
+                    failed = res.failed,
+                    timed_out = res.timed_out,
+                    cancelled = res.cancelled,
+                    jobs = ?item.job_ids,
+                    "orchestrator synthetic turn did not complete cleanly; falling back to direct Telegram post"
+                );
+                let delivered = self
+                    .send_direct_job_fallbacks(target, &item.job_ids, &item.fallback_messages)
+                    .await;
+                SyntheticTurnOutcome::FallbackDirect { delivered }
+            }
+            Err(err) => {
+                warn!(
+                    profile = %self.profile_name,
+                    chat_id,
+                    error = %err,
+                    jobs = ?item.job_ids,
+                    "orchestrator synthetic turn errored; falling back to direct Telegram post"
+                );
+                let delivered = self
+                    .send_direct_job_fallbacks(target, &item.job_ids, &item.fallback_messages)
+                    .await;
+                SyntheticTurnOutcome::FallbackDirect { delivered }
+            }
+        };
+
+        for tx in item.done_txs {
+            let _ = tx.send(outcome);
+        }
+    }
+
+    async fn send_direct_job_fallbacks(
+        &self,
+        target: ChatTarget,
+        job_ids: &[String],
+        fallback_messages: &[String],
+    ) -> bool {
+        let Some(ref tg) = self.tg else {
+            for jid in job_ids {
+                let _ = self
+                    .db
+                    .update_background_job_delivery(jid.clone(), false, false)
+                    .await;
+            }
+            return false;
+        };
+        let mut all_ok = true;
+        for (idx, msg) in fallback_messages.iter().enumerate() {
+            let ok = tg
+                .send_long_message_in_thread(target.chat_id, msg, None, None, target.thread_id)
+                .await
+                .is_ok();
+            if !ok {
+                all_ok = false;
+            }
+            if let Some(jid) = job_ids.get(idx) {
+                let _ = self
+                    .db
+                    .update_background_job_delivery(jid.clone(), ok, false)
+                    .await;
+            }
+        }
+        all_ok
     }
 
     async fn run_single_interactive_turn(
@@ -4507,18 +4836,20 @@ impl ProfileRunner {
             .await;
     }
 
-    /// Hook called by `JobManager` right after delivering a background job report to Telegram.
+    /// Hook called by `JobManager` right after delivering a background job report.
     pub async fn post_process_background_job_learning(
         self: &Arc<Self>,
         chat_id: i64,
+        thread_id: Option<i64>,
         workspace: &Path,
         before_snap: &WorkspaceLearningSnapshot,
         tool_calls: u32,
         succeeded: bool,
     ) {
-        let target = ChatTarget::new(chat_id, None);
+        let target = ChatTarget::new(chat_id, thread_id);
+        let scope_key = self.session_profile_key(target.thread_id);
         self.finalize_turn_learning(
-            &self.profile_name,
+            &scope_key,
             target,
             workspace,
             before_snap,
@@ -4952,7 +5283,10 @@ impl ProfileRunner {
                 };
 
                 let resume_id = existing_vs.as_ref().map(|v| v.vendor_session_id.as_str());
-                let env = self.config.build_child_env(&self.profile_cfg, backend_cfg)?;
+                let mut env = self.config.build_child_env(&self.profile_cfg, backend_cfg)?;
+                if let Some(ref jid) = opts.job_id {
+                    env.insert(crate::jobs::JOB_ID_ENV.to_string(), jid.clone());
+                }
                 let acp_args = resolve_managed_plan(
                     &self.config,
                     &self.profile_name,

@@ -114,10 +114,12 @@ pub struct BackgroundJobRow {
     pub job_id: String,
     pub profile_name: String,
     pub chat_id: i64,
+    #[serde(default)]
+    pub thread_id: Option<i64>,
     pub backend_id: String,
     pub workspace: String,
     pub prompt_preview: String,
-    pub status: String, // queued | running | completed | failed | cancelled | timed_out
+    pub status: String, // queued | running | finishing | steering | completed | failed | cancelled | timed_out | interrupted
     pub result_path: Option<String>,
     pub result_preview: Option<String>,
     pub delivered_to_chat: bool,
@@ -851,14 +853,15 @@ impl Db {
         self.exec(move |conn| {
             conn.execute(
                 "INSERT INTO background_jobs
-                 (job_id, profile_name, chat_id, backend_id, workspace, prompt_preview, status,
+                 (job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview, status,
                   result_path, result_preview, delivered_to_chat, injected_to_context,
                   created_at, started_at, finished_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     row.job_id,
                     row.profile_name,
                     row.chat_id,
+                    row.thread_id,
                     row.backend_id,
                     row.workspace,
                     row.prompt_preview,
@@ -945,11 +948,69 @@ impl Db {
         .await
     }
 
+    pub async fn update_background_job_delivery(
+        &self,
+        job_id: String,
+        delivered_to_chat: bool,
+        injected_to_context: bool,
+    ) -> Result<()> {
+        self.exec(move |conn| {
+            conn.execute(
+                "UPDATE background_jobs
+                 SET delivered_to_chat = ?2,
+                     injected_to_context = ?3
+                 WHERE job_id = ?1",
+                params![
+                    job_id,
+                    if delivered_to_chat { 1 } else { 0 },
+                    if injected_to_context { 1 } else { 0 },
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn set_background_job_injected(
+        &self,
+        job_id: String,
+        injected_to_context: bool,
+    ) -> Result<()> {
+        self.exec(move |conn| {
+            conn.execute(
+                "UPDATE background_jobs
+                 SET injected_to_context = ?2
+                 WHERE job_id = ?1",
+                params![job_id, if injected_to_context { 1 } else { 0 }],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn list_non_terminal_background_jobs(&self) -> Result<Vec<BackgroundJobRow>> {
+        self.exec(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview,
+                        status, result_path, result_preview, delivered_to_chat, injected_to_context,
+                        created_at, started_at, finished_at
+                 FROM background_jobs
+                 WHERE status IN ('running', 'queued', 'finishing', 'steering')
+                 ORDER BY created_at ASC",
+            )?;
+            let rows = stmt
+                .query_map([], map_background_job_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
     pub async fn get_background_job(&self, job_id: String) -> Result<Option<BackgroundJobRow>> {
         self.exec(move |conn| {
             let row = conn
                 .query_row(
-                    "SELECT job_id, profile_name, chat_id, backend_id, workspace, prompt_preview,
+                    "SELECT job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview,
                             status, result_path, result_preview, delivered_to_chat, injected_to_context,
                             created_at, started_at, finished_at
                      FROM background_jobs WHERE job_id = ?1",
@@ -974,12 +1035,12 @@ impl Db {
             match (profile_name, chat_id) {
                 (Some(p), Some(cid)) => {
                     let mut stmt = conn.prepare(
-                        "SELECT job_id, profile_name, chat_id, backend_id, workspace, prompt_preview,
+                        "SELECT job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview,
                                 status, result_path, result_preview, delivered_to_chat, injected_to_context,
                                 created_at, started_at, finished_at
                          FROM background_jobs
                          WHERE profile_name = ?1 AND chat_id = ?2
-                         ORDER BY CASE WHEN status IN ('running', 'queued') THEN 0 ELSE 1 END,
+                         ORDER BY CASE WHEN status IN ('running', 'queued', 'finishing', 'steering') THEN 0 ELSE 1 END,
                                   created_at DESC
                          LIMIT ?3",
                     )?;
@@ -990,12 +1051,12 @@ impl Db {
                 }
                 (Some(p), None) => {
                     let mut stmt = conn.prepare(
-                        "SELECT job_id, profile_name, chat_id, backend_id, workspace, prompt_preview,
+                        "SELECT job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview,
                                 status, result_path, result_preview, delivered_to_chat, injected_to_context,
                                 created_at, started_at, finished_at
                          FROM background_jobs
                          WHERE profile_name = ?1
-                         ORDER BY CASE WHEN status IN ('running', 'queued') THEN 0 ELSE 1 END,
+                         ORDER BY CASE WHEN status IN ('running', 'queued', 'finishing', 'steering') THEN 0 ELSE 1 END,
                                   created_at DESC
                          LIMIT ?2",
                     )?;
@@ -1006,12 +1067,12 @@ impl Db {
                 }
                 (None, Some(cid)) => {
                     let mut stmt = conn.prepare(
-                        "SELECT job_id, profile_name, chat_id, backend_id, workspace, prompt_preview,
+                        "SELECT job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview,
                                 status, result_path, result_preview, delivered_to_chat, injected_to_context,
                                 created_at, started_at, finished_at
                          FROM background_jobs
                          WHERE chat_id = ?1
-                         ORDER BY CASE WHEN status IN ('running', 'queued') THEN 0 ELSE 1 END,
+                         ORDER BY CASE WHEN status IN ('running', 'queued', 'finishing', 'steering') THEN 0 ELSE 1 END,
                                   created_at DESC
                          LIMIT ?2",
                     )?;
@@ -1022,11 +1083,11 @@ impl Db {
                 }
                 (None, None) => {
                     let mut stmt = conn.prepare(
-                        "SELECT job_id, profile_name, chat_id, backend_id, workspace, prompt_preview,
+                        "SELECT job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview,
                                 status, result_path, result_preview, delivered_to_chat, injected_to_context,
                                 created_at, started_at, finished_at
                          FROM background_jobs
-                         ORDER BY CASE WHEN status IN ('running', 'queued') THEN 0 ELSE 1 END,
+                         ORDER BY CASE WHEN status IN ('running', 'queued', 'finishing', 'steering') THEN 0 ELSE 1 END,
                                   created_at DESC
                          LIMIT ?1",
                     )?;
@@ -1051,7 +1112,7 @@ impl Db {
             let (running, recent): (i64, i64) = if let Some(p) = profile_name {
                 let running: i64 = conn.query_row(
                     "SELECT COUNT(*) FROM background_jobs
-                     WHERE profile_name = ?1 AND status IN ('running', 'queued')",
+                     WHERE profile_name = ?1 AND status IN ('running', 'queued', 'finishing', 'steering')",
                     params![p],
                     |r| r.get(0),
                 )?;
@@ -1065,7 +1126,7 @@ impl Db {
             } else {
                 let running: i64 = conn.query_row(
                     "SELECT COUNT(*) FROM background_jobs
-                     WHERE status IN ('running', 'queued')",
+                     WHERE status IN ('running', 'queued', 'finishing', 'steering')",
                     [],
                     |r| r.get(0),
                 )?;
@@ -1092,14 +1153,14 @@ impl Db {
         self.exec(move |conn| {
             let tx = conn.transaction()?;
             let mut stmt = tx.prepare(
-                "SELECT job_id, profile_name, chat_id, backend_id, workspace, prompt_preview,
+                "SELECT job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview,
                         status, result_path, result_preview, delivered_to_chat, injected_to_context,
                         created_at, started_at, finished_at
                  FROM background_jobs
                  WHERE profile_name = ?1
                    AND chat_id = ?2
                    AND injected_to_context = 0
-                   AND status IN ('completed', 'failed', 'cancelled', 'timed_out')
+                   AND status IN ('completed', 'failed', 'cancelled', 'timed_out', 'interrupted')
                  ORDER BY COALESCE(finished_at, created_at) ASC, created_at ASC",
             )?;
             let mut rows: Vec<BackgroundJobRow> = stmt
@@ -1742,6 +1803,20 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
             ",
         )?;
     }
+    if version < 6 {
+        let has_thread_id: bool = conn
+            .prepare("PRAGMA table_info(background_jobs)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .any(|col| col == "thread_id");
+        if !has_thread_id {
+            conn.execute(
+                "ALTER TABLE background_jobs ADD COLUMN thread_id INTEGER",
+                [],
+            )?;
+        }
+        conn.execute_batch("PRAGMA user_version = 6;")?;
+    }
     Ok(())
 }
 
@@ -1789,17 +1864,18 @@ fn map_background_job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BackgroundJ
         job_id: r.get(0)?,
         profile_name: r.get(1)?,
         chat_id: r.get(2)?,
-        backend_id: r.get(3)?,
-        workspace: r.get(4)?,
-        prompt_preview: r.get(5)?,
-        status: r.get(6)?,
-        result_path: r.get(7)?,
-        result_preview: r.get(8)?,
-        delivered_to_chat: r.get::<_, i64>(9)? != 0,
-        injected_to_context: r.get::<_, i64>(10)? != 0,
-        created_at: r.get(11)?,
-        started_at: r.get(12)?,
-        finished_at: r.get(13)?,
+        thread_id: r.get(3)?,
+        backend_id: r.get(4)?,
+        workspace: r.get(5)?,
+        prompt_preview: r.get(6)?,
+        status: r.get(7)?,
+        result_path: r.get(8)?,
+        result_preview: r.get(9)?,
+        delivered_to_chat: r.get::<_, i64>(10)? != 0,
+        injected_to_context: r.get::<_, i64>(11)? != 0,
+        created_at: r.get(12)?,
+        started_at: r.get(13)?,
+        finished_at: r.get(14)?,
     })
 }
 
@@ -1849,6 +1925,7 @@ mod tests {
             job_id: "job-001".into(),
             profile_name: "default".into(),
             chat_id: 10001,
+            thread_id: None,
             backend_id: "agy_default".into(),
             workspace: "/tmp/ws".into(),
             prompt_preview: "Run full test suite".into(),

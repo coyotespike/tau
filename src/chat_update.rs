@@ -27,10 +27,12 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::config::{expand_tilde_str, ResolvedConfig};
+use crate::jobs::JobManager;
 use crate::telegram::TelegramClient;
 use crate::update::{
-    run_update_with_runtime, sha256_file, validate_github_repo, OsServiceManager, ServiceManager,
-    UpdateOptions, UpdateOutcome, UpdateRuntime, UpdateStatus,
+    run_update_with_runtime, sha256_file, validate_github_repo, wait_for_active_jobs_to_drain,
+    ActiveJobInfo, OsServiceManager, ServiceManager, UpdateOptions, UpdateOutcome, UpdateRuntime,
+    UpdateStatus, DEFAULT_JOB_WAIT_POLL_INTERVAL,
 };
 
 /// File name of the post-restart marker, stored next to the state DB.
@@ -586,6 +588,25 @@ impl UpdateNotifier for TelegramNotifier {
     }
 }
 
+/// Parse `/update` arguments with optional `--no-wait-jobs` flag (returns `(mode, no_wait_jobs)`).
+pub fn parse_update_args_with_flags(arg: &str) -> std::result::Result<(ChatUpdateMode, bool), String> {
+    let mut no_wait_jobs = false;
+    let mut mode: Option<ChatUpdateMode> = None;
+    for raw in arg.split_whitespace() {
+        let lower = raw.to_ascii_lowercase();
+        if lower == "--no-wait-jobs" || lower == "no-wait-jobs" {
+            no_wait_jobs = true;
+            continue;
+        }
+        let parsed = parse_update_args(raw)?;
+        if mode.is_some() {
+            return Err(format!("⚠️ `/update` takes at most one mode option.\n{USAGE}"));
+        }
+        mode = Some(parsed);
+    }
+    Ok((mode.unwrap_or(ChatUpdateMode::Install), no_wait_jobs))
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatUpdateRequest {
     pub profile: String,
@@ -597,6 +618,10 @@ pub struct ChatUpdateRequest {
     pub marker_path: PathBuf,
     /// Exact secret values to scrub from error output.
     pub secrets: Vec<String>,
+    /// Skip waiting for active background jobs before restarting.
+    pub no_wait_jobs: bool,
+    /// Maximum time to wait for active background jobs before restarting anyway.
+    pub wait_jobs_timeout: Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -685,14 +710,53 @@ fn format_install_summary(outcome: &UpdateOutcome) -> String {
     msg
 }
 
-/// After a successful install: reply with the result, write the restart marker, and only then
-/// schedule the detached restart. Split out so the ordering is unit-testable.
+/// Resolve the SHA-256 of the actual installed binary for `RestartMarker` verification.
+/// Prefers `outcome.installed_sha256`, then hashing `outcome.install_path` on disk, and only
+/// falls back to `outcome.sha256` (which may be a `.tar.gz` archive hash) when neither exists.
+pub fn resolve_installed_binary_sha256(outcome: &UpdateOutcome) -> Option<String> {
+    outcome
+        .installed_sha256
+        .clone()
+        .or_else(|| {
+            outcome
+                .install_path
+                .as_deref()
+                .and_then(|p| sha256_file(p).ok())
+        })
+        .or_else(|| outcome.sha256.clone())
+}
+
+/// After a successful install: wait for active jobs to drain (if configured), reply with the
+/// result, write the restart marker, and only then schedule the detached restart.
 pub async fn finish_after_install(
     req: &ChatUpdateRequest,
     outcome: &UpdateOutcome,
     service: &dyn ServiceManager,
     notifier: &dyn UpdateNotifier,
 ) -> ChatUpdateEnd {
+    finish_after_install_with_probe(
+        req,
+        outcome,
+        service,
+        notifier,
+        None::<fn() -> std::future::Ready<Result<Vec<ActiveJobInfo>>>>,
+        DEFAULT_JOB_WAIT_POLL_INTERVAL,
+    )
+    .await
+}
+
+pub async fn finish_after_install_with_probe<F, Fut>(
+    req: &ChatUpdateRequest,
+    outcome: &UpdateOutcome,
+    service: &dyn ServiceManager,
+    notifier: &dyn UpdateNotifier,
+    active_jobs_probe: Option<F>,
+    poll_interval: Duration,
+) -> ChatUpdateEnd
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<ActiveJobInfo>>>,
+{
     let summary = format_install_summary(outcome);
     let active = match service.is_active().await {
         Ok(a) => a,
@@ -711,13 +775,32 @@ pub async fn finish_after_install(
         return ChatUpdateEnd::Finished;
     }
 
+    if !req.no_wait_jobs {
+        if let Some(probe) = active_jobs_probe {
+            let self_job_id = std::env::var(crate::jobs::JOB_ID_ENV)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let _ = wait_for_active_jobs_to_drain(
+                req.wait_jobs_timeout,
+                poll_interval,
+                self_job_id.as_deref(),
+                probe,
+                |msg| async move {
+                    notifier.notify(&msg).await;
+                },
+            )
+            .await;
+        }
+    }
+
     let marker = RestartMarker {
         profile: req.profile.clone(),
         chat_id: req.chat_id,
         thread_id: req.thread_id,
         old_version: display_version(&outcome.current_version),
         new_version: outcome.target_version.as_deref().map(display_version),
-        sha256: outcome.sha256.clone(),
+        sha256: resolve_installed_binary_sha256(outcome),
         created_at: unix_now(),
     };
     let marker_note = match write_marker(&req.marker_path, &marker) {
@@ -762,6 +845,16 @@ pub async fn run_chat_update(
     service: &dyn ServiceManager,
     notifier: &dyn UpdateNotifier,
 ) -> ChatUpdateEnd {
+    run_chat_update_with_jobs(req, runtime, service, notifier, None).await
+}
+
+pub async fn run_chat_update_with_jobs(
+    req: &ChatUpdateRequest,
+    runtime: &UpdateRuntime,
+    service: &dyn ServiceManager,
+    notifier: &dyn UpdateNotifier,
+    jobs: Option<Arc<JobManager>>,
+) -> ChatUpdateEnd {
     if let (ChatUpdateMode::Check, ChatUpdateSource::LocalSource(dir)) = (req.mode, &req.source) {
         let msg = check_local_source(dir, &runtime.current_version).await;
         notifier.notify(&msg).await;
@@ -805,7 +898,23 @@ pub async fn run_chat_update(
                 .await;
             ChatUpdateEnd::Finished
         }
-        UpdateStatus::Updated => finish_after_install(req, &outcome, service, notifier).await,
+        UpdateStatus::Updated => match jobs {
+            Some(jm) => {
+                finish_after_install_with_probe(
+                    req,
+                    &outcome,
+                    service,
+                    notifier,
+                    Some(|| {
+                        let jm = Arc::clone(&jm);
+                        async move { Ok(jm.active_jobs_info().await) }
+                    }),
+                    runtime.job_wait_poll_interval,
+                )
+                .await
+            }
+            None => finish_after_install(req, &outcome, service, notifier).await,
+        },
     }
 }
 
@@ -819,11 +928,12 @@ fn collect_known_secrets(cfg: &ResolvedConfig) -> Vec<String> {
     secrets
 }
 
-/// Telegram entry point for `/update [check|force]`. Replies immediately and runs the update in a
-/// spawned task so the chat surface stays responsive.
+/// Telegram entry point for `/update [check|force] [--no-wait-jobs]`. Replies immediately and runs
+/// the update in a spawned task so the chat surface stays responsive.
 pub async fn handle_update_command(
     tg: Arc<TelegramClient>,
     cfg: Arc<ResolvedConfig>,
+    jobs: Arc<JobManager>,
     profile: String,
     chat_id: i64,
     thread_id: Option<i64>,
@@ -835,7 +945,7 @@ pub async fn handle_update_command(
         thread_id,
     };
 
-    let mode = match parse_update_args(arg) {
+    let (mode, no_wait_jobs) = match parse_update_args_with_flags(arg) {
         Ok(m) => m,
         Err(msg) => {
             notifier.notify(&msg).await;
@@ -881,12 +991,21 @@ pub async fn handle_update_command(
         config_path: daemon_config_path(),
         marker_path: marker_path(&cfg.state_db_path),
         secrets: collect_known_secrets(&cfg),
+        no_wait_jobs,
+        wait_jobs_timeout: Duration::from_secs(cfg.raw.hub.update_job_wait_secs),
     };
 
     tokio::spawn(async move {
         let _guard = guard;
         let service = OsServiceManager::resolve(None, cfg.raw.hub.service_name.as_deref());
-        let end = run_chat_update(&req, &UpdateRuntime::default(), &service, &notifier).await;
+        let end = run_chat_update_with_jobs(
+            &req,
+            &UpdateRuntime::default(),
+            &service,
+            &notifier,
+            Some(jobs),
+        )
+        .await;
         if end == ChatUpdateEnd::RestartScheduled {
             tokio::time::sleep(RESTART_LOCK_HOLD).await;
         }
@@ -1312,6 +1431,7 @@ mod tests {
             install_path: Some(PathBuf::from("/bin/tau")),
             backup_path: Some(PathBuf::from("/bin/.tau.prev")),
             sha256: Some("12".repeat(32)),
+            installed_sha256: Some("12".repeat(32)),
             service_action: None,
         }
     }
@@ -1326,6 +1446,8 @@ mod tests {
             config_path: PathBuf::from("/cfg.toml"),
             marker_path,
             secrets: vec![],
+            no_wait_jobs: false,
+            wait_jobs_timeout: crate::update::DEFAULT_JOB_WAIT_TIMEOUT,
         }
     }
 
@@ -1442,5 +1564,119 @@ mod tests {
             msgs[0]
         );
         assert!(msgs[0].contains("Cargo.toml not found"));
+    }
+
+    #[test]
+    fn parse_update_args_with_flags_supports_no_wait_jobs() {
+        assert_eq!(
+            parse_update_args_with_flags("--no-wait-jobs"),
+            Ok((ChatUpdateMode::Install, true))
+        );
+        assert_eq!(
+            parse_update_args_with_flags("force --no-wait-jobs"),
+            Ok((ChatUpdateMode::Force, true))
+        );
+        assert_eq!(
+            parse_update_args_with_flags("check"),
+            Ok((ChatUpdateMode::Check, false))
+        );
+        assert!(parse_update_args_with_flags("check force").is_err());
+    }
+
+    #[tokio::test]
+    async fn tarball_release_marker_uses_extracted_binary_sha_not_tarball_sha() {
+        let dir = tempfile::tempdir().unwrap();
+        let install_path = dir.path().join("tau");
+        let binary_bytes = b"#!/bin/sh\necho 'tau 0.3.0'\n";
+        std::fs::write(&install_path, binary_bytes).unwrap();
+        let binary_sha = crate::update::sha256_bytes(binary_bytes);
+        let tarball_sha = "ab".repeat(32);
+        assert_ne!(binary_sha, tarball_sha);
+
+        // Case 1: UpdateOutcome carries installed_sha256 (set by run_update_with_runtime).
+        let marker_path_1 = dir.path().join("marker1.json");
+        let req1 = sample_request(marker_path_1.clone());
+        let svc1 = mock_service(true, false, &marker_path_1);
+        let notifier1 = CaptureNotifier::default();
+        let outcome1 = UpdateOutcome {
+            status: UpdateStatus::Updated,
+            current_version: "0.2.1".into(),
+            target_version: Some("v0.3.0".into()),
+            source_desc: "github:owner/tau@v0.3.0".into(),
+            asset_name: Some("tau-v0.3.0-aarch64-apple-darwin.tar.gz".into()),
+            install_path: Some(install_path.clone()),
+            backup_path: None,
+            sha256: Some(tarball_sha.clone()),
+            installed_sha256: Some(binary_sha.clone()),
+            service_action: None,
+        };
+        let end = finish_after_install(&req1, &outcome1, &svc1, &notifier1).await;
+        assert_eq!(end, ChatUpdateEnd::RestartScheduled);
+
+        let m1 = consume_marker(&marker_path_1, "main", unix_now(), MARKER_MAX_AGE).unwrap();
+        assert_eq!(
+            m1.sha256.as_deref(),
+            Some(binary_sha.as_str()),
+            "RestartMarker must store extracted binary sha256, NOT tarball sha256"
+        );
+        let online1 = format_back_online("0.3.0", Some(&binary_sha), &m1);
+        assert!(online1.contains("tau back online"), "{online1}");
+        assert!(
+            !online1.contains("⚠️"),
+            "matching installed binary sha must NOT trigger mismatch warning: {online1}"
+        );
+
+        // Case 2: Even if installed_sha256 is None, fallback hashes install_path on disk
+        // rather than reusing the tarball's sha256.
+        let marker_path_2 = dir.path().join("marker2.json");
+        let req2 = sample_request(marker_path_2.clone());
+        let svc2 = mock_service(true, false, &marker_path_2);
+        let notifier2 = CaptureNotifier::default();
+        let outcome2 = UpdateOutcome {
+            installed_sha256: None,
+            ..outcome1
+        };
+        let end2 = finish_after_install(&req2, &outcome2, &svc2, &notifier2).await;
+        assert_eq!(end2, ChatUpdateEnd::RestartScheduled);
+        let m2 = consume_marker(&marker_path_2, "main", unix_now(), MARKER_MAX_AGE).unwrap();
+        assert_eq!(m2.sha256.as_deref(), Some(binary_sha.as_str()));
+    }
+
+    #[tokio::test]
+    async fn chat_update_drain_wait_posts_notices_and_restarts_after_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(MARKER_FILE_NAME);
+        let mut req = sample_request(path.clone());
+        req.wait_jobs_timeout = Duration::from_millis(90);
+        let svc = mock_service(true, false, &path);
+        let notifier = CaptureNotifier::default();
+
+        let end = finish_after_install_with_probe(
+            &req,
+            &sample_outcome(),
+            &svc,
+            &notifier,
+            Some(|| async {
+                Ok(vec![ActiveJobInfo {
+                    job_id: "job-stuck01".into(),
+                    profile_name: "main".into(),
+                    status: "running".into(),
+                    prompt_preview: "Long build".into(),
+                }])
+            }),
+            Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(end, ChatUpdateEnd::RestartScheduled);
+        assert_eq!(*svc.restarts.lock().unwrap(), vec![(true, true)]);
+        let msgs = notifier.msgs.lock().unwrap();
+        assert!(
+            msgs.iter().any(|m| m.contains("Waiting for 1 active background job") && m.contains("job-stuck01")),
+            "expected waiting notice naming job-stuck01; got: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| m.contains("Timed out") && m.contains("job-stuck01") && m.contains("restarting anyway")),
+            "expected timeout warning; got: {msgs:?}"
+        );
     }
 }

@@ -115,6 +115,8 @@ pub struct DelegatePayload {
     pub backend: Option<String>,
     #[serde(default)]
     pub chat_id: Option<i64>,
+    #[serde(default)]
+    pub thread_id: Option<i64>,
     #[serde(default = "default_true")]
     pub notify: bool,
 }
@@ -696,6 +698,7 @@ async fn handle_delegate(
             prompt: payload.prompt,
             attachments: Vec::new(),
             chat_id,
+            thread_id: payload.thread_id,
             workspace: validated_workspace,
             backend_override: payload.backend,
             notify: payload.notify,
@@ -753,6 +756,10 @@ async fn handle_get_job(
                     })),
                 );
             }
+            let job = match state.runners.get(&job.profile_name) {
+                Some(runner) => runner.jobs.reconcile_row_if_gone(job).await,
+                None => job,
+            };
             let body = serde_json::to_value(&job).unwrap_or_else(|_| json!({}));
             (StatusCode::OK, Json(body))
         }
@@ -950,13 +957,16 @@ async fn handle_cancel_job(
                 "status": "cancelled",
             })),
         ),
-        Ok(false) => (
-            StatusCode::CONFLICT,
-            Json(json!({
-                "error": format!("job '{job_id}' is not active (status: '{}')", job.status),
-                "status": job.status,
-            })),
-        ),
+        Ok(false) => {
+            let reconciled = runner.jobs.reconcile_row_if_gone(job).await;
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": format!("job '{job_id}' is not active (status: '{}')", reconciled.status),
+                    "status": reconciled.status,
+                })),
+            )
+        }
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": err.to_string() })),
@@ -1003,10 +1013,17 @@ async fn handle_list_jobs(
         .await
     {
         Ok(rows) => {
-            let scoped: Vec<_> = rows
-                .into_iter()
-                .filter(|r| token_cfg.profiles.iter().any(|p| p == &r.profile_name))
-                .collect();
+            let mut scoped = Vec::new();
+            for row in rows {
+                if !token_cfg.profiles.iter().any(|p| p == &row.profile_name) {
+                    continue;
+                }
+                let row = match state.runners.get(&row.profile_name) {
+                    Some(runner) => runner.jobs.reconcile_row_if_gone(row).await,
+                    None => row,
+                };
+                scoped.push(row);
+            }
             (StatusCode::OK, Json(json!({ "jobs": scoped })))
         }
         Err(err) => (

@@ -170,6 +170,63 @@ def main():
                 "params": {"sessionId": sid, "update": {"sessionUpdate": "future_widget_update", "foo": 123}},
             })
 
+            if text.startswith("[Background job ") and "TRIGGER_NO_REPLY_ON_INJECT" in text:
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "NO_REPLY"},
+                        },
+                    },
+                })
+                send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+                continue
+
+            if not text.startswith("[Background job ") and "TRIGGER_ENV:" in trigger_text:
+                env_key = trigger_text.split("TRIGGER_ENV:", 1)[1].split()[0].strip()
+                env_val = os.environ.get(env_key, "")
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": f"ENV:{env_key}={env_val}"},
+                        },
+                    },
+                })
+                send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+                continue
+
+            if not text.startswith("[Background job ") and "TRIGGER_DELAY_MS:" in trigger_text:
+                spec = trigger_text.split("TRIGGER_DELAY_MS:", 1)[1].split()[0].strip()
+                parts = spec.split(":", 2)
+                ms = int(parts[0])
+                marker = parts[1] if len(parts) > 1 else "DONE"
+                ready_file = parts[2] if len(parts) > 2 else ""
+                if ready_file:
+                    with open(ready_file, "w") as rf:
+                        rf.write("started")
+                        rf.flush()
+                time.sleep(ms / 1000.0)
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": f"DELAYED:{marker}"},
+                        },
+                    },
+                })
+                send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+                continue
+
             if "TRIGGER_SLOW_TURN" in trigger_text:
                 # Signal that the turn is active, then wait until `session/cancel` arrives.
                 if "TRIGGER_SLOW_TURN_READY:" in trigger_text:

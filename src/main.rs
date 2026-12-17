@@ -402,6 +402,12 @@ enum Commands {
         /// Never auto-switch to a detached restart, even when invoked from inside the tau service
         #[arg(long, default_value_t = false)]
         no_auto_detach: bool,
+        /// Skip waiting for active background jobs to drain before restarting
+        #[arg(long, default_value_t = false)]
+        no_wait_jobs: bool,
+        /// Maximum seconds to wait for active background jobs to drain before restarting anyway (default: hub.update_job_wait_secs or 600)
+        #[arg(long)]
+        wait_jobs_timeout: Option<u64>,
         /// Override service name (macOS LaunchAgent label or Linux systemd --user unit)
         #[arg(long)]
         service: Option<String>,
@@ -1054,6 +1060,8 @@ async fn main() -> Result<()> {
         no_restart,
         detach_restart,
         no_auto_detach,
+        no_wait_jobs,
+        wait_jobs_timeout,
         service,
         codesign_identity,
         skip_config_check,
@@ -1073,6 +1081,8 @@ async fn main() -> Result<()> {
             no_restart,
             detach_restart,
             no_auto_detach,
+            no_wait_jobs,
+            wait_jobs_timeout_secs: wait_jobs_timeout,
             service,
             codesign_identity,
             skip_config_check,
@@ -3415,6 +3425,7 @@ async fn run_daemon(cfg: Arc<ResolvedConfig>) -> Result<()> {
 
     // Build runners for all enabled profiles (Telegram-interactive + headless webhook/Kanban profiles)
     let mut runners_map: HashMap<String, Arc<ProfileRunner>> = HashMap::new();
+    let mut telegram_runners: Vec<Arc<ProfileRunner>> = Vec::new();
     let mut handles = Vec::new();
     for (name, pcfg) in &cfg.raw.profiles {
         if !pcfg.enabled {
@@ -3438,12 +3449,7 @@ async fn run_daemon(cfg: Arc<ResolvedConfig>) -> Result<()> {
         );
         runners_map.insert(name.clone(), Arc::clone(&runner));
         if has_telegram {
-            let rx = shutdown_rx.clone();
-            handles.push(tokio::spawn(async move {
-                if let Err(err) = runner.run_polling_loop(rx).await {
-                    error!(error = %err, "profile runner exited with error");
-                }
-            }));
+            telegram_runners.push(runner);
         } else {
             info!(profile = %name, run_as_user = ?pcfg.run_as_user, "headless profile active (HTTP trigger / Kanban only)");
         }
@@ -3454,6 +3460,33 @@ async fn run_daemon(cfg: Arc<ResolvedConfig>) -> Result<()> {
     }
 
     let runners = Arc::new(runners_map);
+
+    // Reconcile any background jobs left non-terminal in SQLite from a prior daemon process
+    // BEFORE accepting HTTP `/jobs` traffic or polling updates, then deliver missed notifications
+    // asynchronously through the standard completion/orchestrator path.
+    let reconciled_jobs = match job_manager.reconcile_stale_jobs_db().await {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to reconcile stale background jobs on startup");
+            Vec::new()
+        }
+    };
+
+    for runner in telegram_runners {
+        let rx = shutdown_rx.clone();
+        handles.push(tokio::spawn(async move {
+            if let Err(err) = runner.run_polling_loop(rx).await {
+                error!(error = %err, "profile runner exited with error");
+            }
+        }));
+    }
+
+    if !reconciled_jobs.is_empty() {
+        let jm_reconcile = Arc::clone(&job_manager);
+        tokio::spawn(async move {
+            jm_reconcile.deliver_reconciled_jobs(&reconciled_jobs).await;
+        });
+    }
 
     // Phase 4 Kanban dispatcher (native BoardStore or external board CLI; off by default)
     if let Some(ref kb_cfg) = cfg.raw.kanban {
@@ -3587,6 +3620,9 @@ mod tests {
             "--no-restart",
             "--detach-restart",
             "--no-auto-detach",
+            "--no-wait-jobs",
+            "--wait-jobs-timeout",
+            "120",
             "--service",
             "com.example.tau",
             "--codesign-identity",
@@ -3607,6 +3643,8 @@ mod tests {
                 no_restart,
                 detach_restart,
                 no_auto_detach,
+                no_wait_jobs,
+                wait_jobs_timeout,
                 service,
                 codesign_identity,
                 skip_config_check,
@@ -3620,6 +3658,9 @@ mod tests {
                 assert!(force);
                 assert!(no_restart);
                 assert!(detach_restart);
+                assert!(no_auto_detach);
+                assert!(no_wait_jobs);
+                assert_eq!(wait_jobs_timeout, Some(120));
                 assert!(no_auto_detach);
                 assert_eq!(service.as_deref(), Some("com.example.tau"));
                 assert_eq!(codesign_identity.as_deref(), Some("tau-local"));

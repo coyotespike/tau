@@ -506,6 +506,7 @@ fn self_review_prompt_passes_section_6b_compliance_lint_even_with_hostile_histor
         job_id: "job-1".to_string(),
         profile_name: "default".to_string(),
         chat_id: 123456789,
+        thread_id: None,
         backend_id: "mock".to_string(),
         workspace: "/tmp/ws".to_string(),
         prompt_preview: "Run audit".to_string(),

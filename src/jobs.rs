@@ -2,15 +2,15 @@
 //!
 //! Spawns isolated worker turns (`process_key = "<profile>::job:<job_id>"`), persists lifecycle
 //! rows in `tau.sqlite` (`background_jobs`), writes full output to `<workspace>/.tau-jobs/<job_id>.md`,
-//! delivers the full clean Markdown report directly in Telegram on completion (splitting cleanly across
-//! messages when long), and supplies strictly factual user-voice context-bridge notes for the next
-//! interactive main-chat turn.
+//! wakes the originating interactive chat with a synthetic turn (default `"orchestrator"` mode) or
+//! posts directly to Telegram (`"direct"` mode / fallback), and reconciles stale jobs across restarts.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, Weak};
+use std::time::UNIX_EPOCH;
 
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
@@ -19,9 +19,31 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::backend::{PromptInput, SessionHandle};
+use crate::config::JobCompletionMode;
 use crate::db::{unix_now, BackgroundJobRow, Db};
 use crate::self_review::WorkspaceLearningSnapshot;
 use crate::session::{BackgroundJobRunResult, ProfileRunner, TurnKey};
+use crate::telegram::normalize_thread_id;
+
+/// Env var set on every background worker child process so nested `tau update` can exclude
+/// itself from the active-job drain wait.
+pub const JOB_ID_ENV: &str = "TAU_JOB_ID";
+
+/// Maximum excerpt characters included in a synthetic orchestrator wake-up turn.
+pub const MAX_INJECTED_REPORT_EXCERPT_CHARS: usize = 4_000;
+
+/// Returns true if a job status represents a non-terminal (still-active) lifecycle state.
+pub fn is_non_terminal_job_status(status: &str) -> bool {
+    matches!(status, "running" | "queued" | "finishing" | "steering")
+}
+
+/// Returns true if a job status represents a terminal lifecycle state.
+pub fn is_terminal_job_status(status: &str) -> bool {
+    matches!(
+        status,
+        "completed" | "failed" | "cancelled" | "timed_out" | "interrupted"
+    )
+}
 
 #[derive(Debug, Clone)]
 pub struct DelegateRequest {
@@ -29,6 +51,7 @@ pub struct DelegateRequest {
     pub prompt: String,
     pub attachments: Vec<PathBuf>,
     pub chat_id: i64,
+    pub thread_id: Option<i64>,
     pub workspace: Option<PathBuf>,
     pub backend_override: Option<String>,
     pub notify: bool,
@@ -103,10 +126,37 @@ struct ActiveJobState {
 struct ActiveJobControl {
     profile_name: String,
     chat_id: i64,
+    #[allow(dead_code)]
+    thread_id: Option<i64>,
     state: Arc<Mutex<ActiveJobState>>,
     interrupt_flag: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
     steer_notify: Arc<Notify>,
+}
+
+/// Summary of a stale job reconciled on daemon startup.
+#[derive(Debug, Clone)]
+pub struct ReconciledJob {
+    pub row: BackgroundJobRow,
+    pub outcome: ReconcileOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReconcileOutcome {
+    RecoveredFromFile {
+        status: String,
+        result_path: String,
+        body: String,
+        elapsed_secs: i64,
+    },
+    Interrupted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedJobResultFile {
+    pub status: String,
+    pub body: String,
+    pub finished_at: i64,
 }
 
 pub struct JobManager {
@@ -168,31 +218,13 @@ impl JobManager {
 
         let job_id = format!("job-{}", &Uuid::new_v4().simple().to_string()[..8]);
         let prompt_preview = make_prompt_preview(&req.prompt, 120);
+        let thread_id = normalize_thread_id(req.thread_id);
         let initial_status = if self.semaphore.available_permits() > 0 {
             "running"
         } else {
             "queued"
         };
         let created_at = unix_now();
-
-        self.db
-            .insert_background_job(BackgroundJobRow {
-                job_id: job_id.clone(),
-                profile_name: req.profile_name.clone(),
-                chat_id: req.chat_id,
-                backend_id: backend_id.clone(),
-                workspace: workspace.display().to_string(),
-                prompt_preview: prompt_preview.clone(),
-                status: "queued".to_string(),
-                result_path: None,
-                result_preview: None,
-                delivered_to_chat: false,
-                injected_to_context: false,
-                created_at,
-                started_at: None,
-                finished_at: None,
-            })
-            .await?;
 
         let state = Arc::new(Mutex::new(ActiveJobState {
             status: "queued".to_string(),
@@ -206,17 +238,46 @@ impl JobManager {
         let interrupt_flag = Arc::new(AtomicBool::new(false));
         let cancel_notify = Arc::new(Notify::new());
         let steer_notify = Arc::new(Notify::new());
+
+        // Insert into `active_jobs` BEFORE persisting to SQLite so live readers never observe
+        // a newly-inserted DB row as missing from `active_jobs`.
         self.active_jobs.lock().await.insert(
             job_id.clone(),
             ActiveJobControl {
                 profile_name: req.profile_name.clone(),
                 chat_id: req.chat_id,
+                thread_id,
                 state: Arc::clone(&state),
                 interrupt_flag: Arc::clone(&interrupt_flag),
                 cancel_notify: Arc::clone(&cancel_notify),
                 steer_notify: Arc::clone(&steer_notify),
             },
         );
+
+        if let Err(err) = self
+            .db
+            .insert_background_job(BackgroundJobRow {
+                job_id: job_id.clone(),
+                profile_name: req.profile_name.clone(),
+                chat_id: req.chat_id,
+                thread_id,
+                backend_id: backend_id.clone(),
+                workspace: workspace.display().to_string(),
+                prompt_preview: prompt_preview.clone(),
+                status: "queued".to_string(),
+                result_path: None,
+                result_preview: None,
+                delivered_to_chat: false,
+                injected_to_context: false,
+                created_at,
+                started_at: None,
+                finished_at: None,
+            })
+            .await
+        {
+            self.active_jobs.lock().await.remove(&job_id);
+            return Err(err);
+        }
 
         let manager = Arc::clone(self);
         let job_id_bg = job_id.clone();
@@ -472,39 +533,88 @@ impl JobManager {
 
             let result_preview = make_prompt_preview(&full_body, 300);
 
-            let mut delivered_to_chat = false;
-            if notify && chat_id != 0 {
+            if notify && chat_id != 0 && runner.profile_cfg.job_completion == JobCompletionMode::Direct {
+                let direct_msg = format_job_completion_telegram(
+                    &job_id_bg,
+                    &final_status,
+                    elapsed_secs,
+                    &current_preview,
+                    &full_body,
+                );
+                let mut delivered_to_chat = false;
                 if let Some(ref tg) = runner.tg {
-                    let msg = format_job_completion_telegram(
+                    if tg
+                        .send_long_message_in_thread(chat_id, &direct_msg, None, None, thread_id)
+                        .await
+                        .is_ok()
+                    {
+                        delivered_to_chat = true;
+                    }
+                }
+                let _ = manager
+                    .db
+                    .finish_background_job(
+                        job_id_bg.clone(),
+                        final_status.clone(),
+                        result_path.clone(),
+                        Some(result_preview),
+                        delivered_to_chat,
+                        finished_at,
+                    )
+                    .await;
+                manager.active_jobs.lock().await.remove(&job_id_bg);
+            } else {
+                // Persist terminal status and drop from `active_jobs` BEFORE waking main chat so
+                // any follow-up `tau job list` or `tau update` inside the orchestrator turn sees
+                // the job as already finished.
+                let _ = manager
+                    .db
+                    .finish_background_job(
+                        job_id_bg.clone(),
+                        final_status.clone(),
+                        result_path.clone(),
+                        Some(result_preview),
+                        false,
+                        finished_at,
+                    )
+                    .await;
+                manager.active_jobs.lock().await.remove(&job_id_bg);
+
+                if notify && chat_id != 0 {
+                    let synthetic_prompt = format_job_completion_injection(
+                        &job_id_bg,
+                        &final_status,
+                        elapsed_secs,
+                        &current_preview,
+                        result_path.as_deref(),
+                        &full_body,
+                    );
+                    let direct_msg = format_job_completion_telegram(
                         &job_id_bg,
                         &final_status,
                         elapsed_secs,
                         &current_preview,
                         &full_body,
                     );
-                    if tg.send_long_message(chat_id, &msg, None, None).await.is_ok() {
-                        delivered_to_chat = true;
-                    }
+                    deliver_job_completion(
+                        &runner,
+                        &manager.db,
+                        &job_id_bg,
+                        chat_id,
+                        thread_id,
+                        synthetic_prompt,
+                        direct_msg,
+                    )
+                    .await;
                 }
             }
-
-            let _ = manager
-                .db
-                .finish_background_job(
-                    job_id_bg.clone(),
-                    final_status.clone(),
-                    result_path,
-                    Some(result_preview),
-                    delivered_to_chat,
-                    finished_at,
-                )
-                .await;
 
             // Post-process learning snapshot, emoji badges (strictly AFTER job delivery!),
             // and ComplexJob / SkillInterval self-review scheduling.
             runner
                 .post_process_background_job_learning(
                     chat_id,
+                    thread_id,
                     &workspace,
                     &before_snap,
                     job_tool_calls,
@@ -512,7 +622,6 @@ impl JobManager {
                 )
                 .await;
 
-            manager.active_jobs.lock().await.remove(&job_id_bg);
             info!(
                 profile = %profile_name,
                 job_id = %job_id_bg,
@@ -559,10 +668,13 @@ impl JobManager {
 
         let Some((state, interrupt_flag, steer_notify)) = maybe_ctrl else {
             return match self.db.get_background_job(job_id.to_string()).await {
-                Ok(Some(row)) => Err(SteerError::NotActive {
-                    job_id: job_id.to_string(),
-                    status: row.status,
-                }),
+                Ok(Some(row)) => {
+                    let reconciled = self.reconcile_row_if_gone(row).await;
+                    Err(SteerError::NotActive {
+                        job_id: job_id.to_string(),
+                        status: reconciled.status,
+                    })
+                }
                 Ok(None) => Err(SteerError::NotFound(job_id.to_string())),
                 Err(err) => Err(SteerError::Internal(err.to_string())),
             };
@@ -745,12 +857,385 @@ impl JobManager {
         chat_id: Option<i64>,
         limit: usize,
     ) -> Result<Vec<BackgroundJobRow>> {
-        self.db.list_background_jobs(profile_name, chat_id, limit).await
+        let rows = self
+            .db
+            .list_background_jobs(profile_name, chat_id, limit)
+            .await?;
+        let mut reconciled = Vec::with_capacity(rows.len());
+        for row in rows {
+            reconciled.push(self.reconcile_row_if_gone(row).await);
+        }
+        Ok(reconciled)
     }
 
     pub async fn get_job(&self, job_id: &str) -> Result<Option<BackgroundJobRow>> {
-        self.db.get_background_job(job_id.to_string()).await
+        let maybe_row = self.db.get_background_job(job_id.to_string()).await?;
+        match maybe_row {
+            Some(row) => Ok(Some(self.reconcile_row_if_gone(row).await)),
+            None => Ok(None),
+        }
     }
+
+    /// Snapshot all currently live active jobs tracked in memory (for update drain-waiting).
+    pub async fn active_jobs_info(&self) -> Vec<crate::update::ActiveJobInfo> {
+        let entries: Vec<(String, String, Arc<Mutex<ActiveJobState>>)> = {
+            let guard = self.active_jobs.lock().await;
+            guard
+                .iter()
+                .map(|(id, c)| (id.clone(), c.profile_name.clone(), Arc::clone(&c.state)))
+                .collect()
+        };
+        let mut out = Vec::with_capacity(entries.len());
+        for (job_id, profile_name, state) in entries {
+            let st = state.lock().await;
+            out.push(crate::update::ActiveJobInfo {
+                job_id,
+                profile_name,
+                status: st.status.clone(),
+                prompt_preview: st.prompt_preview.clone(),
+            });
+        }
+        out.sort_by(|a, b| a.job_id.cmp(&b.job_id));
+        out
+    }
+
+    /// If a DB row claims to be non-terminal (`running`/`queued`/`finishing`/`steering`) but has
+    /// no live entry in `active_jobs`, reconcile it in SQLite (recovering from its result file if
+    /// one exists with a terminal status, otherwise marking `interrupted`) so callers like
+    /// `tau job list` and `tau job steer` never see stale `"running"` rows.
+    pub async fn reconcile_row_if_gone(&self, mut row: BackgroundJobRow) -> BackgroundJobRow {
+        if !is_non_terminal_job_status(&row.status) {
+            return row;
+        }
+        if self.active_jobs.lock().await.contains_key(&row.job_id) {
+            return row;
+        }
+        let result_file = resolve_job_result_path(&row);
+        if let Some(parsed) = parse_job_result_file(&result_file) {
+            let rp = result_file.display().to_string();
+            let preview = make_prompt_preview(&parsed.body, 300);
+            let _ = self
+                .db
+                .finish_background_job(
+                    row.job_id.clone(),
+                    parsed.status.clone(),
+                    Some(rp.clone()),
+                    Some(preview.clone()),
+                    row.delivered_to_chat,
+                    parsed.finished_at,
+                )
+                .await;
+            row.status = parsed.status;
+            row.result_path = Some(rp);
+            row.result_preview = Some(preview);
+            row.finished_at = Some(parsed.finished_at);
+        } else {
+            let now = unix_now();
+            let preview = "Interrupted by a tau restart.".to_string();
+            let _ = self
+                .db
+                .finish_background_job(
+                    row.job_id.clone(),
+                    "interrupted".to_string(),
+                    None,
+                    Some(preview.clone()),
+                    row.delivered_to_chat,
+                    now,
+                )
+                .await;
+            row.status = "interrupted".to_string();
+            row.result_preview = Some(preview);
+            row.finished_at = Some(now);
+        }
+        row
+    }
+
+    /// Phase 1 of startup reconciliation: update every non-terminal DB row that has no live
+    /// worker in memory (fast, synchronous-friendly before HTTP/Telegram loops accept traffic).
+    pub async fn reconcile_stale_jobs_db(&self) -> Result<Vec<ReconciledJob>> {
+        let stale_rows = self.db.list_non_terminal_background_jobs().await?;
+        let mut reconciled = Vec::new();
+        for mut row in stale_rows {
+            if self.active_jobs.lock().await.contains_key(&row.job_id) {
+                continue;
+            }
+            let result_file = resolve_job_result_path(&row);
+            if let Some(parsed) = parse_job_result_file(&result_file) {
+                let rp = result_file.display().to_string();
+                let preview = make_prompt_preview(&parsed.body, 300);
+                let elapsed_secs =
+                    (parsed.finished_at - row.started_at.unwrap_or(row.created_at)).max(0);
+                self.db
+                    .finish_background_job(
+                        row.job_id.clone(),
+                        parsed.status.clone(),
+                        Some(rp.clone()),
+                        Some(preview.clone()),
+                        false,
+                        parsed.finished_at,
+                    )
+                    .await?;
+                row.status = parsed.status.clone();
+                row.result_path = Some(rp.clone());
+                row.result_preview = Some(preview);
+                row.finished_at = Some(parsed.finished_at);
+                info!(
+                    job_id = %row.job_id,
+                    profile = %row.profile_name,
+                    status = %row.status,
+                    "reconciled stale background job from completed result file on startup"
+                );
+                reconciled.push(ReconciledJob {
+                    row,
+                    outcome: ReconcileOutcome::RecoveredFromFile {
+                        status: parsed.status,
+                        result_path: rp,
+                        body: parsed.body,
+                        elapsed_secs,
+                    },
+                });
+            } else {
+                let now = unix_now();
+                let preview = "Interrupted by a tau restart.".to_string();
+                self.db
+                    .finish_background_job(
+                        row.job_id.clone(),
+                        "interrupted".to_string(),
+                        None,
+                        Some(preview.clone()),
+                        false,
+                        now,
+                    )
+                    .await?;
+                row.status = "interrupted".to_string();
+                row.result_preview = Some(preview);
+                row.finished_at = Some(now);
+                warn!(
+                    job_id = %row.job_id,
+                    profile = %row.profile_name,
+                    "marked stale background job interrupted on startup (no terminal result file)"
+                );
+                reconciled.push(ReconciledJob {
+                    row,
+                    outcome: ReconcileOutcome::Interrupted,
+                });
+            }
+        }
+        Ok(reconciled)
+    }
+
+    /// Phase 2 of startup reconciliation: deliver missed completion or interruption notifications
+    /// through the same orchestrator-or-direct path used by live job completions.
+    pub async fn deliver_reconciled_jobs(self: &Arc<Self>, reconciled: &[ReconciledJob]) {
+        for rec in reconciled {
+            if rec.row.chat_id == 0 {
+                continue;
+            }
+            let Ok(runner) = self.resolve_runner(&rec.row.profile_name) else {
+                warn!(
+                    job_id = %rec.row.job_id,
+                    profile = %rec.row.profile_name,
+                    "cannot deliver reconciled job notification: profile runner not registered"
+                );
+                continue;
+            };
+            let (synthetic_prompt, direct_msg) = match &rec.outcome {
+                ReconcileOutcome::RecoveredFromFile {
+                    status,
+                    result_path,
+                    body,
+                    elapsed_secs,
+                } => (
+                    format_job_completion_injection(
+                        &rec.row.job_id,
+                        status,
+                        *elapsed_secs,
+                        &rec.row.prompt_preview,
+                        Some(result_path.as_str()),
+                        body,
+                    ),
+                    format_job_completion_telegram(
+                        &rec.row.job_id,
+                        status,
+                        *elapsed_secs,
+                        &rec.row.prompt_preview,
+                        body,
+                    ),
+                ),
+                ReconcileOutcome::Interrupted => (
+                    format_job_interrupted_injection(&rec.row.job_id, &rec.row.prompt_preview),
+                    format_job_interrupted_telegram(&rec.row.job_id, &rec.row.prompt_preview),
+                ),
+            };
+            deliver_job_completion(
+                &runner,
+                &self.db,
+                &rec.row.job_id,
+                rec.row.chat_id,
+                rec.row.thread_id,
+                synthetic_prompt,
+                direct_msg,
+            )
+            .await;
+        }
+    }
+
+    /// Reconcile stale DB rows on startup AND deliver missed notifications (convenience helper
+    /// running both phases sequentially).
+    pub async fn reconcile_on_startup(self: &Arc<Self>) -> Result<Vec<ReconciledJob>> {
+        let reconciled = self.reconcile_stale_jobs_db().await?;
+        self.deliver_reconciled_jobs(&reconciled).await;
+        Ok(reconciled)
+    }
+}
+
+async fn deliver_job_completion(
+    runner: &Arc<ProfileRunner>,
+    db: &Db,
+    job_id: &str,
+    chat_id: i64,
+    thread_id: Option<i64>,
+    synthetic_prompt: String,
+    direct_msg: String,
+) {
+    match runner.profile_cfg.job_completion {
+        JobCompletionMode::Direct => {
+            let mut delivered = false;
+            if let Some(ref tg) = runner.tg {
+                if tg
+                    .send_long_message_in_thread(chat_id, &direct_msg, None, None, thread_id)
+                    .await
+                    .is_ok()
+                {
+                    delivered = true;
+                }
+            }
+            let _ = db
+                .update_background_job_delivery(job_id.to_string(), delivered, false)
+                .await;
+        }
+        JobCompletionMode::Orchestrator => {
+            let rx = runner
+                .inject_job_completion_turn(
+                    job_id.to_string(),
+                    chat_id,
+                    thread_id,
+                    synthetic_prompt,
+                    direct_msg,
+                )
+                .await;
+            let _ = rx.await;
+        }
+    }
+}
+
+/// Resolve the expected `.tau-jobs/<job_id>.md` path for a job row.
+pub fn resolve_job_result_path(row: &BackgroundJobRow) -> PathBuf {
+    if let Some(ref p) = row.result_path {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    Path::new(&row.workspace)
+        .join(".tau-jobs")
+        .join(format!("{}.md", row.job_id))
+}
+
+/// Parse a `.tau-jobs/<job_id>.md` file written by `write_job_result_file`.
+/// Returns `Some` only when the file exists and contains a recognized terminal status
+/// (`completed | failed | cancelled | timed_out`).
+pub fn parse_job_result_file(path: &Path) -> Option<ParsedJobResultFile> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let (header, body) = content.split_once("\n---\n")?;
+    let status = header.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("- Status:")?.trim();
+        let clean = rest.trim_matches('`').trim();
+        if matches!(clean, "completed" | "failed" | "cancelled" | "timed_out") {
+            Some(clean.to_string())
+        } else {
+            None
+        }
+    })?;
+    let finished_at = std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_else(unix_now);
+    Some(ParsedJobResultFile {
+        status,
+        body: body.trim().to_string(),
+        finished_at,
+    })
+}
+
+/// Format the synthetic turn injected into main chat when a delegated job reaches a terminal state.
+pub fn format_job_completion_injection(
+    job_id: &str,
+    status: &str,
+    elapsed_secs: i64,
+    prompt_preview: &str,
+    result_path: Option<&str>,
+    full_body: &str,
+) -> String {
+    let report_path = result_path.unwrap_or("(no file)");
+    let excerpt = truncate_report_excerpt(full_body, MAX_INJECTED_REPORT_EXCERPT_CHARS);
+    format!(
+        "[Background job {job_id} {status} in {elapsed_secs}s] {prompt_preview}\n\
+         Report: {report_path}\n\
+         {excerpt}"
+    )
+}
+
+/// Canonical interruption notice text.
+pub fn format_job_interrupted_notice(job_id: &str) -> String {
+    format!("⚠️ job {job_id} was interrupted by a tau restart")
+}
+
+/// Format the synthetic turn injected into main chat when a job was interrupted by a daemon restart.
+pub fn format_job_interrupted_injection(job_id: &str, prompt_preview: &str) -> String {
+    format!(
+        "[Background job {job_id} interrupted] {prompt_preview}\n{}",
+        format_job_interrupted_notice(job_id)
+    )
+}
+
+/// Format the direct/fallback Telegram post when a job was interrupted by a daemon restart.
+pub fn format_job_interrupted_telegram(job_id: &str, prompt_preview: &str) -> String {
+    format!(
+        "{}\n**Task:** {prompt_preview}",
+        format_job_interrupted_notice(job_id)
+    )
+}
+
+fn truncate_report_excerpt(full_body: &str, max_chars: usize) -> String {
+    let trimmed = full_body.trim();
+    if trimmed.is_empty() {
+        return "(no output)".to_string();
+    }
+    let total_chars = trimmed.chars().count();
+    if total_chars <= max_chars {
+        return trimmed.to_string();
+    }
+    let byte_end = trimmed
+        .char_indices()
+        .nth(max_chars)
+        .map(|(idx, _)| idx)
+        .unwrap_or(trimmed.len());
+    let candidate = &trimmed[..byte_end];
+    let min_keep = candidate.len() / 2;
+    let cut = candidate
+        .rfind("\n\n")
+        .filter(|&i| i >= min_keep)
+        .or_else(|| candidate.rfind('\n').filter(|&i| i >= min_keep))
+        .or_else(|| candidate.rfind(char::is_whitespace).filter(|&i| i >= min_keep))
+        .map(|i| &candidate[..i])
+        .unwrap_or(candidate)
+        .trim_end();
+    let shown = cut.chars().count();
+    let omitted = total_chars.saturating_sub(shown);
+    format!("{cut}\n… ({omitted} more chars in report file)")
 }
 
 /// Maximum body characters delivered in full to Telegram (~3 Telegram chunks).
@@ -885,7 +1370,7 @@ pub fn format_jobs_telegram(jobs: &[BackgroundJobRow], now: i64) -> String {
     let mut active = Vec::new();
     let mut recent = Vec::new();
     for j in jobs {
-        if matches!(j.status.as_str(), "running" | "queued") {
+        if is_non_terminal_job_status(&j.status) {
             active.push(j);
         } else if recent.len() < 5 {
             recent.push(j);
@@ -914,6 +1399,7 @@ pub fn format_jobs_telegram(jobs: &[BackgroundJobRow], now: i64) -> String {
                 "completed" => "✅",
                 "cancelled" => "🚫",
                 "timed_out" => "⏱",
+                "interrupted" => "⚠️",
                 _ => "❌",
             };
             let elapsed = match (j.started_at, j.finished_at) {
@@ -969,6 +1455,7 @@ mod tests {
             job_id: "job-abc12345".into(),
             profile_name: "default".into(),
             chat_id: 10001,
+            thread_id: None,
             backend_id: "agy_default".into(),
             workspace: "/tmp/ws".into(),
             prompt_preview: "Run cargo test".into(),
@@ -994,6 +1481,7 @@ mod tests {
             job_id: "job-run1".into(),
             profile_name: "default".into(),
             chat_id: 10001,
+            thread_id: None,
             backend_id: "mock".into(),
             workspace: "/tmp/ws".into(),
             prompt_preview: "Active task".into(),
@@ -1011,6 +1499,7 @@ mod tests {
                 job_id: format!("job-done{i}"),
                 profile_name: "default".into(),
                 chat_id: 10001,
+                thread_id: None,
                 backend_id: "mock".into(),
                 workspace: "/tmp/ws".into(),
                 prompt_preview: format!("Done task {i}"),
@@ -1156,5 +1645,60 @@ mod tests {
 
         let failed = format_job_completion_telegram("job-f1", "failed", 3, "Task", "Boom");
         assert!(failed.starts_with("❌ "));
+    }
+
+    #[test]
+    fn parse_job_result_file_extracts_terminal_status_and_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok_path = dir.path().join("job-ok1.md");
+        std::fs::write(
+            &ok_path,
+            "# Background Job job-ok1\n\n- Profile: `main`\n- Backend: `mock`\n- Status: `completed`\n- Prompt: Test\n\n---\n\nFinal report body.\n",
+        )
+        .unwrap();
+        let parsed = parse_job_result_file(&ok_path).expect("should parse terminal result file");
+        assert_eq!(parsed.status, "completed");
+        assert_eq!(parsed.body, "Final report body.");
+
+        // Non-terminal status must NOT be treated as finished
+        let non_term = dir.path().join("job-run1.md");
+        std::fs::write(
+            &non_term,
+            "# Background Job job-run1\n\n- Status: `running`\n\n---\n\nPartial.\n",
+        )
+        .unwrap();
+        assert!(parse_job_result_file(&non_term).is_none());
+
+        // Missing file -> None
+        assert!(parse_job_result_file(&dir.path().join("missing.md")).is_none());
+    }
+
+    #[test]
+    fn format_job_completion_injection_includes_report_path_and_caps_excerpt() {
+        let short = format_job_completion_injection(
+            "job-abc1",
+            "completed",
+            12,
+            "Run tests",
+            Some("/tmp/ws/.tau-jobs/job-abc1.md"),
+            "All 100 tests passed.",
+        );
+        assert_eq!(
+            short,
+            "[Background job job-abc1 completed in 12s] Run tests\nReport: /tmp/ws/.tau-jobs/job-abc1.md\nAll 100 tests passed."
+        );
+
+        let huge_body = "Line of report output.\n".repeat(400);
+        let capped = format_job_completion_injection(
+            "job-big1",
+            "completed",
+            45,
+            "Huge audit",
+            Some("/tmp/ws/.tau-jobs/job-big1.md"),
+            &huge_body,
+        );
+        assert!(capped.starts_with("[Background job job-big1 completed in 45s] Huge audit\nReport: /tmp/ws/.tau-jobs/job-big1.md\n"));
+        assert!(capped.contains("more chars in report file"));
+        assert!(capped.chars().count() <= MAX_INJECTED_REPORT_EXCERPT_CHARS + 250);
     }
 }

@@ -2392,6 +2392,16 @@ fn build_delegation_test_runner(
     max_warm: usize,
     turn_timeout_secs: u64,
 ) -> (Arc<ProfileRunner>, Arc<dyn AgentBackend>, Db, PathBuf) {
+    build_delegation_test_runner_with_mode(tmp, tg_client, max_warm, turn_timeout_secs, "orchestrator")
+}
+
+fn build_delegation_test_runner_with_mode(
+    tmp: &TempDir,
+    tg_client: Arc<TelegramClient>,
+    max_warm: usize,
+    turn_timeout_secs: u64,
+    job_completion: &str,
+) -> (Arc<ProfileRunner>, Arc<dyn AgentBackend>, Db, PathBuf) {
     let ws = tmp.path().join("ws");
     std::fs::create_dir_all(&ws).unwrap();
     let db_path = tmp.path().join("tau.sqlite");
@@ -2425,6 +2435,7 @@ primary_backend = "mock_acp"
 approval_policy = "telegram_interactive"
 approval_timeout_secs = 15
 turn_timeout_secs = {}
+job_completion = "{}"
 
 [profiles.antigravity.telegram]
 token_env = "TEST_BOT_TOKEN"
@@ -2439,6 +2450,7 @@ default_chat_id = 123456789
         ws.display(),
         tmp.path().display(),
         turn_timeout_secs,
+        job_completion,
     ))
     .unwrap();
     let resolved = Arc::new(ResolvedConfig::from_raw(raw).unwrap());
@@ -2890,7 +2902,7 @@ async fn unsolicited_acp_updates_and_permissions_while_idle() {
 async fn http_delegate_endpoint_scoping_and_context_bridge() {
     let tmp = TempDir::new().unwrap();
     let tg = MockTelegramHarness::start("antigravity").await;
-    let (runner, acp, db, ws) = build_delegation_test_runner(&tmp, Arc::clone(&tg.client), 2, 30);
+    let (runner, acp, db, ws) = build_delegation_test_runner_with_mode(&tmp, Arc::clone(&tg.client), 2, 30, "direct");
 
     let mut runners = HashMap::new();
     runners.insert("antigravity".to_string(), Arc::clone(&runner));
@@ -3070,7 +3082,7 @@ async fn http_delegate_endpoint_scoping_and_context_bridge() {
 async fn background_job_delivers_full_markdown_report_to_telegram_without_local_path() {
     let tmp = TempDir::new().unwrap();
     let tg = MockTelegramHarness::start("antigravity").await;
-    let (runner, acp, db, ws) = build_delegation_test_runner(&tmp, Arc::clone(&tg.client), 2, 30);
+    let (runner, acp, db, ws) = build_delegation_test_runner_with_mode(&tmp, Arc::clone(&tg.client), 2, 30, "direct");
 
     // 1. Multi-section Markdown report > 4,500 chars (< 12,000 chars): must be delivered IN FULL
     // across multiple Telegram HTML chunks with ZERO local `.tau-jobs` path references.

@@ -204,6 +204,9 @@ pub struct HubConfig {
     pub process_idle_ttl_secs: u64,
     #[serde(default = "default_max_background_workers")]
     pub max_background_workers: usize,
+    /// Maximum seconds `tau update` / `/update` waits for active background jobs to drain before restarting.
+    #[serde(default = "default_update_job_wait_secs")]
+    pub update_job_wait_secs: u64,
     #[serde(default)]
     pub update_repo: Option<String>,
     /// Local tau source checkout used by the Telegram `/update` command (from-source build).
@@ -364,6 +367,16 @@ pub enum AllowAlwaysMode {
     Show,
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum JobCompletionMode {
+    /// Wake the originating interactive chat with a synthetic turn so main chat summarizes/acts.
+    #[default]
+    Orchestrator,
+    /// Legacy behavior: post the full job report directly to Telegram.
+    Direct,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProfileConfig {
     #[serde(default = "default_true")]
@@ -406,6 +419,9 @@ pub struct ProfileConfig {
     pub memory: Option<ProfileMemoryConfig>,
     #[serde(default)]
     pub self_review: ProfileSelfReviewConfig,
+    /// How completed delegated background jobs notify the originating chat (`"orchestrator"` | `"direct"`).
+    #[serde(default)]
+    pub job_completion: JobCompletionMode,
 }
 
 impl ProfileConfig {
@@ -1047,6 +1063,9 @@ fn default_max_warm() -> usize {
 }
 fn default_idle_ttl() -> u64 {
     1800
+}
+fn default_update_job_wait_secs() -> u64 {
+    600
 }
 fn default_max_background_workers() -> usize {
     2

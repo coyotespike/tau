@@ -29,6 +29,7 @@ pub struct HeadlessCliBackend {
     config: BackendConfig,
     epoch_counter: AtomicU64,
     active_pgids: Mutex<HashMap<String, i32>>,
+    session_job_ids: Mutex<HashMap<String, String>>,
 }
 
 impl HeadlessCliBackend {
@@ -38,6 +39,7 @@ impl HeadlessCliBackend {
             config,
             epoch_counter: AtomicU64::new(1),
             active_pgids: Mutex::new(HashMap::new()),
+            session_job_ids: Mutex::new(HashMap::new()),
         }
     }
 
@@ -100,7 +102,7 @@ impl AgentBackend for HeadlessCliBackend {
         workspace: &Path,
         resume_id: Option<&str>,
         overrides: &SessionOverrides,
-        _env: &BTreeMap<String, String>,
+        env: &BTreeMap<String, String>,
     ) -> Result<SessionHandle> {
         std::fs::create_dir_all(workspace)?;
         let epoch = self.epoch_counter.fetch_add(1, Ordering::SeqCst);
@@ -108,6 +110,12 @@ impl AgentBackend for HeadlessCliBackend {
             Some(existing) if !existing.is_empty() => (existing.to_string(), true),
             _ => (format!("pending-{}", uuid::Uuid::new_v4().simple()), false),
         };
+        if let Some(job_id) = env.get(crate::jobs::JOB_ID_ENV) {
+            self.session_job_ids
+                .lock()
+                .await
+                .insert(sid.clone(), job_id.clone());
+        }
         let process_key = overrides
             .process_key
             .clone()
@@ -165,6 +173,15 @@ impl AgentBackend for HeadlessCliBackend {
         }
         if let Ok(user) = std::env::var("USER") {
             cmd.env("USER", user);
+        }
+        if let Some(job_id) = self
+            .session_job_ids
+            .lock()
+            .await
+            .get(&session.vendor_session_id)
+            .cloned()
+        {
+            cmd.env(crate::jobs::JOB_ID_ENV, job_id);
         }
 
         #[cfg(unix)]
@@ -333,7 +350,16 @@ impl AgentBackend for HeadlessCliBackend {
         0
     }
 
+    async fn close_session(&self, session: &SessionHandle) -> Result<()> {
+        self.session_job_ids
+            .lock()
+            .await
+            .remove(&session.vendor_session_id);
+        Ok(())
+    }
+
     async fn shutdown(&self) {
+        self.session_job_ids.lock().await.clear();
         let pgids: Vec<i32> = self.active_pgids.lock().await.drain().map(|(_, p)| p).collect();
         #[cfg(unix)]
         for pgid in pgids {
