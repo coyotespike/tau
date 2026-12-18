@@ -31,8 +31,13 @@ use crate::session::{ProfileRunner, TriggerRequest};
 /// `board_meta` key storing the last processed `task_events.id` for transition notifications.
 pub const KANBAN_NOTIFIER_CURSOR_KEY: &str = "transition_notifier_cursor";
 
+/// Maximum event age (seconds) eligible for transition notifications after downtime or delayed
+/// Kanban activation (M6). Still-blocked `NeedsApproval` cards are exempt so pending owner
+/// approvals are never silently dropped.
+pub const KANBAN_TRANSITION_MAX_AGE_SECS: i64 = 6 * 3600;
+
 /// Noteworthy Kanban state transitions emitted by the cursor-based transition notifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KanbanTransitionKind {
     Blocked,
     NeedsApproval,
@@ -78,37 +83,106 @@ pub fn classify_task_event(ev: &TaskEventRow) -> Option<KanbanTransitionKind> {
     }
 }
 
+/// Returns `true` when an event's transition notification is already obsolete given the card's
+/// current state (e.g. a historical `blocked` or `quarantined` event for a card that is now
+/// `done`/`archived`/`cancelled` or already `ready`/`running`), while preserving legitimate
+/// re-quarantines and active `needs-human`/`needs-approval` signals.
+pub fn is_transition_event_stale(
+    kind: KanbanTransitionKind,
+    card: &BoardCard,
+    ev: &TaskEventRow,
+) -> bool {
+    let status = card.status.trim().to_ascii_lowercase();
+    let is_terminal = matches!(
+        status.as_str(),
+        "done" | "archived" | "cancelled" | "canceled"
+    );
+    let has_approval_label = card.labels.iter().any(|l| {
+        matches!(
+            l.trim().to_ascii_lowercase().as_str(),
+            "needs-approval" | "needs_approval" | "needs-human" | "needs_human"
+        )
+    });
+
+    match kind {
+        KanbanTransitionKind::Blocked => !matches!(status.as_str(), "blocked" | "triage"),
+        KanbanTransitionKind::NeedsApproval => {
+            if is_terminal {
+                return true;
+            }
+            let et = ev.event_type.trim().to_ascii_lowercase();
+            if et == "quarantined"
+                && (card.is_owner_approved() || !matches!(status.as_str(), "blocked" | "triage"))
+            {
+                return true;
+            }
+            !matches!(status.as_str(), "blocked" | "triage") && !has_approval_label
+        }
+        KanbanTransitionKind::Review | KanbanTransitionKind::WorkerFailure => is_terminal,
+        KanbanTransitionKind::Completed => false,
+    }
+}
+
+/// Returns `true` when an event is older than `KANBAN_TRANSITION_MAX_AGE_SECS` (6h) to prevent
+/// replay bursts after long downtime or delayed Kanban activation, while exempting still-blocked
+/// `NeedsApproval` cards so pending owner approvals never silently disappear.
+pub fn is_transition_event_too_old(
+    kind: KanbanTransitionKind,
+    card: &BoardCard,
+    ev: &TaskEventRow,
+    now_unix: i64,
+) -> bool {
+    if ev.created_at <= 0 || now_unix.saturating_sub(ev.created_at) <= KANBAN_TRANSITION_MAX_AGE_SECS
+    {
+        return false;
+    }
+    let status = card.status.trim().to_ascii_lowercase();
+    let still_pending_approval = kind == KanbanTransitionKind::NeedsApproval
+        && matches!(status.as_str(), "blocked" | "triage");
+    !still_pending_approval
+}
+
 /// Format a concise, mobile-first Kanban transition notification suitable for `src/outbox.rs`.
 pub fn format_kanban_transition_notification(
     kind: KanbanTransitionKind,
     card: &BoardCard,
     ev: &TaskEventRow,
 ) -> String {
-    let detail = ev.detail.trim();
-    let detail_line = if detail.is_empty() {
+    let safe_title = crate::markdown::sanitize_alert_field(&card.title, 160);
+    let safe_detail = crate::markdown::sanitize_alert_field(&ev.detail, 240);
+    let detail_line = if safe_detail.is_empty() {
         String::new()
     } else {
-        format!("\nDetail: {detail}")
+        format!("\nDetail: {safe_detail}")
     };
     match kind {
         KanbanTransitionKind::Blocked => format!(
             "⛔ Card `{}` blocked: {}{detail_line}\n[Action: inspect and unblock or answer via `tau board answer {} \"...\"`]",
-            card.id, card.title, card.id
+            card.id, safe_title, card.id
         ),
-        KanbanTransitionKind::NeedsApproval => format!(
-            "🛑 Card `{}` needs approval: {}{detail_line}\n[Action: review and approve via `tau board unblock {}` or `tau board answer {} \"...\"`]",
-            card.id, card.title, card.id, card.id
-        ),
+        KanbanTransitionKind::NeedsApproval => {
+            if card.is_untrusted_origin() {
+                format!(
+                    "🛑 Card `{}` needs approval: {}{detail_line}\n[Action: review and approve via `/board approve {}` or local CLI `tau board approve {}`]",
+                    card.id, safe_title, card.id, card.id
+                )
+            } else {
+                format!(
+                    "🛑 Card `{}` needs approval: {}{detail_line}\n[Action: review and approve via `/board approve {}`, `tau board unblock {}`, or `tau board answer {} \"...\"`]",
+                    card.id, safe_title, card.id, card.id, card.id
+                )
+            }
+        }
         KanbanTransitionKind::Review => format!(
             "🔎 Card `{}` ready for review: {}{detail_line}",
-            card.id, card.title
+            card.id, safe_title
         ),
         KanbanTransitionKind::WorkerFailure => format!(
             "⚠️ Worker failure on card `{}`: {}{detail_line}",
-            card.id, card.title
+            card.id, safe_title
         ),
         KanbanTransitionKind::Completed => {
-            format!("✅ Completed card `{}`: {}", card.id, card.title)
+            format!("✅ Completed card `{}`: {}", card.id, safe_title)
         }
     }
 }
@@ -143,6 +217,10 @@ pub struct BoardCard {
     pub child_ids: Vec<String>,
     #[serde(default)]
     pub verify_cmd: Option<String>,
+    #[serde(default)]
+    pub approved_at: Option<i64>,
+    #[serde(default)]
+    pub approved_by: Option<String>,
 }
 
 impl BoardCard {
@@ -151,6 +229,15 @@ impl BoardCard {
             .as_deref()
             .map(|o| o.to_ascii_lowercase().starts_with("untrusted:"))
             .unwrap_or(false)
+    }
+
+    pub fn is_owner_approved(&self) -> bool {
+        self.approved_at.is_some()
+            && self
+                .approved_by
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
     }
 
     pub fn is_from_owner(&self, owner_label: &str) -> bool {
@@ -206,7 +293,8 @@ pub async fn notify_card_completed(
     else {
         return;
     };
-    let text = format!("✅ Completed card `{}`: {}", card.id, card.title);
+    let safe_title = crate::markdown::sanitize_alert_field(&card.title, 160);
+    let text = format!("✅ Completed card `{}`: {}", card.id, safe_title);
     if let Some(deliver_after) = quiet_hours_defer_until(
         &runner.config.raw.hub.timezone,
         &runner.config.raw.hub.quiet_hours_start,
@@ -685,6 +773,7 @@ impl KanbanDispatcher {
         let board = if let Some(ref db_str) = cfg.board_db {
             let db_path = expand_tilde_str(db_str)?;
             let store = Arc::new(BoardStore::open(&db_path)?);
+            let _ = store.get_notifier_cursor(KANBAN_NOTIFIER_CURSOR_KEY);
             BoardBackend::Native {
                 store,
                 worker_id,
@@ -715,6 +804,7 @@ impl KanbanDispatcher {
     ) -> Self {
         let worker_id = format!("{}:{}", cfg.worker_id_prefix, std::process::id());
         let max_workers = cfg.max_concurrent_workers.max(1);
+        let _ = store.get_notifier_cursor(KANBAN_NOTIFIER_CURSOR_KEY);
         let board = BoardBackend::Native {
             store,
             worker_id,
@@ -850,8 +940,10 @@ impl KanbanDispatcher {
         ready.sort_by_key(|c| card_sort_key(c, &self.cfg.owner_label));
 
         for card in ready {
-            // Untrusted-origin firewall (P0-2): NEVER auto-execute untrusted cards!
-            if card.is_untrusted_origin() {
+            // Untrusted-origin firewall (P0-2): NEVER auto-execute unapproved untrusted cards!
+            // Once explicitly approved by the owner (`approved_at`/`approved_by`), allow dispatch
+            // while keeping `origin=untrusted:...` immutable and `<untrusted_input>` fencing active.
+            if card.is_untrusted_origin() && !card.is_owner_approved() {
                 summary.quarantined_untrusted += 1;
                 if self.cfg.mode == KanbanMode::Live {
                     warn!(card_id = %card.id, origin = ?card.origin, "quarantining untrusted-origin card for owner approval");
@@ -1084,8 +1176,8 @@ impl KanbanDispatcher {
     }
 
     /// Consume unprocessed `task_events` strictly after the durable `board_meta` cursor and emit
-    /// deduplicated transition notifications (`blocked`, `needs-approval`, `review`, worker crash/failure,
-    /// and subscribed `done`) through `src/outbox.rs`.
+    /// deduplicated, non-stale transition notifications (`blocked`, `needs-approval`, `review`,
+    /// worker crash/failure, and subscribed `done`) through `src/outbox.rs`.
     pub async fn process_transition_notifications(&self) -> Result<usize> {
         let Some(cursor) = self.board.get_notifier_cursor().await? else {
             return Ok(0);
@@ -1095,97 +1187,122 @@ impl KanbanDispatcher {
             return Ok(0);
         }
 
+        // Batch-deduplicate by `(task_id, kind, event_type)` keeping the latest event index in this
+        // batch so repeated identical transitions (e.g. two historical quarantine rows) emit at
+        // most one alert while preserving distinct event types (e.g. `needs-human` label alongside
+        // a stale `quarantined` row) and future legitimate re-quarantines in later batches.
+        let mut latest_idx_by_key: HashMap<(String, KanbanTransitionKind, String), usize> =
+            HashMap::new();
+        for (idx, ev) in events.iter().enumerate() {
+            if let Some(kind) = classify_task_event(ev) {
+                let et_norm = ev.event_type.trim().to_ascii_lowercase();
+                latest_idx_by_key.insert((ev.task_id.clone(), kind, et_norm), idx);
+            }
+        }
+
         let now_utc = chrono::Utc::now();
+        let now_unix = now_utc.timestamp();
         let mut sent_count = 0usize;
 
-        for ev in events {
+        for (idx, ev) in events.into_iter().enumerate() {
             if let Some(kind) = classify_task_event(&ev) {
-                if let Ok(card) = self.board.get_card(&ev.task_id).await {
-                    // Resolve subscribers from `task_subscriptions`, falling back to target profile's default chat.
-                    let subs = self
-                        .board
-                        .list_task_subscriptions(&ev.task_id)
-                        .await
-                        .unwrap_or_default();
+                let et_norm = ev.event_type.trim().to_ascii_lowercase();
+                let is_latest_in_batch = latest_idx_by_key
+                    .get(&(ev.task_id.clone(), kind, et_norm))
+                    .copied()
+                    == Some(idx);
+                if is_latest_in_batch {
+                    if let Ok(card) = self.board.get_card(&ev.task_id).await {
+                        if !is_transition_event_stale(kind, &card, &ev)
+                            && !is_transition_event_too_old(kind, &card, &ev, now_unix)
+                        {
+                            // Resolve subscribers from `task_subscriptions`, falling back to target profile's default chat.
+                            let subs = self
+                                .board
+                                .list_task_subscriptions(&ev.task_id)
+                                .await
+                                .unwrap_or_default();
 
-                    let mut targets: Vec<(String, i64, Option<i64>)> = Vec::new();
-                    if !subs.is_empty() {
-                        for s in subs {
-                            // Avoid double-notifying owner-labeled `completed` cards already sent via `notify_card_completed`.
-                            if kind == KanbanTransitionKind::Completed
-                                && self.cfg.notify_on_complete
-                                && card.is_from_owner(&self.cfg.owner_label)
-                            {
-                                continue;
-                            }
-                            targets.push((s.profile_name, s.chat_id, s.thread_id));
-                        }
-                    } else if kind != KanbanTransitionKind::Completed {
-                        if let Some(prof) = self.resolve_target_profile(&card) {
-                            if let Some(runner) = self.runners.get(&prof) {
-                                if let Some(cid) = runner
-                                    .profile_cfg
-                                    .telegram
-                                    .as_ref()
-                                    .and_then(|t| t.default_chat_id)
-                                {
-                                    targets.push((prof, cid, None));
+                            let mut targets: Vec<(String, i64, Option<i64>)> = Vec::new();
+                            if !subs.is_empty() {
+                                for s in subs {
+                                    // Avoid double-notifying owner-labeled `completed` cards already sent via `notify_card_completed`.
+                                    if kind == KanbanTransitionKind::Completed
+                                        && self.cfg.notify_on_complete
+                                        && card.is_from_owner(&self.cfg.owner_label)
+                                    {
+                                        continue;
+                                    }
+                                    targets.push((s.profile_name, s.chat_id, s.thread_id));
+                                }
+                            } else if kind != KanbanTransitionKind::Completed {
+                                if let Some(prof) = self.resolve_target_profile(&card) {
+                                    if let Some(runner) = self.runners.get(&prof) {
+                                        if let Some(cid) = runner
+                                            .profile_cfg
+                                            .telegram
+                                            .as_ref()
+                                            .and_then(|t| t.default_chat_id)
+                                        {
+                                            targets.push((prof, cid, None));
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    }
 
-                    if !targets.is_empty() {
-                        let text = format_kanban_transition_notification(kind, &card, &ev);
-                        let is_deferrable = matches!(
-                            kind,
-                            KanbanTransitionKind::Review | KanbanTransitionKind::Completed
-                        );
-                        for (prof, chat_id, thread_id) in targets {
-                            let Some(runner) = self.runners.get(&prof) else {
-                                continue;
-                            };
-                            let req = if is_deferrable {
-                                if let Some(deliver_after) = quiet_hours_defer_until(
-                                    &runner.config.raw.hub.timezone,
-                                    &runner.config.raw.hub.quiet_hours_start,
-                                    &runner.config.raw.hub.quiet_hours_end,
-                                    now_utc,
-                                ) {
-                                    crate::outbox::OutboxEnqueueRequest::deferred(
-                                        prof.clone(),
-                                        chat_id,
-                                        thread_id,
-                                        text.clone(),
-                                        deliver_after,
+                            if !targets.is_empty() {
+                                let text = format_kanban_transition_notification(kind, &card, &ev);
+                                let is_deferrable = matches!(
+                                    kind,
+                                    KanbanTransitionKind::Review | KanbanTransitionKind::Completed
+                                );
+                                for (prof, chat_id, thread_id) in targets {
+                                    let Some(runner) = self.runners.get(&prof) else {
+                                        continue;
+                                    };
+                                    let req = if is_deferrable {
+                                        if let Some(deliver_after) = quiet_hours_defer_until(
+                                            &runner.config.raw.hub.timezone,
+                                            &runner.config.raw.hub.quiet_hours_start,
+                                            &runner.config.raw.hub.quiet_hours_end,
+                                            now_utc,
+                                        ) {
+                                            crate::outbox::OutboxEnqueueRequest::deferred(
+                                                prof.clone(),
+                                                chat_id,
+                                                thread_id,
+                                                text.clone(),
+                                                deliver_after,
+                                            )
+                                        } else {
+                                            crate::outbox::OutboxEnqueueRequest::immediate(
+                                                prof.clone(),
+                                                chat_id,
+                                                thread_id,
+                                                "kanban_transition",
+                                                text.clone(),
+                                            )
+                                        }
+                                    } else {
+                                        crate::outbox::OutboxEnqueueRequest::immediate(
+                                            prof.clone(),
+                                            chat_id,
+                                            thread_id,
+                                            "kanban_transition",
+                                            text.clone(),
+                                        )
+                                    };
+                                    if let Ok(outcome) = crate::outbox::deliver_or_enqueue(
+                                        &self.db,
+                                        runner.tg.as_deref(),
+                                        req,
                                     )
-                                } else {
-                                    crate::outbox::OutboxEnqueueRequest::immediate(
-                                        prof.clone(),
-                                        chat_id,
-                                        thread_id,
-                                        "kanban_transition",
-                                        text.clone(),
-                                    )
-                                }
-                            } else {
-                                crate::outbox::OutboxEnqueueRequest::immediate(
-                                    prof.clone(),
-                                    chat_id,
-                                    thread_id,
-                                    "kanban_transition",
-                                    text.clone(),
-                                )
-                            };
-                            if let Ok(outcome) = crate::outbox::deliver_or_enqueue(
-                                &self.db,
-                                runner.tg.as_deref(),
-                                req,
-                            )
-                            .await
-                            {
-                                if outcome.is_delivered_or_queued() {
-                                    sent_count += 1;
+                                    .await
+                                    {
+                                        if outcome.is_delivered_or_queued() {
+                                            sent_count += 1;
+                                        }
+                                    }
                                 }
                             }
                         }

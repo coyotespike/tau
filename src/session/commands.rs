@@ -936,11 +936,13 @@ impl ProfileRunner {
     }
 
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn try_handle_command(
         self: &Arc<Self>,
         chat_id: i64,
         thread_id: Option<i64>,
         is_private_chat: bool,
+        from_user_id: Option<i64>,
         cmd: &str,
         arg: &str,
         message_id: i64,
@@ -961,7 +963,7 @@ impl ProfileRunner {
                     • `/resume <id> [--force]` — attach to a saved session ID\n\
                     • `/search <query>` — instant 0-LLM search across workspace notes, turns, and board\n\
                     • `/memory` — instant 0-LLM memory index stats and file budgets\n\
-                    • `/board` — instant 0-LLM summary of open Kanban board cards\n\
+                    • `/board [approve <id> [note]]` — instant 0-LLM board summary or owner card approval\n\
                     • `/refine [focus]` — run a manual self-review pass on recent work\n\
                     • `/learning` — show self-review counters, skills, and recent updates\n\
                     • `/status` — active backend, session, workspace, policy\n\
@@ -989,6 +991,56 @@ impl ProfileRunner {
             }
             "/board" => {
                 let board_path = self.resolve_board_db_path();
+                let trimmed_arg = arg.trim();
+                let sub = trimmed_arg.split_whitespace().next().unwrap_or("");
+                if sub.eq_ignore_ascii_case("approve") {
+                    let rest = trimmed_arg[sub.len()..].trim_start();
+                    let (raw_card_id, raw_note) = rest
+                        .split_once(char::is_whitespace)
+                        .map(|(a, b)| (a, b.trim()))
+                        .unwrap_or((rest, ""));
+                    let card_id = raw_card_id.trim_matches('`').trim();
+                    let note = (!raw_note.is_empty()).then(|| raw_note.to_string());
+                    let text = if card_id.is_empty() {
+                        "Usage: `/board approve <card_id> [optional note]`".to_string()
+                    } else if !from_user_id
+                        .is_some_and(|uid| self.config.allowed_users.contains(&uid))
+                    {
+                        "⛔ Owner approval requires an authorized Telegram owner user ID."
+                            .to_string()
+                    } else {
+                        let actor = format!("telegram:user:{}", from_user_id.unwrap_or(chat_id));
+                        let cid = card_id.to_string();
+                        let res = tokio::task::spawn_blocking(move || -> Result<String> {
+                            if !board_path.is_file() {
+                                anyhow::bail!("no board database found yet");
+                            }
+                            let store = BoardStore::open(&board_path)?;
+                            let card = store.approve(&cid, &actor, note.as_deref())?;
+                            let safe_title = crate::markdown::sanitize_alert_field(&card.title, 120);
+                            Ok(format!(
+                                "✅ Approved card `{}` ({} → `{}`) by `{}`.",
+                                card.id, safe_title, card.status, actor
+                            ))
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(s)) => s,
+                            Ok(Err(err)) => format!(
+                                "⚠️ Board approve error: {}",
+                                crate::markdown::sanitize_alert_field(&err.to_string(), 240)
+                            ),
+                            Err(err) => format!(
+                                "⚠️ Board approve task failed: {}",
+                                crate::markdown::sanitize_alert_field(&err.to_string(), 240)
+                            ),
+                        }
+                    };
+                    let _ = tg
+                        .send_message_in_thread(chat_id, &text, true, None, thread_id)
+                        .await;
+                    return true;
+                }
                 let res = tokio::task::spawn_blocking(move || -> Result<String> {
                     if !board_path.is_file() {
                         return Ok("📋 **Board Summary**\nNo board database found yet.".to_string());

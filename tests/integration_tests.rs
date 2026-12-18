@@ -798,7 +798,11 @@ fn init_scaffolds_valid_config_secrets_and_workspace() {
         let parsed: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&orch_settings).unwrap()).unwrap();
         let allow = parsed["permissions"]["allow"].as_array().unwrap();
-        assert!(allow.iter().any(|v| v.as_str() == Some("command(tau board*)")));
+        assert!(allow.iter().any(|v| v.as_str() == Some("command(tau delegate*)")));
+        assert!(
+            !allow.iter().any(|v| v.as_str() == Some("command(tau board*)")),
+            "M4/P0-2: tau board* must NOT be statically allowlisted so flag-first approve hits runtime ACP check"
+        );
     }
 
     #[cfg(unix)]

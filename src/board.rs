@@ -947,17 +947,37 @@ impl BoardStore {
         Ok(deleted)
     }
 
-    /// Read a durable event cursor from `board_meta` (defaults to `0` when absent).
+    /// Read a durable event cursor from `board_meta`.
+    ///
+    /// When `cursor_key` is absent (e.g. upgrading an existing DB or first start after a manual
+    /// meta reset), atomically seeds it to `COALESCE(MAX(id), 0)` from `task_events` so upgrading
+    /// never replays historical events as a notification burst.
     pub fn get_notifier_cursor(&self, cursor_key: &str) -> Result<i64> {
-        let conn = self.lock_conn()?;
-        let raw: Option<String> = conn
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx
             .query_row(
                 "SELECT value FROM board_meta WHERE key = ?1",
                 params![cursor_key],
                 |r| r.get(0),
             )
             .optional()?;
-        Ok(raw.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0))
+        if let Some(val) = raw.and_then(|v| v.parse::<i64>().ok()) {
+            tx.commit()?;
+            return Ok(val);
+        }
+        let max_id: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM task_events",
+            [],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO board_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![cursor_key, max_id.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(max_id)
     }
 
     /// Persist a durable event cursor into `board_meta`.
@@ -1067,19 +1087,102 @@ impl BoardStore {
         Ok(card)
     }
 
-    /// Move a `blocked` or `triage` card back to `ready` (or `todo` if parents are unfinished),
-    /// clearing approval/external-wait labels and claim state.
-    pub fn unblock(&self, id: &str, actor: &str) -> Result<BoardCard> {
+    /// Explicitly record verified owner approval on a card (P0-2).
+    ///
+    /// Sets `approved_at` and `approved_by`, clears `needs-approval` / `waiting-external` labels
+    /// and block/failure state, and promotes `blocked`/`triage` cards to `ready` (or `todo` if
+    /// linked parents are unfinished). Keeps `origin` immutable for audit and `<untrusted_input>`
+    /// prompt fencing.
+    pub fn approve(&self, id: &str, actor: &str, note: Option<&str>) -> Result<BoardCard> {
+        let clean_actor = actor.trim();
+        if clean_actor.is_empty() {
+            bail!("approval actor must not be empty");
+        }
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let cur_status = get_task_status(&tx, id)?;
-        if cur_status != "blocked" && cur_status != "triage" {
+        if matches!(cur_status.as_str(), "done" | "archived") {
             bail!(
-                "cannot unblock task '{}' from status '{}' (expected blocked or triage)",
+                "cannot approve task '{}' in terminal status '{}'",
                 id,
                 cur_status
             );
         }
+
+        let target_status = if cur_status == "blocked" || cur_status == "triage" {
+            if has_unfinished_parents(&tx, id)? {
+                "todo".to_string()
+            } else {
+                "ready".to_string()
+            }
+        } else {
+            cur_status.clone()
+        };
+        let now = unix_now();
+        // M1: preserve live `claim_worker` / `claim_expires_at` when approving an already-`running`
+        // card so a stale approval tap never strands an active worker lease, and only reset
+        // `consecutive_failures` / `block_kind` when transitioning out of a non-running state.
+        tx.execute(
+            "UPDATE tasks
+             SET status = ?1,
+                 block_kind = CASE WHEN ?1 = 'running' THEN block_kind ELSE NULL END,
+                 consecutive_failures = CASE WHEN ?1 = ?5 THEN consecutive_failures ELSE 0 END,
+                 claim_worker = CASE WHEN ?1 = 'running' THEN claim_worker ELSE NULL END,
+                 claim_expires_at = CASE WHEN ?1 = 'running' THEN claim_expires_at ELSE NULL END,
+                 approved_at = ?2,
+                 approved_by = ?3,
+                 updated_at = ?2
+             WHERE id = ?4",
+            params![target_status, now, clean_actor, id, cur_status],
+        )?;
+        tx.execute(
+            "DELETE FROM task_labels WHERE task_id = ?1 AND label IN ('needs-approval', 'waiting-external')",
+            params![id],
+        )?;
+        let clean_note = note.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(body) = clean_note {
+            tx.execute(
+                "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![id, clean_actor, body, now],
+            )?;
+        }
+        let detail = match clean_note {
+            Some(body) => format!("from={cur_status} to={target_status} note={body}"),
+            None => format!("from={cur_status} to={target_status}"),
+        };
+        record_event(&tx, id, "approved", clean_actor, &detail, now)?;
+        let card = load_card(&tx, id)?;
+        tx.commit()?;
+        Ok(card)
+    }
+
+    /// Move a `blocked` or `triage` card back to `ready` (or `todo` if parents are unfinished),
+    /// clearing approval/external-wait labels and claim state.
+    ///
+    /// Security invariant (P0-2): never implicitly grants owner approval to `untrusted:*` cards.
+    /// Attempting to unblock an unapproved `untrusted:*` card fails closed with an actionable error.
+    pub fn unblock(&self, id: &str, actor: &str) -> Result<BoardCard> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let state = get_task_approval_state(&tx, id)?;
+        if state.status != "blocked" && state.status != "triage" {
+            bail!(
+                "cannot unblock task '{}' from status '{}' (expected blocked or triage)",
+                id,
+                state.status
+            );
+        }
+        if is_untrusted_origin_str(state.origin.as_deref())
+            && !is_approved_fields(state.approved_at, state.approved_by.as_deref())
+        {
+            bail!(
+                "cannot unblock untrusted-origin task '{}' without explicit owner approval (run `/board approve {}` in Telegram or `tau board approve {}` from a local owner shell)",
+                id,
+                id,
+                id
+            );
+        }
+        let cur_status = state.status;
 
         let target_status = if has_unfinished_parents(&tx, id)? {
             "todo"
@@ -1116,10 +1219,26 @@ impl BoardStore {
     }
 
     /// Record an answer comment on a card and unblock it (`blocked|triage -> ready`).
+    ///
+    /// Security invariant (P0-2): never implicitly grants owner approval to `untrusted:*` cards.
+    /// Attempting to answer-unblock an unapproved `untrusted:*` card in `blocked`/`triage` fails
+    /// closed so it cannot enter a re-quarantine loop or bypass owner approval.
     pub fn answer(&self, id: &str, answer_text: &str, actor: &str) -> Result<BoardCard> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let cur_status = get_task_status(&tx, id)?;
+        let state = get_task_approval_state(&tx, id)?;
+        if (state.status == "blocked" || state.status == "triage")
+            && is_untrusted_origin_str(state.origin.as_deref())
+            && !is_approved_fields(state.approved_at, state.approved_by.as_deref())
+        {
+            bail!(
+                "cannot unblock untrusted-origin task '{}' via answer without explicit owner approval (run `/board approve {}` in Telegram or `tau board approve {}` from a local owner shell)",
+                id,
+                id,
+                id
+            );
+        }
+        let cur_status = state.status;
         let now = unix_now();
 
         tx.execute(
@@ -1162,7 +1281,7 @@ impl BoardStore {
     }
 
     /// Quarantine an untrusted card: move to `blocked`, set `block_kind = 'untrusted'`,
-    /// attach `quarantine_label`, and record a comment.
+    /// revoke any prior owner approval, attach `quarantine_label`, and record a comment.
     pub fn quarantine(&self, id: &str, reason: &str, quarantine_label: &str) -> Result<()> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1175,6 +1294,8 @@ impl BoardStore {
                  block_kind = 'untrusted',
                  claim_worker = NULL,
                  claim_expires_at = NULL,
+                 approved_at = NULL,
+                 approved_by = NULL,
                  updated_at = ?1
              WHERE id = ?2",
             params![now, id],
@@ -1751,6 +1872,35 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
             ",
         )?;
     }
+    if version < 3 {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx_version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if tx_version < 3 {
+            let cols: HashSet<String> = tx
+                .prepare("PRAGMA table_info(tasks)")?
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            if !cols.contains("approved_at") {
+                tx.execute("ALTER TABLE tasks ADD COLUMN approved_at INTEGER", [])?;
+            }
+            if !cols.contains("approved_by") {
+                tx.execute("ALTER TABLE tasks ADD COLUMN approved_by TEXT", [])?;
+            }
+            // Seed transition_notifier_cursor on upgrade/init to current MAX(id) so existing
+            // historical task_events are never replayed as an alert burst.
+            tx.execute(
+                "INSERT OR IGNORE INTO board_meta (key, value)
+                 VALUES (
+                     ?1,
+                     CAST(COALESCE((SELECT MAX(id) FROM task_events), 0) AS TEXT)
+                 )",
+                params![crate::kanban::KANBAN_NOTIFIER_CURSOR_KEY],
+            )?;
+            tx.pragma_update(None, "user_version", 3)?;
+        }
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -2055,6 +2205,40 @@ fn get_task_status(conn: &Connection, id: &str) -> Result<String> {
     .ok_or_else(|| anyhow!("task '{}' not found", id))
 }
 
+struct TaskApprovalState {
+    status: String,
+    origin: Option<String>,
+    approved_at: Option<i64>,
+    approved_by: Option<String>,
+}
+
+fn get_task_approval_state(conn: &Connection, id: &str) -> Result<TaskApprovalState> {
+    conn.query_row(
+        "SELECT status, origin, approved_at, approved_by FROM tasks WHERE id = ?1",
+        params![id],
+        |r| {
+            Ok(TaskApprovalState {
+                status: r.get(0)?,
+                origin: r.get(1)?,
+                approved_at: r.get(2)?,
+                approved_by: r.get(3)?,
+            })
+        },
+    )
+    .optional()?
+    .ok_or_else(|| anyhow!("task '{}' not found", id))
+}
+
+fn is_untrusted_origin_str(origin: Option<&str>) -> bool {
+    origin
+        .map(|o| o.to_ascii_lowercase().starts_with("untrusted:"))
+        .unwrap_or(false)
+}
+
+fn is_approved_fields(approved_at: Option<i64>, approved_by: Option<&str>) -> bool {
+    approved_at.is_some() && approved_by.map(str::trim).is_some_and(|s| !s.is_empty())
+}
+
 fn has_unfinished_parents(conn: &Connection, id: &str) -> Result<bool> {
     let unfinished: Option<i64> = conn
         .query_row(
@@ -2129,7 +2313,7 @@ fn recompute_ready(tx: &Transaction<'_>, completed_parent_id: &str, actor: &str,
 fn load_card(conn: &Connection, id: &str) -> Result<BoardCard> {
     let mut card = conn
         .query_row(
-            "SELECT id, title, notes, assignee, status, priority, origin, deadline_at, scheduled_at, verify_cmd
+            "SELECT id, title, notes, assignee, status, priority, origin, deadline_at, scheduled_at, verify_cmd, approved_at, approved_by
              FROM tasks WHERE id = ?1",
             params![id],
             |r| {
@@ -2149,6 +2333,8 @@ fn load_card(conn: &Connection, id: &str) -> Result<BoardCard> {
                     parent_ids: Vec::new(),
                     child_ids: Vec::new(),
                     verify_cmd: r.get(9)?,
+                    approved_at: r.get(10)?,
+                    approved_by: r.get(11)?,
                 })
             },
         )

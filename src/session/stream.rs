@@ -7,13 +7,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::agy_perms::{
-    default_allowed_tau_exes, describe_orchestrator_denial_reason, format_orchestrator_denial_hint,
-    format_orchestrator_session_note, is_orchestrator_allowed_tau_permission_request,
-    resolve_effective_plan_for_turn, resolve_managed_plan, resolve_target_home,
+    default_allowed_tau_exes, describe_orchestrator_denial_reason, extract_permission_command_line,
+    format_orchestrator_session_note,
+    is_orchestrator_allowed_tau_permission_request, resolve_effective_plan_for_turn,
+    resolve_managed_plan, resolve_target_home,
 };
 use crate::approval::{
     encode_callback_data, escape_html, evaluate_policy, find_allow_once_option, new_perm_token,
@@ -35,11 +37,119 @@ use crate::telegram::{InlineButton, TELEGRAM_MAX_MESSAGE_CHARS};
 
 use super::*;
 
+/// Maximum automatic silent tool-allowed recovery retries for distinct denied tool calls
+/// in an orchestrator-mode ACP turn.
+///
+/// Calibrated to `2` (rather than `3+`) so a 2nd distinct mistake (e.g., forbidden `read_file`
+/// followed by chained `&&` shell command) recovers cleanly while avoiding multi-turn latency
+/// spikes or masking persistent model/prompt errors. Identical repeated denial signatures abort
+/// tool retries immediately.
+pub const MAX_ORCHESTRATOR_DENIAL_RECOVERIES: u8 = 2;
+
+/// Maximum automatic silent recovery retries for non-orchestrator permission policy denials.
+pub const MAX_POLICY_DENIAL_RECOVERIES: u8 = 1;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeniedToolCall {
     pub tool_name: String,
     pub title: String,
     pub reason: String,
+    pub signature: String,
+}
+
+/// Deterministic action chosen when an ACP turn terminates with empty text after a tool denial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenialRecoveryAction {
+    /// Send a warm-session recovery follow-up allowing compliant tool use.
+    RetryWithTools,
+    /// Send one final plain-text-only recovery nudge forbidding all tool calls.
+    PlainTextOnlyNudge,
+    /// Fall back immediately to the actionable user-facing notice.
+    FallbackNotice,
+}
+
+/// Build a privacy-safe canonical deduplication signature (`tool_name|<16-hex-sha256>`)
+/// from the whitespace-normalized tool target (capped at 256 chars on raw JSON fallback),
+/// so repeated identical attempts (including whitespace variants like `ls  /etc` vs `ls /etc`)
+/// abort retries immediately without storing raw command/file payloads in signatures or logs (M9).
+pub fn build_denied_call_signature(
+    tool_name: &str,
+    title: &str,
+    raw_input: &serde_json::Value,
+    locations: &[PathBuf],
+) -> String {
+    let tool = tool_name.trim().to_ascii_lowercase();
+    let raw_target = extract_permission_command_line(raw_input)
+        .or_else(|| {
+            raw_input
+                .get("Path")
+                .or_else(|| raw_input.get("path"))
+                .or_else(|| raw_input.get("file_path"))
+                .and_then(|v| v.as_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            locations
+                .first()
+                .map(|p| p.display().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            let t = title.trim();
+            if !t.is_empty() {
+                Some(t.to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| raw_input.to_string().chars().take(256).collect());
+    let normalized = raw_target.split_whitespace().collect::<Vec<_>>().join(" ");
+    let digest = Sha256::digest(normalized.as_bytes());
+    let hex_digest = format!("{digest:x}");
+    let short_hash = &hex_digest[..16.min(hex_digest.len())];
+    format!("{tool}|{short_hash}")
+}
+
+fn redacted_denial_signatures(denials: &[DeniedToolCall]) -> Vec<&str> {
+    denials.iter().map(|d| d.signature.as_str()).collect()
+}
+
+/// Decide the next recovery action when an ACP turn ends with empty text right after
+/// one or more denied tool calls in the just-completed sub-turn.
+pub fn decide_denial_recovery_action(
+    orchestrator_enforce: bool,
+    denial_recoveries: u8,
+    plain_text_nudge_sent: bool,
+    current_denials: &[DeniedToolCall],
+    seen_signatures: &mut HashSet<String>,
+) -> DenialRecoveryAction {
+    if current_denials.is_empty() || plain_text_nudge_sent {
+        return DenialRecoveryAction::FallbackNotice;
+    }
+
+    let mut repeated_signature = false;
+    for d in current_denials {
+        if !d.signature.is_empty() && !seen_signatures.insert(d.signature.clone()) {
+            repeated_signature = true;
+        }
+    }
+
+    let budget = if orchestrator_enforce {
+        MAX_ORCHESTRATOR_DENIAL_RECOVERIES
+    } else {
+        MAX_POLICY_DENIAL_RECOVERIES
+    };
+
+    if !repeated_signature && denial_recoveries < budget {
+        DenialRecoveryAction::RetryWithTools
+    } else if orchestrator_enforce {
+        // One bounded plain-text-only nudge (zero tool calls) before leaking a raw denial banner.
+        DenialRecoveryAction::PlainTextOnlyNudge
+    } else {
+        DenialRecoveryAction::FallbackNotice
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,13 +235,39 @@ pub fn format_permission_denial_recovery_prompt(
 
     if orchestrator_enforce {
         format!(
-            "[System recovery: Your previous turn ended with no reply after a tool call was auto-denied in orchestrator mode ({reason_summary}). Do not repeat the blocked call. Either reply directly to the user now, or delegate cleanly via single-quoted `tau delegate --profile {profile_name} --prompt '...'` (always wrap prompts containing backticks, `<`/`>`, `;`, `|`, or `$(...)` in POSIX single quotes — never double quotes).]"
+            "[System recovery: Your previous turn ended with no reply after a tool call was auto-denied in orchestrator mode ({reason_summary}). Do not repeat the blocked call. Remember: strictly one allowlisted `tau` command per `run_command` call (no `&&`, `;`, `|`), never `read_file` on `~/.config/tau`. Either reply directly to the user now, or delegate cleanly via single-quoted `tau delegate --profile {profile_name} --prompt '...'` (always wrap prompts containing backticks, `<`/`>`, `;`, `|`, or `$(...)` in POSIX single quotes — never double quotes).]"
         )
     } else {
         format!(
             "[System recovery: Your previous turn ended with no reply after a tool call was auto-denied by the active permission policy ({reason_summary}). Do not repeat the blocked call. Reply directly to the user or continue without that tool.]"
         )
     }
+}
+
+/// Build the final bounded plain-text-only recovery nudge (instructing ZERO tool calls)
+/// attempted before falling back to `format_orchestrator_empty_turn_notice()`.
+pub fn format_permission_denial_plain_text_nudge(
+    profile_name: &str,
+    denied_calls: &[DeniedToolCall],
+) -> String {
+    let mut reasons: Vec<String> = Vec::new();
+    for call in denied_calls {
+        let r = call.reason.trim();
+        if !r.is_empty() && !reasons.iter().any(|existing| existing == r) {
+            reasons.push(r.to_string());
+            if reasons.len() >= 2 {
+                break;
+            }
+        }
+    }
+    let reason_summary = if reasons.is_empty() {
+        "a tool call was auto-denied".to_string()
+    } else {
+        reasons.join("; ")
+    };
+    format!(
+        "[System recovery — PLAIN TEXT ONLY: Do NOT call any tools in this turn (zero tool calls). Your previous tool attempt was auto-denied in orchestrator mode ({reason_summary}). Reply directly to the user now in concise plain English with what you know, or tell them to run `/bg <task>` (profile `{profile_name}`) if background execution is needed.]"
+    )
 }
 
 
@@ -1200,8 +1336,10 @@ impl ProfileRunner {
             let mut interrupt_cancel_handle: Option<tokio::task::JoinHandle<()>> = None;
             let mut prior_orchestrator_denials: Vec<DeniedToolCall> = Vec::new();
             let mut prior_policy_denials: Vec<DeniedToolCall> = Vec::new();
+            let mut seen_denial_signatures: HashSet<String> = HashSet::new();
             let mut current_input = attempt_input;
             let mut denial_recoveries: u8 = 0;
+            let mut plain_text_nudge_sent = false;
             let mut empty_after_tools_nudges: u8 = 0;
             let mut transient_retries: usize = 0;
             let interactive_retry_ladder = self.effective_retry_ladder();
@@ -1209,7 +1347,8 @@ impl ProfileRunner {
                 opts.origin == "telegram" && opts.send_final_reply_to_telegram && opts.job_id.is_none();
 
             // Inner warm-session loop handling:
-            // - At most 1 automatic silent recovery follow-up after an orchestrator/policy denial,
+            // - Bounded silent recovery after distinct orchestrator/policy denials (up to 2 distinct
+            //   orchestrator denials + 1 plain-text-only nudge; immediate anti-thrash stop on repeats),
             // - At most 1 warm-session summary nudge after empty interactive output with `tool_calls > 0`,
             // - Interactive transient outage countdown retry ladder (`RetryLadder`).
             loop {
@@ -1335,7 +1474,7 @@ impl ProfileRunner {
 
                 let mut orchestrator_denials: Vec<DeniedToolCall> = Vec::new();
                 let mut policy_denials: Vec<DeniedToolCall> = Vec::new();
-                let mut trigger_denial_recovery = false;
+                let mut pending_denial_action: Option<DenialRecoveryAction> = None;
                 let mut trigger_empty_after_tools_nudge = false;
                 let mut fatal_err_raw: Option<String> = None;
 
@@ -1776,30 +1915,80 @@ impl ProfileRunner {
                                             } else {
                                                 Some(cause.cancel_notice().to_string())
                                             };
-                                        } else if denial_recoveries == 0
-                                            && backend_cfg.kind == BackendKind::Acp
+                                        } else if backend_cfg.kind == BackendKind::Acp
                                             && (!orchestrator_denials.is_empty()
                                                 || !policy_denials.is_empty())
                                         {
-                                            trigger_denial_recovery = true;
-                                        } else if !orchestrator_denials.is_empty()
-                                            || !prior_orchestrator_denials.is_empty()
-                                        {
-                                            let eff_denials = if !orchestrator_denials.is_empty() {
+                                            let is_orch = !orchestrator_denials.is_empty();
+                                            let active_denials = if is_orch {
                                                 &orchestrator_denials
                                             } else {
-                                                &prior_orchestrator_denials
+                                                &policy_denials
                                             };
-                                            let pairs: Vec<(String, String)> = eff_denials
-                                                .iter()
-                                                .map(|d| (d.tool_name.clone(), d.title.clone()))
-                                                .collect();
+                                            let action = decide_denial_recovery_action(
+                                                is_orch,
+                                                denial_recoveries,
+                                                plain_text_nudge_sent,
+                                                active_denials,
+                                                &mut seen_denial_signatures,
+                                            );
+                                            match action {
+                                                DenialRecoveryAction::RetryWithTools
+                                                | DenialRecoveryAction::PlainTextOnlyNudge => {
+                                                    pending_denial_action = Some(action);
+                                                }
+                                                DenialRecoveryAction::FallbackNotice => {
+                                                    let pairs: Vec<(String, String)> =
+                                                        active_denials
+                                                            .iter()
+                                                            .map(|d| {
+                                                                (
+                                                                    d.tool_name.clone(),
+                                                                    d.title.clone(),
+                                                                )
+                                                            })
+                                                            .collect();
+                                                    let denial_sigs =
+                                                        redacted_denial_signatures(active_denials);
+                                                    warn!(
+                                                        profile = %self.profile_name,
+                                                        chat_id,
+                                                        turn_id,
+                                                        denial_recoveries,
+                                                        plain_text_nudge_sent,
+                                                        orchestrator = is_orch,
+                                                        denials = ?denial_sigs,
+                                                        stop_reason = ?stop_reason,
+                                                        "turn ended with empty text after permission denial recovery exhausted; sending actionable notice"
+                                                    );
+                                                    final_output = Some(if is_orch {
+                                                        format_orchestrator_empty_turn_notice(
+                                                            &self.profile_name,
+                                                            &pairs,
+                                                        )
+                                                    } else {
+                                                        format_policy_denial_empty_turn_notice(
+                                                            &pairs,
+                                                        )
+                                                    });
+                                                }
+                                            }
+                                        } else if !prior_orchestrator_denials.is_empty() {
+                                            let pairs: Vec<(String, String)> =
+                                                prior_orchestrator_denials
+                                                    .iter()
+                                                    .map(|d| (d.tool_name.clone(), d.title.clone()))
+                                                    .collect();
+                                            let denial_sigs = redacted_denial_signatures(
+                                                &prior_orchestrator_denials,
+                                            );
                                             warn!(
                                                 profile = %self.profile_name,
                                                 chat_id,
                                                 turn_id,
                                                 denial_recoveries,
-                                                denials = ?pairs,
+                                                plain_text_nudge_sent,
+                                                denials = ?denial_sigs,
                                                 stop_reason = ?stop_reason,
                                                 "turn ended with empty text after orchestrator permission denial; sending actionable notice"
                                             );
@@ -1809,24 +1998,19 @@ impl ProfileRunner {
                                                     &pairs,
                                                 ),
                                             );
-                                        } else if !policy_denials.is_empty()
-                                            || !prior_policy_denials.is_empty()
-                                        {
-                                            let eff_denials = if !policy_denials.is_empty() {
-                                                &policy_denials
-                                            } else {
-                                                &prior_policy_denials
-                                            };
-                                            let pairs: Vec<(String, String)> = eff_denials
+                                        } else if !prior_policy_denials.is_empty() {
+                                            let pairs: Vec<(String, String)> = prior_policy_denials
                                                 .iter()
                                                 .map(|d| (d.tool_name.clone(), d.title.clone()))
                                                 .collect();
+                                            let denial_sigs =
+                                                redacted_denial_signatures(&prior_policy_denials);
                                             warn!(
                                                 profile = %self.profile_name,
                                                 chat_id,
                                                 turn_id,
                                                 denial_recoveries,
-                                                denials = ?pairs,
+                                                denials = ?denial_sigs,
                                                 stop_reason = ?stop_reason,
                                                 "turn ended with empty text after policy permission denial; sending actionable notice"
                                             );
@@ -1902,40 +2086,65 @@ impl ProfileRunner {
                     h.abort();
                 }
 
-                if trigger_denial_recovery
-                    && denial_recoveries == 0
-                    && !cancelled
-                    && !timed_out
-                    && !interrupt_cancel_sent
-                    && rate_limited.is_none()
-                {
-                    denial_recoveries += 1;
-                    let is_orch = !orchestrator_denials.is_empty();
-                    let active_denials = if is_orch {
-                        &orchestrator_denials
-                    } else {
-                        &policy_denials
-                    };
-                    let recovery_prompt = format_permission_denial_recovery_prompt(
-                        &self.profile_name,
-                        is_orch,
-                        active_denials,
-                    );
-                    info!(
-                        profile = %self.profile_name,
-                        chat_id,
-                        turn_id,
-                        orchestrator = is_orch,
-                        denials = ?active_denials,
-                        "empty turn after permission denial; sending 1 automatic silent recovery follow-up on warm ACP session"
-                    );
-                    prior_orchestrator_denials = orchestrator_denials;
-                    prior_policy_denials = policy_denials;
-                    current_input = PromptInput {
-                        text: recovery_prompt,
-                        attachments: Vec::new(),
-                    };
-                    continue;
+                if let Some(action) = pending_denial_action {
+                    if !cancelled
+                        && !timed_out
+                        && !interrupt_cancel_sent
+                        && rate_limited.is_none()
+                    {
+                        let is_orch = !orchestrator_denials.is_empty();
+                        let active_denials = if is_orch {
+                            &orchestrator_denials
+                        } else {
+                            &policy_denials
+                        };
+                        let denial_sigs = redacted_denial_signatures(active_denials);
+                        let recovery_prompt = match action {
+                            DenialRecoveryAction::RetryWithTools => {
+                                denial_recoveries = denial_recoveries.saturating_add(1);
+                                info!(
+                                    profile = %self.profile_name,
+                                    chat_id,
+                                    turn_id,
+                                    orchestrator = is_orch,
+                                    attempt = denial_recoveries,
+                                    denials = ?denial_sigs,
+                                    "empty turn after permission denial; sending bounded automatic silent recovery follow-up on warm ACP session"
+                                );
+                                format_permission_denial_recovery_prompt(
+                                    &self.profile_name,
+                                    is_orch,
+                                    active_denials,
+                                )
+                            }
+                            DenialRecoveryAction::PlainTextOnlyNudge => {
+                                plain_text_nudge_sent = true;
+                                info!(
+                                    profile = %self.profile_name,
+                                    chat_id,
+                                    turn_id,
+                                    denial_recoveries,
+                                    denials = ?denial_sigs,
+                                    "denial tool-retry budget exhausted or repeated signature detected; sending 1-shot plain-text-only recovery nudge"
+                                );
+                                format_permission_denial_plain_text_nudge(
+                                    &self.profile_name,
+                                    active_denials,
+                                )
+                            }
+                            DenialRecoveryAction::FallbackNotice => unreachable!(),
+                        };
+                        if is_orch {
+                            prior_orchestrator_denials = orchestrator_denials;
+                        } else {
+                            prior_policy_denials = policy_denials;
+                        }
+                        current_input = PromptInput {
+                            text: recovery_prompt,
+                            attachments: Vec::new(),
+                        };
+                        continue;
+                    }
                 }
 
                 if trigger_empty_after_tools_nudge
@@ -2399,7 +2608,6 @@ impl ProfileRunner {
 
             let decision = reject_or_cancel_decision(&options);
             let need_cancel = matches!(decision, PermissionDecision::Cancelled);
-            let hint = format_orchestrator_denial_hint(&self.profile_name, &tool_name, &title);
             let reason = describe_orchestrator_denial_reason(
                 &self.profile_name,
                 &tool_name,
@@ -2408,14 +2616,16 @@ impl ProfileRunner {
                 &raw_input,
                 &allowed_tau_exes,
             );
+            let signature =
+                build_denied_call_signature(&tool_name, &title, &raw_input, &locations);
+            // M9: log only tool metadata + hashed signature (never raw command/title/reason payloads).
             info!(
                 profile = %self.profile_name,
                 chat_id,
                 tool = %tool_name,
                 tool_kind = %tool_kind,
                 decision = ?decision,
-                reason = %reason,
-                hint = %hint,
+                signature = %signature,
                 "auto-denied non-allowlisted tool call in orchestrator mode"
             );
             let _ = backend
@@ -2440,6 +2650,7 @@ impl ProfileRunner {
                 tool_name,
                 title,
                 reason,
+                signature,
             });
         }
 
@@ -2481,10 +2692,13 @@ impl ProfileRunner {
                     let reason = format!(
                         "permission policy ({label}) auto-denied tool '{tool_name}' ({title})"
                     );
+                    let signature =
+                        build_denied_call_signature(&tool_name, &title, &raw_input, &locations);
                     PermissionHandlingOutcome::PolicyDenied(DeniedToolCall {
                         tool_name,
                         title,
                         reason,
+                        signature,
                     })
                 }
             }
@@ -2505,10 +2719,13 @@ impl ProfileRunner {
                     let reason = format!(
                         "headless fail-closed policy auto-denied tool '{tool_name}' ({title})"
                     );
+                    let signature =
+                        build_denied_call_signature(&tool_name, &title, &raw_input, &locations);
                     return PermissionHandlingOutcome::PolicyDenied(DeniedToolCall {
                         tool_name,
                         title,
                         reason,
+                        signature,
                     });
                 };
                 let tagged_html = match job_id {
@@ -2637,10 +2854,13 @@ impl ProfileRunner {
                         let reason = format!(
                             "failed sending Telegram approval prompt for tool '{tool_name}' ({title}); denied fail-closed"
                         );
+                        let signature =
+                            build_denied_call_signature(&tool_name, &title, &raw_input, &locations);
                         PermissionHandlingOutcome::PolicyDenied(DeniedToolCall {
                             tool_name,
                             title,
                             reason,
+                            signature,
                         })
                     }
                 }

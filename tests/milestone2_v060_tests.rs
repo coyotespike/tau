@@ -1566,13 +1566,25 @@ notify_on_complete = true
     assert_eq!(store.list_task_subscriptions(&card.id).unwrap().len(), 1);
 
     // 2. Trigger transitions into `blocked`, `needs-approval`, `review`, and worker failure!
+    // Poll after each transition while that state is active (stale superseded alerts are now filtered).
     store.record_block(&card.id, "dependency", "waiting on upstream API").unwrap();
-    store.quarantine(&card.id, "external payload needs sign-off", "needs-approval").unwrap();
-    store.set_status(&card.id, "review", "worker", Some("PR ready")).unwrap();
-    store.record_failure(&card.id, "worker crashed with exit 137").unwrap();
+    let sent_blocked = dispatcher.process_transition_notifications().await.unwrap();
+    assert_eq!(sent_blocked, 1, "expected blocked transition notification");
 
-    let sent = dispatcher.process_transition_notifications().await.unwrap();
-    assert!(sent >= 4, "expected >= 4 transition notifications, got {sent}");
+    store.quarantine(&card.id, "external payload needs sign-off", "needs-approval").unwrap();
+    let sent_quarantined = dispatcher.process_transition_notifications().await.unwrap();
+    assert_eq!(sent_quarantined, 1, "expected needs-approval transition notification");
+
+    store.set_status(&card.id, "review", "worker", Some("PR ready")).unwrap();
+    let sent_review = dispatcher.process_transition_notifications().await.unwrap();
+    assert_eq!(sent_review, 1, "expected review transition notification");
+
+    store.record_failure(&card.id, "worker crashed with exit 137").unwrap();
+    let sent_failure = dispatcher.process_transition_notifications().await.unwrap();
+    assert_eq!(sent_failure, 1, "expected worker failure transition notification");
+
+    let sent = sent_blocked + sent_quarantined + sent_review + sent_failure;
+    assert_eq!(sent, 4, "expected 4 transition notifications, got {sent}");
 
     // Verify deduplication by event cursor: immediate second pass emits ZERO duplicates!
     let sent_again = dispatcher.process_transition_notifications().await.unwrap();

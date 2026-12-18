@@ -193,7 +193,15 @@ impl ProfileRunner {
                 .unwrap_or("");
 
             if self
-                .try_handle_command(chat_id, thread_id, is_private_chat, &cmd, arg, msg.message_id)
+                .try_handle_command(
+                    chat_id,
+                    thread_id,
+                    is_private_chat,
+                    msg.from.as_ref().map(|u| u.id),
+                    &cmd,
+                    arg,
+                    msg.message_id,
+                )
                 .await
             {
                 return;

@@ -19,9 +19,9 @@ use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
 use tracing::{info, warn};
 
-use crate::board::{BoardStore, CreateTaskInput};
+use crate::board::{BoardCard, BoardStore, CreateTaskInput};
 use crate::config::{
-    check_workspace_not_forbidden, expand_tilde_str, HttpTokenConfig, ResolvedConfig,
+    check_workspace_not_forbidden, expand_tilde_str, HttpTokenConfig, KanbanMode, ResolvedConfig,
 };
 use crate::db::Db;
 use crate::jobs::{
@@ -1516,6 +1516,220 @@ fn extract_prefixed_label(labels: &[String], prefix: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Fixed window (seconds) for per-peer `POST /board/cards` Telegram visibility alerts.
+pub const PEER_CARD_NOTIFY_WINDOW_SECS: i64 = 600;
+/// Hard cap on Telegram visibility alerts per peer token per window (anti-spam guard).
+pub const PEER_CARD_NOTIFY_MAX_PER_WINDOW: u32 = 3;
+
+/// Emit a concise, 0-LLM, rate-limited Telegram visibility notification via `src/outbox.rs`
+/// when a trusted peer creates a board card (`origin` starts with `peer:`) and either Kanban
+/// dispatch is `off` or the card priority is `high`/`urgent`.
+///
+/// Security & anti-spam invariants:
+/// - Never fires for `untrusted:*` origins (including `untrusted:peer:*` cards created by
+///   `untrusted*` tokens).
+/// - Never wakes an LLM (`active_chat` trigger) — strictly 0-LLM outbox delivery so `board_write`
+///   tokens cannot escalate into `trigger` scope.
+/// - Respects `token_cfg.profiles` scope and `allowed_users`.
+/// - Deduplicates per `card.id` (`peer_card_notify:<card_id>`) so idempotent retries never re-alert.
+/// - During quiet hours, caps each peer to 1 deferred summary alert per quiet window (M5).
+/// - Outside quiet hours, enforces an atomic per-peer rate cap (`PEER_CARD_NOTIFY_MAX_PER_WINDOW` / 10m).
+async fn notify_peer_board_card_created(
+    state: &HttpState,
+    token_cfg: &HttpTokenConfig,
+    card: &BoardCard,
+) -> bool {
+    let origin_ok = card
+        .origin
+        .as_deref()
+        .map(|o| o.starts_with("peer:"))
+        .unwrap_or(false);
+    if !origin_ok || card.is_untrusted_origin() {
+        return false;
+    }
+
+    let kanban_is_off = state
+        .config
+        .raw
+        .kanban
+        .as_ref()
+        .map(|k| k.mode == KanbanMode::Off)
+        .unwrap_or(true);
+    let high_priority = matches!(
+        card.priority.trim().to_ascii_lowercase().as_str(),
+        "high" | "urgent"
+    );
+    if !kanban_is_off && !high_priority {
+        return false;
+    }
+
+    let token_allows_profile = |prof: &str| {
+        token_cfg.profiles.is_empty() || token_cfg.profiles.iter().any(|p| p == prof)
+    };
+    let mut candidate_profiles: Vec<String> = Vec::new();
+    let assignee = card.assignee.trim();
+    if !assignee.is_empty() {
+        candidate_profiles.push(assignee.to_string());
+    }
+    if let Some(def_prof) = state
+        .config
+        .raw
+        .kanban
+        .as_ref()
+        .and_then(|k| k.default_profile.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !candidate_profiles.iter().any(|p| p == def_prof) {
+            candidate_profiles.push(def_prof.to_string());
+        }
+    }
+    let mut sorted_runners: Vec<String> = state.runners.keys().cloned().collect();
+    sorted_runners.sort();
+    for prof in sorted_runners {
+        if !candidate_profiles.iter().any(|p| p == &prof) {
+            candidate_profiles.push(prof);
+        }
+    }
+
+    let target = candidate_profiles.into_iter().find_map(|prof| {
+        if !token_allows_profile(&prof) {
+            return None;
+        }
+        let runner = state.runners.get(&prof)?;
+        let chat_id = runner
+            .profile_cfg
+            .telegram
+            .as_ref()
+            .and_then(|t| t.default_chat_id)?;
+        if !state.config.allowed_users.contains(&chat_id) {
+            return None;
+        }
+        Some((prof, Arc::clone(runner), chat_id))
+    });
+    let Some((target_profile, runner, chat_id)) = target else {
+        return false;
+    };
+
+    // Deduplicate strictly per card ID so idempotent retries never re-notify.
+    match state
+        .db
+        .claim_trigger_idempotency(
+            format!("peer_card_notify:{}", card.id),
+            target_profile.clone(),
+            "peer_card_notify".to_string(),
+        )
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return false,
+        Err(err) => {
+            warn!(card_id = %card.id, error = %err, "peer card notify idempotency check failed");
+            return false;
+        }
+    }
+
+    let clean_peer = crate::markdown::sanitize_alert_field(&token_cfg.name, 40);
+    let clean_title = crate::markdown::sanitize_alert_field(&card.title, 120);
+    let mut text = format!(
+        "📬 Peer card `{}` [{}] from {}: {} — `tau board show {}`",
+        card.id, card.priority, clean_peer, clean_title, card.id
+    );
+
+    let now_utc = chrono::Utc::now();
+    let req = if let Some(deliver_after) = quiet_hours_defer_until(
+        &state.config.raw.hub.timezone,
+        &state.config.raw.hub.quiet_hours_start,
+        &state.config.raw.hub.quiet_hours_end,
+        now_utc,
+    ) {
+        // M5: cap quiet-hours deferral to 1 summary alert per peer per quiet window so a noisy
+        // overnight peer never causes a morning burst at `quiet_hours_end`.
+        // Bucket by minute (`deliver_after / 60`) so the key is invariant across the entire window,
+        // including the final 60 seconds before `quiet_hours_end`.
+        let quiet_slot = format!("peer_card_quiet:{}:{}", token_cfg.name, deliver_after / 60);
+        match state
+            .db
+            .claim_trigger_idempotency(
+                quiet_slot,
+                target_profile.clone(),
+                "peer_card_quiet".to_string(),
+            )
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                warn!(
+                    peer = %token_cfg.name,
+                    card_id = %card.id,
+                    deliver_after,
+                    "suppressing additional quiet-hours peer board card alert (1 per peer per quiet window)"
+                );
+                return false;
+            }
+            Err(err) => {
+                warn!(peer = %token_cfg.name, error = %err, "peer card quiet-window idempotency check failed");
+                return false;
+            }
+        }
+        text.push_str(" (quiet hours active — more peer cards may arrive overnight; see /board)");
+        crate::outbox::OutboxEnqueueRequest::deferred(
+            target_profile,
+            chat_id,
+            None,
+            text,
+            deliver_after,
+        )
+    } else {
+        // Per-peer window rate limit so a noisy/buggy peer cannot flood Telegram.
+        let rate_key = format!("peer_card_notify_rate:{}", token_cfg.name);
+        let now_unix = crate::db::unix_now();
+        let (allowed, is_last_in_window) = match state
+            .db
+            .check_and_bump_kv_rate_window(
+                rate_key,
+                now_unix,
+                PEER_CARD_NOTIFY_WINDOW_SECS,
+                PEER_CARD_NOTIFY_MAX_PER_WINDOW,
+            )
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                warn!(peer = %token_cfg.name, error = %err, "peer card notify rate-limit check failed");
+                return false;
+            }
+        };
+        if !allowed {
+            warn!(
+                peer = %token_cfg.name,
+                card_id = %card.id,
+                max_per_window = PEER_CARD_NOTIFY_MAX_PER_WINDOW,
+                window_secs = PEER_CARD_NOTIFY_WINDOW_SECS,
+                "suppressing peer board card Telegram alert due to per-peer rate limit"
+            );
+            return false;
+        }
+        if is_last_in_window {
+            text.push_str(" (peer alert rate limit reached; further alerts paused for current 10m window)");
+        }
+        crate::outbox::OutboxEnqueueRequest::immediate(
+            target_profile,
+            chat_id,
+            None,
+            "peer_card",
+            text,
+        )
+    };
+    match crate::outbox::deliver_or_enqueue(&state.db, runner.tg.as_deref(), req).await {
+        Ok(outcome) => outcome.is_delivered_or_queued(),
+        Err(err) => {
+            warn!(card_id = %card.id, error = %err, "failed enqueueing peer card visibility alert");
+            false
+        }
+    }
+}
+
 async fn handle_create_board_card(
     State(state): State<Arc<HttpState>>,
     headers: HeaderMap,
@@ -1576,7 +1790,18 @@ async fn handle_create_board_card(
         }
     };
 
-    let peer_origin = format!("peer:{}", token_cfg.name);
+    // C1 (P0-2): tokens named `untrusted*` MUST stamp `untrusted:peer:<name>` so Kanban
+    // quarantine and `<untrusted_input>` fencing apply unconditionally.
+    let token_untrusted = token_cfg
+        .name
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("untrusted");
+    let peer_origin = if token_untrusted {
+        format!("untrusted:peer:{}", token_cfg.name)
+    } else {
+        format!("peer:{}", token_cfg.name)
+    };
     let mut labels = payload.labels;
     if let Some(rp) = payload
         .reply_to_peer
@@ -1627,14 +1852,20 @@ async fn handle_create_board_card(
     .await;
 
     match res {
-        Ok(Ok(card)) => (
-            StatusCode::CREATED,
-            Json(json!({
+        Ok(Ok(card)) => {
+            let resp_body = json!({
                 "card_id": card.id,
                 "status": card.status,
                 "origin": card.origin,
-            })),
-        ),
+            });
+            // Deliver visibility alert asynchronously so slow Telegram sends never time out `POST /board/cards`.
+            let state_bg = Arc::clone(&state);
+            let token_bg = token_cfg.clone();
+            tokio::spawn(async move {
+                let _ = notify_peer_board_card_created(&state_bg, &token_bg, &card).await;
+            });
+            (StatusCode::CREATED, Json(resp_body))
+        }
         Ok(Err(err)) => {
             let msg = err.to_string();
             let code = if msg.contains("invalid task") || msg.contains("must not be empty") {

@@ -126,7 +126,7 @@ pub fn format_orchestrator_session_note(
 ) -> String {
     let worker_desc = worker_mode.map(|m| m.as_str()).unwrap_or("trusted");
     format!(
-        "[Runtime permissions: orchestrator mode — read-only workspace + memory writes + fast `tau` CLI commands only (use `BypassSandbox=true` for allowlisted `tau` CLI commands if the sandbox blocks `~/.config/tau` or localhost HTTP). Direct shell/code/file edits outside memory are auto-denied here; delegate heavy work with `tau delegate --profile {profile_name} --prompt '...'` (prefer single quotes so backticks, `<`/`>`, `;`, `|`, and `$(...)` stay literal; background workers run with `{worker_desc}` permissions). Auto-recovery: if a worker fails, times out, returns empty, or stalls on a soft obstacle, diagnose and immediately re-delegate with a distinct approach (`--retry-of <job_id>`, alternate `--backend` only if not user-pinned) without asking the user; if a worker hits a CAPTCHA/browser gate or `[ESCALATE_SOLVEIT: ...]`, immediately re-delegate via `tau solveit --profile {profile_name} --task '...' --retry-of <job_id>`. Respect `AGENTS.md` Change Boundary hard stops (ask first before real spend/payment, data/history loss or irreversible actions, weakening security or self-escalation, public/external actions, interrupting active services, overriding deliberate restrictions, or genuinely ambiguous intent).]"
+        "[Runtime permissions: orchestrator mode — read-only workspace + memory writes + fast `tau` CLI commands only (use `BypassSandbox=true` for allowlisted `tau` CLI commands if the sandbox blocks `~/.config/tau` or localhost HTTP). Rules: (1) run strictly ONE allowlisted `tau` command per `run_command` call — no shell chaining, pipes, or redirection (`&&`, `;`, `|`, `>`, `<`); (2) `~/.config/tau` and files outside the workspace are forbidden to `read_file` (use `tau status`, `tau doctor`, `tau peer list`, or delegate instead); (3) direct shell/code/file edits outside memory and `tau board approve` are auto-denied here — delegate heavy work with `tau delegate --profile {profile_name} --prompt '...'` (prefer single quotes so backticks, `<`/`>`, `;`, `|`, and `$(...)` stay literal; background workers run with `{worker_desc}` permissions). Auto-recovery: if a worker fails, times out, returns empty, or stalls on a soft obstacle, diagnose and immediately re-delegate with a distinct approach (`--retry-of <job_id>`, alternate `--backend` only if not user-pinned) without asking the user; if a worker hits a CAPTCHA/browser gate or `[ESCALATE_SOLVEIT: ...]`, immediately re-delegate via `tau solveit --profile {profile_name} --task '...' --retry-of <job_id>`. Respect `AGENTS.md` Change Boundary hard stops (ask first before real spend/payment, data/history loss or irreversible actions, weakening security or self-escalation, public/external actions, interrupting active services, overriding deliberate restrictions, or genuinely ambiguous intent).]"
     )
 }
 
@@ -409,10 +409,38 @@ pub fn check_orchestrator_tau_command_line(
 
     let sub = argv[1].as_str();
     if ORCHESTRATOR_TAU_SUBCOMMANDS.contains(&sub) {
+        // P0-2 defense-in-depth: `tau board approve` is owner-only (local shell or Telegram `/board approve`)
+        // and must NEVER be auto-approved for an orchestrator agent.
+        if sub == "board" && board_action_is_approve(&argv[2..]) {
+            return OrchestratorCommandCheck::DisallowedTauSubcommand("board approve".to_string());
+        }
         OrchestratorCommandCheck::Allowed
     } else {
         OrchestratorCommandCheck::DisallowedTauSubcommand(sub.to_string())
     }
+}
+
+/// Inspect `tau board ...` trailing arguments (skipping `--db <path>` / `--db=<path>`) and return
+/// `true` if the board subcommand is `approve`.
+fn board_action_is_approve(rest: &[String]) -> bool {
+    let mut i = 0;
+    while i < rest.len() {
+        let tok = rest[i].as_str();
+        if tok == "--db" || tok == "--config" || tok == "-c" {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with("--db=") || tok.starts_with("--config=") {
+            i += 1;
+            continue;
+        }
+        if tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return tok.eq_ignore_ascii_case("approve");
+    }
+    false
 }
 
 /// Check whether a raw shell command line is strictly a single invocation of an allowlisted
@@ -472,10 +500,28 @@ pub fn describe_orchestrator_denial_reason(
                 OrchestratorCommandCheck::MissingTauSubcommand => format!(
                     "`tau` requires an allowlisted subcommand (e.g. `tau delegate --profile {profile_name} --prompt '...'`)"
                 ),
+                OrchestratorCommandCheck::DisallowedTauSubcommand(sub)
+                    if sub == "board approve" =>
+                {
+                    "`tau board approve` is owner-only (P0-2) and cannot be run by an agent; ask the owner to run `/board approve <card_id>` in Telegram or `tau board approve <card_id>` from a local shell".to_string()
+                }
                 OrchestratorCommandCheck::DisallowedTauSubcommand(sub) => format!(
                     "`tau {sub}` is not allowlisted in orchestrator mode; delegate via single-quoted `tau delegate --profile {profile_name} --prompt '...'`"
                 ),
             };
+        }
+    }
+    if name_lower == "read_file" || kind_lower == "read" {
+        let path_hint = raw_input
+            .get("Path")
+            .or_else(|| raw_input.get("path"))
+            .or_else(|| raw_input.get("file_path"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if path_hint.contains(".config/tau") || title.contains(".config/tau") {
+            return format!(
+                "reading `~/.config/tau` is forbidden in orchestrator mode; inspect state with single `tau status` / `tau doctor` / `tau peer list` commands or delegate via single-quoted `tau delegate --profile {profile_name} --prompt '...'`"
+            );
         }
     }
     format!(
@@ -1222,6 +1268,13 @@ fn build_plan_from_sources(
             &TAU_SEED_SUBCOMMANDS
         };
         for sub in subs {
+            // M4 / P0-2: never statically allow `tau board*` so flag-first forms such as
+            // `tau board --db /path approve <id>` always hit runtime ACP inspection
+            // (`check_orchestrator_tau_command_line`), which auto-approves safe board commands
+            // while blocking `approve`.
+            if *sub == "board" {
+                continue;
+            }
             if mode == AgyPermissionMode::Orchestrator {
                 // Seed both POSIX word-prefix (`agy` v1.5+ schema) and glob-prefix forms,
                 // plus `unsandboxed(...)` so `tau` CLI works smoothly when sandbox blocks
@@ -1236,6 +1289,9 @@ fn build_plan_from_sources(
             let exe_str = exe.display().to_string();
             if !exe_str.is_empty() && exe_str != "tau" {
                 for sub in subs {
+                    if *sub == "board" {
+                        continue;
+                    }
                     if mode == AgyPermissionMode::Orchestrator {
                         push_unique(&mut allow_rules, format!("command({exe_str} {sub})"));
                         push_unique(&mut allow_rules, format!("unsandboxed({exe_str} {sub})"));
@@ -1278,6 +1334,24 @@ fn build_plan_from_sources(
     } else if mode == AgyPermissionMode::Orchestrator {
         for cmd in ORCHESTRATOR_DENY_COMMANDS {
             push_unique(&mut deny_rules, format!("command({cmd})"));
+        }
+        // P0-2 defense-in-depth: explicitly deny `tau board approve` statically in addition to
+        // omitting `board` from static `tau <sub>*` allow rules (M4).
+        push_unique(&mut deny_rules, "command(tau board approve)".to_string());
+        push_unique(&mut deny_rules, "command(tau board approve*)".to_string());
+        push_unique(&mut deny_rules, "unsandboxed(tau board approve)".to_string());
+        push_unique(&mut deny_rules, "unsandboxed(tau board approve*)".to_string());
+        if let Some(exe) = tau_exe_override
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_exe().ok())
+        {
+            let exe_str = exe.display().to_string();
+            if !exe_str.is_empty() && exe_str != "tau" {
+                push_unique(&mut deny_rules, format!("command({exe_str} board approve)"));
+                push_unique(&mut deny_rules, format!("command({exe_str} board approve*)"));
+                push_unique(&mut deny_rules, format!("unsandboxed({exe_str} board approve)"));
+                push_unique(&mut deny_rules, format!("unsandboxed({exe_str} board approve*)"));
+            }
         }
         if let Some(ref home) = target_home {
             for rel in [".ssh", ".gemini"] {
@@ -1882,8 +1956,10 @@ primary_backend = "agy"
         assert!(plan.allow_rules.contains(&"unsandboxed(git push*)".to_string()));
         assert!(plan.allow_rules.contains(&"mcp(custom_tool)".to_string()));
 
-        // Verify tau CLI command seeding (both `tau ...` and `<tau-exe> ...`)
-        for sub in ["board", "usage", "send-media", "status", "delegate"] {
+        // Verify tau CLI command seeding (both `tau ...` and `<tau-exe> ...`);
+        // M4/P0-2: `board` is intentionally omitted from static allow rules so flag-first
+        // `tau board --db ... approve` always hits runtime ACP inspection.
+        for sub in ["usage", "send-media", "status", "delegate"] {
             assert!(
                 plan.allow_rules.contains(&format!("command(tau {sub}*)")),
                 "missing tau {sub} seed"
@@ -1894,6 +1970,13 @@ primary_backend = "agy"
                 "missing /opt/bin/tau {sub} seed"
             );
         }
+        assert!(
+            !plan
+                .allow_rules
+                .iter()
+                .any(|r| r.contains("tau board")),
+            "tau board must not be statically allowlisted (M4/P0-2)"
+        );
 
         assert_eq!(plan.ask_rules, vec!["command(git push --force*)"]);
         assert_eq!(plan.deny_rules, vec!["command(rm -rf /*)"]);
@@ -2453,7 +2536,6 @@ mode = "orchestrator"
             "status",
             "search",
             "memory",
-            "board",
             "usage",
             "peer",
             "kv",
@@ -2490,6 +2572,13 @@ mode = "orchestrator"
                 "missing unsandboxed(/opt/bin/tau {sub})"
             );
         }
+        assert!(
+            !orch
+                .allow_rules
+                .iter()
+                .any(|r| r.contains("tau board")),
+            "M4/P0-2: tau board must not be statically allowlisted in orchestrator settings"
+        );
         for denied in ["bash", "sh", "cargo", "git", "ssh", "python3", "curl"] {
             assert!(
                 orch.deny_rules.contains(&format!("command({denied})")),

@@ -792,6 +792,56 @@ impl Db {
         .await
     }
 
+    /// Atomically evaluate and increment a rolling-window counter stored in `hub_kv` as
+    /// `<window_start_unix>:<count>`.
+    ///
+    /// Returns `(allowed, is_last_in_window)`:
+    /// - `(true, false)` if allowed and more slots remain in the window,
+    /// - `(true, true)` if this call consumes the final slot in the window,
+    /// - `(false, false)` if the window cap has already been reached (counter unchanged).
+    pub async fn check_and_bump_kv_rate_window(
+        &self,
+        key: String,
+        now: i64,
+        window_secs: i64,
+        max_count: u32,
+    ) -> Result<(bool, bool)> {
+        if max_count == 0 {
+            return Ok((false, false));
+        }
+        let win = window_secs.max(1);
+        self.exec(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let raw: Option<String> = tx
+                .query_row("SELECT value FROM hub_kv WHERE key = ?1", params![key], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let parsed = raw.as_deref().and_then(|s| {
+                let (ts_s, cnt_s) = s.trim().split_once(':')?;
+                Some((ts_s.parse::<i64>().ok()?, cnt_s.parse::<u32>().ok()?))
+            });
+            let (new_start, new_count, allowed) = match parsed {
+                Some((start, count)) if now >= start && now.saturating_sub(start) < win => {
+                    if count >= max_count {
+                        tx.commit()?;
+                        return Ok((false, false));
+                    }
+                    (start, count.saturating_add(1), true)
+                }
+                _ => (now, 1u32, true),
+            };
+            tx.execute(
+                "INSERT INTO hub_kv (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, format!("{new_start}:{new_count}")],
+            )?;
+            tx.commit()?;
+            Ok((allowed, new_count == max_count))
+        })
+        .await
+    }
+
     pub async fn delete_kv(&self, key: String) -> Result<bool> {
         self.exec(move |conn| {
             let changed = conn.execute("DELETE FROM hub_kv WHERE key = ?1", params![key])?;

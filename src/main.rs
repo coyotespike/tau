@@ -968,6 +968,16 @@ enum BoardAction {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Explicitly record owner approval for a card (required for untrusted:* cards; local owner CLI only)
+    Approve {
+        id: String,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long, default_value = "owner:cli")]
+        actor: String,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
     /// Record an answer comment on a card and unblock it
     Answer {
         id: String,
@@ -1203,7 +1213,7 @@ async fn main() -> Result<()> {
     // Handle `tau board` before loading config so `--db <PATH>` works standalone.
     if let Commands::Board { db, action } = cli.command {
         let board_db_path = resolve_board_db_path(db, &cli.config)?;
-        return run_board_command(&board_db_path, &cli.config, action);
+        return run_board_command(&board_db_path, &cli.config, action).await;
     }
 
     // Handle `tau kv` before strict config loading so `--db <PATH>` works standalone.
@@ -3813,7 +3823,11 @@ fn run_memory_command(
     }
 }
 
-fn run_board_command(board_db_path: &Path, config_path: &Path, action: BoardAction) -> Result<()> {
+async fn run_board_command(
+    board_db_path: &Path,
+    config_path: &Path,
+    action: BoardAction,
+) -> Result<()> {
     let store = BoardStore::open(board_db_path)?;
 
     match action {
@@ -4007,6 +4021,25 @@ fn run_board_command(board_db_path: &Path, config_path: &Path, action: BoardActi
             }
             Ok(())
         }
+        BoardAction::Approve {
+            id,
+            note,
+            actor,
+            json: as_json,
+        } => {
+            if let Some(reason) = tau::update::detect_agent_approval_context(config_path).await {
+                bail!(
+                    "refusing `tau board approve` from non-owner agent/daemon context ({reason}); P0-2 requires a direct local owner shell or Telegram `/board approve {id}`"
+                );
+            }
+            let card = store.approve(&id, &actor, note.as_deref())?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&card)?);
+            } else {
+                print_card_brief(&card);
+            }
+            Ok(())
+        }
         BoardAction::Answer {
             id,
             text,
@@ -4168,6 +4201,9 @@ fn print_card_detail(card: &BoardCard) {
     }
     if let Some(ref origin) = card.origin {
         println!("Origin:   {origin}");
+    }
+    if let (Some(ts), Some(ref by)) = (card.approved_at, &card.approved_by) {
+        println!("Approved: {by} @ {ts}");
     }
     if !card.labels.is_empty() {
         println!("Labels:   {}", card.labels.join(", "));

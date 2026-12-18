@@ -297,6 +297,139 @@ fn system_ppid_of(pid: u32) -> Option<u32> {
     }
 }
 
+/// Best-effort OS lookup of a process's executable basename (e.g. `tau`, `zsh`).
+fn system_comm_of(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let comm = fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+        let trimmed = comm.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let out = StdCommand::new("ps")
+            .args(["-o", "comm=", "-p", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let raw = String::from_utf8_lossy(&out.stdout);
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let base = Path::new(trimmed)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(trimmed);
+        Some(base.to_string())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Pure core of owner-CLI approval guard: returns `Some(reason)` when the caller appears to be
+/// running inside a `tau` daemon, background worker, or agent subprocess rather than a direct
+/// local owner shell.
+pub fn detect_agent_approval_context_with<FP, FC>(
+    self_pid: u32,
+    job_id_env: Option<&str>,
+    service_pid_env: Option<&str>,
+    service_main_pid: Option<u32>,
+    max_depth: usize,
+    mut ppid_of: FP,
+    mut comm_of: FC,
+) -> Option<&'static str>
+where
+    FP: FnMut(u32) -> Option<u32>,
+    FC: FnMut(u32) -> Option<String>,
+{
+    if job_id_env.map(str::trim).is_some_and(|s| !s.is_empty()) {
+        return Some("TAU_JOB_ID is set (background worker context)");
+    }
+    if service_pid_env.map(str::trim).is_some_and(|s| !s.is_empty()) {
+        return Some("TAU_SERVICE_PID is set (tau daemon subprocess context)");
+    }
+    if let Some(svc_pid) = service_main_pid {
+        if is_ancestor_pid(self_pid, svc_pid, max_depth, &mut ppid_of) {
+            return Some("process descends from the running tau service daemon");
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(self_pid);
+    let mut cur = self_pid;
+    for _ in 0..max_depth {
+        let Some(parent) = ppid_of(cur) else {
+            break;
+        };
+        if parent <= 1 || !seen.insert(parent) {
+            break;
+        }
+        if let Some(comm) = comm_of(parent) {
+            if comm.trim() == "tau" {
+                return Some("process descends from a tau daemon process");
+            }
+        }
+        cur = parent;
+    }
+    None
+}
+
+/// Returns `Some(reason)` if this CLI invocation is running inside a `tau` worker or daemon
+/// subprocess (including when env vars were cleared, via OS process-tree inspection).
+pub async fn detect_agent_approval_context(config_path: &Path) -> Option<&'static str> {
+    let job_id_env = std::env::var(crate::jobs::JOB_ID_ENV).ok();
+    let service_pid_env = std::env::var(SERVICE_PID_ENV).ok();
+    if let Some(reason) = detect_agent_approval_context_with(
+        std::process::id(),
+        job_id_env.as_deref(),
+        service_pid_env.as_deref(),
+        None,
+        0,
+        |_| None,
+        |_| None,
+    ) {
+        return Some(reason);
+    }
+
+    let partial = load_partial_config(config_path);
+    let svc_name = partial
+        .hub
+        .as_ref()
+        .and_then(|h| h.service_name.as_deref());
+    let service = OsServiceManager::resolve(None, svc_name);
+    let main_pid = tokio::time::timeout(DETECTION_PROBE_TIMEOUT, service.main_pid())
+        .await
+        .ok()
+        .flatten();
+    let self_pid = std::process::id();
+    let walk = tokio::task::spawn_blocking(move || {
+        detect_agent_approval_context_with(
+            self_pid,
+            None,
+            None,
+            main_pid,
+            MAX_ANCESTOR_DEPTH,
+            system_ppid_of,
+            system_comm_of,
+        )
+    });
+    match tokio::time::timeout(DETECTION_PROBE_TIMEOUT, walk).await {
+        Ok(Ok(reason)) => reason,
+        _ => None,
+    }
+}
+
 /// Detects whether the current process descends from the running tau service, either via the
 /// daemon-injected `TAU_SERVICE_PID` env var or the service manager's main PID.
 /// Any error (timeouts, missing tools, unreadable /proc) fails safe to `false`.

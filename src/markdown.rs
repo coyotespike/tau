@@ -38,6 +38,44 @@ pub fn escape_html_attr(s: &str) -> String {
     out
 }
 
+/// Sanitize arbitrary or untrusted text for single-line Telegram alert fields rendered through
+/// `markdown_to_telegram_html`:
+/// - Replaces control characters, newlines, tabs, and backticks with spaces and collapses
+///   whitespace to a single line.
+/// - Truncates to `max_chars` Unicode scalar values (appending `…` when truncated).
+/// - Backslash-escapes Markdown syntax metacharacters (`\`, `*`, `_`, `[`, `]`, `~`) so
+///   attacker-controlled titles or details cannot forge links, emphasis, or multi-line actions.
+pub fn sanitize_alert_field(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '`' | '\r' | '\n' | '\t') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let truncated = if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        let head: String = collapsed
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
+        format!("{head}…")
+    };
+    let mut escaped = String::with_capacity(truncated.len());
+    for c in truncated.chars() {
+        if matches!(c, '\\' | '*' | '_' | '[' | ']' | '~') {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
 #[inline]
 fn push_escaped_char(out: &mut String, c: char) {
     match c {
