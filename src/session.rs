@@ -3425,7 +3425,7 @@ impl ProfileRunner {
         push_backend(&session.active_backend_id, false);
 
         // Collapse multiple ACP presets sharing the same underlying ACP CLI/driver into one
-        // concise Provider choice (e.g. `agy_hydrogen_low`, `agy_neon_high`, `agy_claude_sonnet`
+        // concise Provider choice (e.g. `agy_neon_low`, `agy_neon_high`, `agy_claude_sonnet`
         // -> single `agy` provider), while keeping distinct CLIs (`claude_pro`, `codex`) separate.
         struct ProviderGroup {
             key: String,
@@ -4464,18 +4464,15 @@ impl ProfileRunner {
         origin: &str,
         preferred: &str,
         allow_failover: bool,
+        is_worker: bool,
     ) -> Vec<String> {
-        let mut raw_order = vec![preferred.to_string()];
-        if allow_failover {
-            if self.profile_cfg.primary_backend != preferred {
-                raw_order.push(self.profile_cfg.primary_backend.clone());
-            }
-            for fb in &self.profile_cfg.fallback_backends {
-                if !raw_order.contains(fb) {
-                    raw_order.push(fb.clone());
-                }
-            }
-        }
+        let raw_order = candidate_backend_order(
+            &self.profile_cfg,
+            origin,
+            is_worker,
+            preferred,
+            allow_failover,
+        );
 
         let mut eligible = Vec::new();
         for bid in raw_order {
@@ -4485,18 +4482,7 @@ impl ProfileRunner {
             if !self.backends.contains_key(&bid) {
                 continue;
             }
-            let origin_ok = if origin == "delegate" {
-                bcfg.allowed_origins
-                    .iter()
-                    .any(|o| o == "delegate" || o == "trigger")
-            } else if origin == "memory_flush" || origin == "self_review" {
-                bcfg.allowed_origins
-                    .iter()
-                    .any(|o| o == "telegram" || o == "trigger" || o == origin)
-            } else {
-                bcfg.allowed_origins.iter().any(|o| o == origin)
-            };
-            if !origin_ok {
+            if !bcfg.allows_origin(origin) {
                 continue;
             }
             if self
@@ -4573,7 +4559,11 @@ impl ProfileRunner {
                     origin: origin.to_string(),
                     turn_key,
                     process_key,
-                    preferred_backend: None,
+                    preferred_backend: if origin == "kanban" {
+                        self.profile_cfg.worker_backend.clone()
+                    } else {
+                        None
+                    },
                     persist_session: !is_isolated,
                     allow_failover: req.allow_failover,
                     allow_fresh_on_load_fail: req.allow_fresh,
@@ -4698,11 +4688,12 @@ impl ProfileRunner {
         interrupt_notify: Arc<Notify>,
         timeout_secs_override: Option<u64>,
         watchdog_pivoted: Arc<AtomicBool>,
+        allow_failover: bool,
     ) -> Result<BackgroundJobRunResult> {
         let session_row = self.load_or_default_session(chat_id).await?;
         let ws_buf = workspace.to_path_buf();
         let allow_mode_override = origin == "telegram";
-        let allow_failover = reuse_session.is_none();
+        let effective_allow_failover = allow_failover && reuse_session.is_none();
         self.execute_turn_with_failover(
             TurnOptions {
                 chat_id,
@@ -4715,7 +4706,7 @@ impl ProfileRunner {
                 process_key: Some(format!("{}::job:{job_id}", self.profile_name)),
                 preferred_backend: Some(backend_id.to_string()),
                 persist_session: false,
-                allow_failover,
+                allow_failover: effective_allow_failover,
                 allow_fresh_on_load_fail: true,
                 stream_to_telegram: false,
                 send_final_reply_to_telegram: false,
@@ -5941,8 +5932,15 @@ impl ProfileRunner {
         let candidates = if let Some(ref existing) = opts.reuse_session {
             vec![existing.backend_id.clone()]
         } else {
-            self.select_candidate_backends(&opts.origin, preferred_backend, opts.allow_failover)
-                .await
+            let is_worker = opts.use_worker_permissions
+                || matches!(opts.origin.as_str(), "delegate" | "kanban" | "self_review");
+            self.select_candidate_backends(
+                &opts.origin,
+                preferred_backend,
+                opts.allow_failover,
+                is_worker,
+            )
+            .await
         };
         if candidates.is_empty() {
             let _ = self
@@ -7770,6 +7768,51 @@ fn decode_busy_callback_data(data: &str) -> Option<(i64, &str)> {
     Some((chat_id, action))
 }
 
+/// Compute the ordered candidate backend list for a turn before origin/cooldown filtering.
+///
+/// For worker/delegate origins (`is_worker || origin in {"delegate", "kanban", "self_review"}`),
+/// `worker_backend` and `fallback_backends` are placed ahead of `primary_backend` so worker
+/// failover never silently downgrades onto a lightweight chat/orchestrator primary backend.
+pub fn candidate_backend_order(
+    profile_cfg: &ProfileConfig,
+    origin: &str,
+    is_worker: bool,
+    preferred: &str,
+    allow_failover: bool,
+) -> Vec<String> {
+    let mut raw_order = vec![preferred.to_string()];
+    if !allow_failover {
+        return raw_order;
+    }
+
+    let worker_origin = is_worker || matches!(origin, "delegate" | "kanban" | "self_review");
+    if worker_origin {
+        if let Some(ref wb) = profile_cfg.worker_backend {
+            if !raw_order.contains(wb) {
+                raw_order.push(wb.clone());
+            }
+        }
+        for fb in &profile_cfg.fallback_backends {
+            if !raw_order.contains(fb) {
+                raw_order.push(fb.clone());
+            }
+        }
+        if !raw_order.contains(&profile_cfg.primary_backend) {
+            raw_order.push(profile_cfg.primary_backend.clone());
+        }
+    } else {
+        if !raw_order.contains(&profile_cfg.primary_backend) {
+            raw_order.push(profile_cfg.primary_backend.clone());
+        }
+        for fb in &profile_cfg.fallback_backends {
+            if !raw_order.contains(fb) {
+                raw_order.push(fb.clone());
+            }
+        }
+    }
+    raw_order
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7841,6 +7884,41 @@ mod tests {
         assert_eq!(
             find_reject_option(&with_once).map(|o| o.option_id.as_str()),
             Some("deny")
+        );
+    }
+
+    #[test]
+    fn candidate_backend_order_prefers_worker_and_fallbacks_ahead_of_primary_for_worker_origins() {
+        let profile: ProfileConfig = toml::from_str(
+            r#"
+enabled = true
+workspace = "/tmp/ws"
+primary_backend = "agy_neon_low"
+worker_backend = "agy_neon_high"
+fallback_backends = ["agy_claude_sonnet", "claude_pro"]
+"#,
+        )
+        .unwrap();
+
+        // Worker delegate failover must prefer worker_backend & fallback_backends ahead of lightweight primary_backend
+        assert_eq!(
+            candidate_backend_order(&profile, "delegate", true, "agy_neon_high", true),
+            vec!["agy_neon_high", "agy_claude_sonnet", "claude_pro", "agy_neon_low"]
+        );
+        // When a delegate/worker job prefers a different backend, worker_backend comes right after it, before primary_backend
+        assert_eq!(
+            candidate_backend_order(&profile, "delegate", true, "agy_claude_sonnet", true),
+            vec!["agy_claude_sonnet", "agy_neon_high", "claude_pro", "agy_neon_low"]
+        );
+        // Explicit backend_override sets allow_failover = false -> never substitutes another backend
+        assert_eq!(
+            candidate_backend_order(&profile, "delegate", true, "agy_claude_sonnet", false),
+            vec!["agy_claude_sonnet"]
+        );
+        // Interactive main chat (non-worker) keeps primary_backend ahead of fallback_backends
+        assert_eq!(
+            candidate_backend_order(&profile, "telegram", false, "agy_claude_sonnet", true),
+            vec!["agy_claude_sonnet", "agy_neon_low", "claude_pro"]
         );
     }
 }

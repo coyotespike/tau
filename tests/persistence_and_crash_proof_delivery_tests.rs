@@ -179,6 +179,10 @@ enum ScriptedTurn {
         release: Arc<Notify>,
         text: String,
     },
+    /// Emit a zero-side-effect rate-limit error (used to test backend failover & override guards).
+    RateLimit {
+        message: String,
+    },
 }
 
 struct ScriptedBackend {
@@ -315,6 +319,12 @@ impl AgentBackend for ScriptedBackend {
                     final_text: text,
                     stop_reason: StopReason::EndTurn,
                     usage: None,
+                });
+            }
+            ScriptedTurn::RateLimit { message } => {
+                let _ = sink.control_tx.send(ControlEvent::RateLimited {
+                    retry_after_secs: Some(600),
+                    message,
                 });
             }
         }
@@ -1797,6 +1807,260 @@ async fn part_b_active_anti_thrash_watchdog_pivots_once_then_hard_aborts_with_lo
     );
     assert!(rec[1].text.contains("Loop detected"));
     assert!(rec[1].text.contains("fundamentally different approach"));
+
+    tg.handle.abort();
+}
+
+// ===========================================================================
+// Backend override validation, failover isolation, worker failover order,
+// and persisting `used_backend` back to `background_jobs.backend_id`.
+// ===========================================================================
+
+#[tokio::test]
+async fn delegate_backend_override_validates_origin_disables_failover_and_worker_failover_persists_used_backend() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let state_db = tmp.path().join("tau.sqlite");
+
+    let raw_toml = format!(
+        r#"
+[hub]
+name = "override-test"
+state_db = {:?}
+
+[security]
+allowed_telegram_user_ids = [123456789]
+forbidden_workspace_prefixes = ["~/.ssh", "~/.gemini"]
+
+[backends.chat_low]
+kind = "acp"
+command = "/usr/local/bin/agy"
+allowed_origins = ["telegram", "delegate", "trigger"]
+
+[backends.worker_high]
+kind = "acp"
+command = "/usr/local/bin/agy"
+allowed_origins = ["telegram", "delegate", "trigger"]
+
+[backends.fallback_sonnet]
+kind = "acp"
+command = "/usr/local/bin/agy"
+allowed_origins = ["telegram", "delegate", "trigger"]
+
+[backends.telegram_only]
+kind = "acp"
+command = "/usr/local/bin/agy"
+allowed_origins = ["telegram"]
+
+[profiles.dev]
+enabled = true
+workspace = {:?}
+primary_backend = "chat_low"
+worker_backend = "worker_high"
+fallback_backends = ["fallback_sonnet"]
+turn_timeout_secs = 60
+
+[profiles.dev.telegram]
+token_env = "BOT_TOKEN"
+default_chat_id = 123456789
+"#,
+        state_db.display().to_string(),
+        ws.display().to_string(),
+    );
+    let raw: TauConfig = toml::from_str(&raw_toml).unwrap();
+    let cfg = Arc::new(ResolvedConfig::from_raw(raw).unwrap());
+    let db = Db::open(&cfg.state_db_path).unwrap();
+    let tg = MockTgServer::start().await;
+
+    let chat_low = ScriptedBackend::new("chat_low", vec![]);
+    let worker_high = ScriptedBackend::new(
+        "worker_high",
+        vec![
+            // Turn 1: explicit override hits 429 -> must NOT silently fail over
+            ScriptedTurn::RateLimit {
+                message: "429 quota exhausted on worker_high".into(),
+            },
+            // Turn 2: default worker job hits 429 -> must fail over to fallback_sonnet (NOT chat_low!)
+            ScriptedTurn::RateLimit {
+                message: "429 quota exhausted on worker_high again".into(),
+            },
+        ],
+    );
+    let fallback_sonnet = ScriptedBackend::new(
+        "fallback_sonnet",
+        vec![ScriptedTurn::Reply {
+            text: "Handled by fallback_sonnet cleanly.".into(),
+            tool_calls: 1,
+            stop_reason: StopReason::EndTurn,
+            write_file: None,
+        }],
+    );
+    let telegram_only = ScriptedBackend::new("telegram_only", vec![]);
+
+    let mut backends: HashMap<String, Arc<dyn AgentBackend>> = HashMap::new();
+    backends.insert("chat_low".into(), chat_low.clone());
+    backends.insert("worker_high".into(), worker_high.clone());
+    backends.insert("fallback_sonnet".into(), fallback_sonnet.clone());
+    backends.insert("telegram_only".into(), telegram_only.clone());
+
+    let jobs = Arc::new(JobManager::new(db.clone(), 2));
+    let runner = ProfileRunner::new_with_jobs(
+        "dev".into(),
+        cfg.raw.profiles["dev"].clone(),
+        Arc::clone(&cfg),
+        db.clone(),
+        Arc::new(backends),
+        Some(Arc::clone(&tg.client)),
+        Arc::clone(&jobs),
+    );
+
+    // 1. Direct JobManager::submit rejects backend_override that does not allow origin "delegate".
+    let err = jobs
+        .submit(DelegateRequest {
+            profile_name: "dev".into(),
+            prompt: "Should be rejected".into(),
+            attachments: vec![],
+            chat_id: 123456789,
+            thread_id: None,
+            workspace: None,
+            backend_override: Some("telegram_only".into()),
+            notify: false,
+            origin: "delegate".into(),
+            verify_cmd: None,
+            done_when: None,
+            max_nudges: None,
+            retry_of: None,
+        })
+        .await
+        .expect_err("JobManager::submit must reject backend not allowing origin delegate");
+    assert!(
+        err.to_string()
+            .contains("backend \"telegram_only\" does not allow origin \"delegate\""),
+        "unexpected submit error: {err}"
+    );
+
+    // 2. HTTP POST /delegate fails fast with HTTP 403 when backend_override disallows "delegate".
+    let mut runners = HashMap::new();
+    runners.insert("dev".to_string(), Arc::clone(&runner));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let host_str = format!("127.0.0.1:{}", addr.port());
+    let app = build_router(
+        HttpState {
+            config: Arc::clone(&cfg),
+            db: db.clone(),
+            runners: Arc::new(runners),
+            scoped_tokens: vec![(
+                HttpTokenConfig {
+                    name: "local".into(),
+                    token_env: "LOCAL_TOK".into(),
+                    profiles: vec!["dev".into()],
+                    targets: vec!["delegate".into()],
+                    allow_quiet_hours_override: false,
+                    side_effectful: false,
+                },
+                "secret-delegate-token".into(),
+            )],
+            allowed_hosts: vec![host_str.clone()],
+        },
+        65_536,
+    );
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{host_str}/delegate"))
+        .header("Authorization", "Bearer secret-delegate-token")
+        .json(&json!({
+            "profile": "dev",
+            "prompt": "Try telegram_only backend",
+            "backend": "telegram_only"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+    let body_json: Value = resp.json().await.unwrap();
+    assert!(
+        body_json["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("backend \"telegram_only\" does not allow origin \"delegate\""),
+        "unexpected HTTP error detail: {body_json}"
+    );
+    srv.abort();
+
+    // 3. Explicit backend_override sets allow_failover = false -> never silently substitutes fallback_sonnet or chat_low!
+    let acc_override = jobs
+        .submit(DelegateRequest {
+            profile_name: "dev".into(),
+            prompt: "Must run strictly on worker_high".into(),
+            attachments: vec![],
+            chat_id: 123456789,
+            thread_id: None,
+            workspace: None,
+            backend_override: Some("worker_high".into()),
+            notify: false,
+            origin: "delegate".into(),
+            verify_cmd: None,
+            done_when: None,
+            max_nudges: Some(0),
+            retry_of: None,
+        })
+        .await
+        .unwrap();
+    let row_override = wait_job_terminal(&db, &acc_override.job_id, Duration::from_secs(8)).await;
+    assert_eq!(row_override.status, "failed");
+    assert_eq!(row_override.backend_id, "worker_high");
+    assert_eq!(
+        fallback_sonnet.recorded_prompts().await.len(),
+        0,
+        "explicit backend_override must never fail over to fallback_sonnet"
+    );
+    assert_eq!(
+        chat_low.recorded_prompts().await.len(),
+        0,
+        "explicit backend_override must never fail over to chat_low"
+    );
+
+    // 4. Default worker job (no backend_override) with worker_high in cooldown/rate-limited fails over to
+    //    fallback_sonnet (NOT lightweight chat_low) AND persists `fallback_sonnet` into background_jobs.backend_id!
+    let acc_default = jobs
+        .submit(DelegateRequest {
+            profile_name: "dev".into(),
+            prompt: "Default worker job with failover".into(),
+            attachments: vec![],
+            chat_id: 123456789,
+            thread_id: None,
+            workspace: None,
+            backend_override: None,
+            notify: false,
+            origin: "delegate".into(),
+            verify_cmd: None,
+            done_when: None,
+            max_nudges: Some(0),
+            retry_of: None,
+        })
+        .await
+        .unwrap();
+    let row_default = wait_job_terminal(&db, &acc_default.job_id, Duration::from_secs(8)).await;
+    assert_eq!(row_default.status, "completed");
+    assert_eq!(
+        row_default.backend_id, "fallback_sonnet",
+        "used_backend from failover must be persisted to background_jobs.backend_id"
+    );
+    assert_eq!(
+        fallback_sonnet.recorded_prompts().await.len(),
+        1,
+        "worker failover must route to fallback_sonnet ahead of primary chat_low"
+    );
+    assert_eq!(
+        chat_low.recorded_prompts().await.len(),
+        0,
+        "worker failover must not downgrade onto lightweight primary_backend chat_low"
+    );
 
     tg.handle.abort();
 }

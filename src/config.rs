@@ -396,6 +396,25 @@ impl BackendConfig {
                 name.eq_ignore_ascii_case("agy") || name.eq_ignore_ascii_case("agy.exe")
             })
     }
+
+    /// Returns `true` when `allowed_origins` permits the given logical turn `origin`.
+    ///
+    /// - `"delegate"` is permitted by `"delegate"` or `"trigger"`.
+    /// - `"memory_flush"` and `"self_review"` are permitted by `"telegram"`, `"trigger"`, or exact match.
+    /// - All other origins require an exact entry in `allowed_origins`.
+    pub fn allows_origin(&self, origin: &str) -> bool {
+        if origin == "delegate" {
+            self.allowed_origins
+                .iter()
+                .any(|o| o == "delegate" || o == "trigger")
+        } else if origin == "memory_flush" || origin == "self_review" {
+            self.allowed_origins
+                .iter()
+                .any(|o| o == "telegram" || o == "trigger" || o == origin)
+        } else {
+            self.allowed_origins.iter().any(|o| o == origin)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]

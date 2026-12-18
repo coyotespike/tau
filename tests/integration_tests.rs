@@ -103,7 +103,12 @@ fn config_mac_example_parses_and_validates() {
     let resolved = ResolvedConfig::load(&path).expect("config.mac.example.toml must validate");
     assert_eq!(resolved.raw.hub.name, "mac-hub");
     assert!(resolved.allowed_users.contains(&123456789));
-    let agy = resolved.raw.backends.get("agy_neon_high");
+    let agy = resolved.raw.backends.get("agy_neon_low");
+    assert_eq!(resolved.raw.profiles["antigravity"].primary_backend, "agy_neon_low");
+    assert_eq!(
+        resolved.raw.profiles["antigravity"].worker_backend.as_deref(),
+        Some("agy_neon_high")
+    );
     assert_eq!(
         resolved.raw.profiles["antigravity"].effective_agy_permission_mode(agy),
         Some(tau::config::AgyPermissionMode::Orchestrator)
@@ -119,8 +124,14 @@ fn config_pi_example_parses_and_validates() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config.pi.example.toml");
     let resolved = ResolvedConfig::load(&path).expect("config.pi.example.toml must validate");
     assert_eq!(resolved.raw.hub.name, "pi5-hub");
-    let chief_backend = resolved.raw.backends.get("agy_neon_high");
-    let gmail_backend = resolved.raw.backends.get("agy_hydrogen_low");
+    let chief_backend = resolved.raw.backends.get("agy_neon_low");
+    let gmail_backend = resolved.raw.backends.get("agy_neon_low");
+    assert_eq!(resolved.raw.profiles["chief"].primary_backend, "agy_neon_low");
+    assert_eq!(
+        resolved.raw.profiles["chief"].worker_backend.as_deref(),
+        Some("agy_neon_high")
+    );
+    assert_eq!(resolved.raw.profiles["gmail"].primary_backend, "agy_neon_low");
     assert_eq!(
         resolved.raw.profiles["chief"].effective_agy_permission_mode(chief_backend),
         Some(tau::config::AgyPermissionMode::Orchestrator)
@@ -760,7 +771,12 @@ fn init_scaffolds_valid_config_secrets_and_workspace() {
     assert!(ws_path.join("AGENTS.md").exists());
     assert!(ws_path.join("GEMINI.md").exists());
     assert!(ws_path.join("CLAUDE.md").exists());
-    if summary.primary_backend == "agy_default" {
+    if summary.primary_backend == "agy_neon_low" {
+        let resolved_init = ResolvedConfig::load(&summary.config_path).unwrap();
+        assert_eq!(
+            resolved_init.raw.profiles["default"].worker_backend.as_deref(),
+            Some("agy_neon_high")
+        );
         let orch_settings =
             gemini_dir.join("antigravity-cli/tau-default-orchestrator/settings.json");
         let worker_settings = gemini_dir.join("antigravity-cli/tau-default-worker/settings.json");

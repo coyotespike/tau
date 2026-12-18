@@ -80,21 +80,39 @@ allow_quiet_hours_override = false
 
 # --- Backends ---
 
+[backends.agy_neon_low]
+kind = "acp"
+command = "~/.local/bin/agy"
+args = ["acp", "--stdio", "--sandbox"]
+# Fast default orchestrator / main-chat backend (applied via ACP `session/set_config_option`)
+acp_model = "gemini-4-neon"
+acp_thought_level = "low"
+acp_mode = "default" # default | accept-edits | auto | plan
+cooldown_secs_on_rate_limit = 1800
+allowed_origins = ["telegram", "trigger"]
+[backends.agy_neon_low.env]
+PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+LANG = "en_US.UTF-8"
+[backends.agy_neon_low.permissions]
+# Synced to ~/.gemini/antigravity-cli/<cli_dir_name>/settings.json (never touches personal settings.json)
+mode = "managed" # managed | trusted | locked | orchestrator
+auto_add_state_dir = true
+seed_tau_commands = true
+
 [backends.agy_neon_high]
 kind = "acp"
 command = "~/.local/bin/agy"
 args = ["acp", "--stdio", "--sandbox"]
-# Applied via verified ACP `session/set_config_option`
+# Deep-reasoning worker backend for `/bg`, `tau delegate`, and Kanban cards
 acp_model = "gemini-4-neon"
 acp_thought_level = "high"
 acp_mode = "default" # default | accept-edits | auto | plan
 cooldown_secs_on_rate_limit = 1800
-allowed_origins = ["telegram", "trigger", "kanban"]
+allowed_origins = ["telegram", "trigger", "delegate", "kanban"]
 [backends.agy_neon_high.env]
 PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 LANG = "en_US.UTF-8"
 [backends.agy_neon_high.permissions]
-# Synced to ~/.gemini/antigravity-cli/<cli_dir_name>/settings.json (never touches personal settings.json)
 mode = "managed" # managed | trusted | locked | orchestrator
 auto_add_state_dir = true
 seed_tau_commands = true
@@ -152,8 +170,8 @@ LANG = "en_US.UTF-8"
 enabled = true
 workspace = "~/tau-workspaces/antigravity"
 allowed_workspace_roots = ["~/tau-workspaces", "~/Projects"]
-primary_backend = "agy_neon_high"
-# worker_backend = "agy_neon_high"         # optional separate backend for /bg & `tau delegate` workers
+primary_backend = "agy_neon_low"
+worker_backend = "agy_neon_high"           # deep-reasoning backend for /bg & `tau delegate` workers
 # solveit_backend = "agy_claude_sonnet"   # optional backend for `tau solveit` / `/solveit` (default: first "*sonnet*" backend)
 fallback_backends = ["agy_claude_sonnet", "claude_pro"]
 idle_reset_minutes = 0
@@ -208,8 +226,8 @@ use_draft_streaming = false
 enabled = false
 workspace = "~/tau-workspaces/advisor"
 allowed_workspace_roots = ["~/tau-workspaces/advisor"]
-primary_backend = "agy_neon_high"
-# worker_backend = "agy_neon_high"         # optional separate backend for /bg & `tau delegate` workers
+primary_backend = "agy_neon_low"
+worker_backend = "agy_neon_high"           # deep-reasoning backend for /bg & `tau delegate` workers
 # solveit_backend = "agy_claude_sonnet"   # optional backend for `tau solveit` / `/solveit` (default: first "*sonnet*" backend)
 fallback_backends = ["agy_claude_sonnet", "claude_pro"]
 idle_reset_minutes = 60

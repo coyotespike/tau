@@ -263,12 +263,23 @@ pub struct SkillFileChange {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleProposalEdit {
+    /// Replace an exact verbatim snippet in the target file with replacement text.
+    Replace { find: String, replace: String },
+    /// Insert clean rule content under a specific Markdown heading (e.g. `## Style & Guardrails`).
+    AppendToSection { section: String, content: String },
+    /// Append clean rule content to the target file (before any managed block).
+    Append { content: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedRuleProposal {
     pub rel_path: String,
     pub target_file: String,
     pub rationale: String,
     pub proposed_content: String,
     pub diff_preview: String,
+    pub edit: RuleProposalEdit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -458,15 +469,19 @@ fn format_learning_badge(
     }
 }
 
-/// Parse a `.tau-proposals/<id>.md` file into target, rationale, proposed content, and preview.
+/// Parse a `.tau-proposals/<id>.md` file into target, rationale, proposed content, edit, and preview.
 pub fn parse_rule_proposal(rel_path: &str, content: &str) -> ParsedRuleProposal {
     let mut target_file = "AGENTS.md".to_string();
     let mut rationale = String::new();
+    let mut section_hint: Option<String> = None;
     let mut body = content.trim().to_string();
 
-    // Support optional YAML frontmatter (`target:`, `rationale:`)
+    // Support optional YAML frontmatter (`target:`, `rationale:`, `section:`)
     let trimmed = content.trim_start_matches('\u{feff}');
-    if let Some(rest) = trimmed.strip_prefix("---\n").or_else(|| trimmed.strip_prefix("---\r\n")) {
+    if let Some(rest) = trimmed
+        .strip_prefix("---\n")
+        .or_else(|| trimmed.strip_prefix("---\r\n"))
+    {
         if let Some(end_idx) = rest.find("\n---") {
             let fm = &rest[..end_idx];
             let after_fm = rest[end_idx + 4..]
@@ -479,6 +494,7 @@ pub fn parse_rule_proposal(rel_path: &str, content: &str) -> ParsedRuleProposal 
                     match key.as_str() {
                         "target" | "target_file" if !val.is_empty() => target_file = val,
                         "rationale" | "reason" if !val.is_empty() => rationale = val,
+                        "section" | "heading" if !val.is_empty() => section_hint = Some(val),
                         _ => {}
                     }
                 }
@@ -487,38 +503,78 @@ pub fn parse_rule_proposal(rel_path: &str, content: &str) -> ParsedRuleProposal 
         }
     }
 
-    // Also inspect top-level key/value lines or sections if rationale/target still default
-    let mut proposed_lines = Vec::new();
-    let mut in_rationale_section = false;
-    let mut in_proposed_section = false;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ActiveSection {
+        None,
+        Rationale,
+        Proposed,
+        Find,
+        Replace,
+    }
+
+    // Inspect top-level key/value lines and structured sections (`## Find` / `## Replace`,
+    // `## Rationale`, `## Proposed`, etc.)
+    let mut active = ActiveSection::None;
     let mut saw_proposed_section = false;
+    let mut saw_find_section = false;
+    let mut saw_replace_section = false;
     let mut rationale_section_lines = Vec::new();
+    let mut proposed_lines = Vec::new();
+    let mut find_lines = Vec::new();
+    let mut replace_lines = Vec::new();
+    let mut loose_body_lines = Vec::new();
 
     for line in body.lines() {
         let t = line.trim();
         let lower = t.to_ascii_lowercase();
-        if let Some(rest) = lower.strip_prefix("target:") {
-            let raw = line.split_once(':').map(|(_, v)| v.trim()).unwrap_or(rest);
-            let clean = unquote_yaml_scalar(raw);
-            if !clean.is_empty() {
-                target_file = clean;
-            }
-            continue;
-        }
-        if lower.starts_with("rationale:") {
-            if let Some((_, v)) = line.split_once(':') {
-                let clean = unquote_yaml_scalar(v.trim());
-                if !clean.is_empty() && rationale.is_empty() {
-                    rationale = clean;
+        if active == ActiveSection::None {
+            if let Some(rest) = lower.strip_prefix("target:") {
+                let raw = line.split_once(':').map(|(_, v)| v.trim()).unwrap_or(rest);
+                let clean = unquote_yaml_scalar(raw);
+                if !clean.is_empty() {
+                    target_file = clean;
                 }
+                continue;
             }
-            continue;
+            if lower.starts_with("rationale:") {
+                if let Some((_, v)) = line.split_once(':') {
+                    let clean = unquote_yaml_scalar(v.trim());
+                    if !clean.is_empty() && rationale.is_empty() {
+                        rationale = clean;
+                    }
+                }
+                continue;
+            }
+            if lower.starts_with("section:") || lower.starts_with("heading:") {
+                if let Some((_, v)) = line.split_once(':') {
+                    let clean = unquote_yaml_scalar(v.trim());
+                    if !clean.is_empty() && section_hint.is_none() {
+                        section_hint = Some(clean);
+                    }
+                }
+                continue;
+            }
         }
         if t.starts_with("## ") || t.starts_with("### ") {
             let heading = t.trim_start_matches('#').trim().to_ascii_lowercase();
             if heading.contains("rationale") || heading.contains("why") {
-                in_rationale_section = true;
-                in_proposed_section = false;
+                active = ActiveSection::Rationale;
+                continue;
+            }
+            if matches!(
+                heading.as_str(),
+                "find" | "old" | "before" | "target" | "current" | "existing" | "search"
+            ) {
+                active = ActiveSection::Find;
+                saw_find_section = true;
+                continue;
+            }
+            if matches!(
+                heading.as_str(),
+                "replace" | "replacement" | "new" | "after" | "with"
+            ) {
+                active = ActiveSection::Replace;
+                saw_replace_section = true;
                 continue;
             }
             if heading.contains("proposed")
@@ -527,19 +583,24 @@ pub fn parse_rule_proposal(rel_path: &str, content: &str) -> ParsedRuleProposal 
                 || heading.contains("diff")
                 || heading.contains("change")
             {
-                in_rationale_section = false;
-                in_proposed_section = true;
+                active = ActiveSection::Proposed;
                 saw_proposed_section = true;
                 continue;
             }
-            in_rationale_section = false;
-        }
-        if in_rationale_section {
-            if !t.is_empty() {
-                rationale_section_lines.push(t.to_string());
+            if active == ActiveSection::Rationale {
+                active = ActiveSection::None;
             }
-        } else if in_proposed_section {
-            proposed_lines.push(line.to_string());
+        }
+        match active {
+            ActiveSection::Rationale => {
+                if !t.is_empty() {
+                    rationale_section_lines.push(t.to_string());
+                }
+            }
+            ActiveSection::Find => find_lines.push(line.to_string()),
+            ActiveSection::Replace => replace_lines.push(line.to_string()),
+            ActiveSection::Proposed => proposed_lines.push(line.to_string()),
+            ActiveSection::None => loose_body_lines.push(line.to_string()),
         }
     }
 
@@ -547,10 +608,52 @@ pub fn parse_rule_proposal(rel_path: &str, content: &str) -> ParsedRuleProposal 
         rationale = rationale_section_lines.join(" ");
     }
 
-    let proposed_content = if saw_proposed_section {
-        strip_outer_code_fence(&proposed_lines.join("\n")).trim().to_string()
+    let (edit, proposed_content, diff_preview) = if saw_find_section && saw_replace_section {
+        let find = strip_outer_code_fence(&find_lines.join("\n"))
+            .trim()
+            .to_string();
+        let replace = strip_outer_code_fence(&replace_lines.join("\n"))
+            .trim()
+            .to_string();
+        let preview = build_replace_diff_preview(&find, &replace, 600);
+        (
+            RuleProposalEdit::Replace {
+                find,
+                replace: replace.clone(),
+            },
+            replace,
+            preview,
+        )
     } else {
-        strip_outer_code_fence(&body).trim().to_string()
+        let raw_content = if saw_proposed_section {
+            proposed_lines.join("\n")
+        } else {
+            loose_body_lines.join("\n")
+        };
+        if let Some((find, replace)) = parse_unified_diff_replacement(&raw_content) {
+            let preview = build_replace_diff_preview(&find, &replace, 600);
+            (
+                RuleProposalEdit::Replace {
+                    find,
+                    replace: replace.clone(),
+                },
+                replace,
+                preview,
+            )
+        } else {
+            let clean = strip_outer_code_fence(&raw_content).trim().to_string();
+            let preview = build_proposal_diff_preview(&clean, 600);
+            let edit = match section_hint {
+                Some(section) => RuleProposalEdit::AppendToSection {
+                    section,
+                    content: clean.clone(),
+                },
+                None => RuleProposalEdit::Append {
+                    content: clean.clone(),
+                },
+            };
+            (edit, clean, preview)
+        }
     };
 
     if rationale.is_empty() {
@@ -562,7 +665,6 @@ pub fn parse_rule_proposal(rel_path: &str, content: &str) -> ParsedRuleProposal 
     }
 
     let sanitized_target = sanitize_target_file(&target_file);
-    let diff_preview = build_proposal_diff_preview(&proposed_content, 600);
 
     ParsedRuleProposal {
         rel_path: rel_path.to_string(),
@@ -570,6 +672,7 @@ pub fn parse_rule_proposal(rel_path: &str, content: &str) -> ParsedRuleProposal 
         rationale: truncate_chars(&rationale, 240),
         proposed_content,
         diff_preview,
+        edit,
     }
 }
 
@@ -615,7 +718,9 @@ pub fn format_rule_proposal_card_html(row: &PendingRuleProposalRow) -> String {
 }
 
 /// Apply an approved rule proposal cleanly to `<workspace>/<target_file>`.
-/// Strictly confines writes inside `workspace` and rejects traversal paths.
+/// Strictly confines writes inside `workspace`, rejects traversal paths and raw meta-instruction
+/// prose (e.g. "Replace the first bullet..."), supports structured exact replacement and
+/// section-scoped updates, and performs idempotent duplicate detection.
 pub fn apply_rule_proposal_to_workspace(
     workspace: &Path,
     target_file: &str,
@@ -628,7 +733,7 @@ pub fn apply_rule_proposal_to_workspace(
         bail!("invalid rule proposal target path '{target_file}'");
     }
 
-    let addition = {
+    let edit = {
         let p = Path::new(proposal_path);
         let full_prop = if p.is_absolute() {
             p.to_path_buf()
@@ -638,36 +743,406 @@ pub fn apply_rule_proposal_to_workspace(
         if let Ok(raw) = std::fs::read_to_string(&full_prop) {
             let parsed = parse_rule_proposal(proposal_path, &raw);
             if !parsed.proposed_content.trim().is_empty() {
-                parsed.proposed_content
+                parsed.edit
             } else {
-                strip_diff_prefixes(fallback_diff_preview)
+                parse_fallback_diff_preview_edit(fallback_diff_preview)
             }
         } else {
-            strip_diff_prefixes(fallback_diff_preview)
+            parse_fallback_diff_preview_edit(fallback_diff_preview)
         }
     };
 
-    let addition = addition.trim();
-    if addition.is_empty() {
-        bail!("rule proposal has empty content");
-    }
+    let existing = std::fs::read_to_string(&target_path).unwrap_or_default();
+    let updated = apply_rule_edit_to_text(&existing, &clean_target, &edit)?;
 
-    let mut existing = std::fs::read_to_string(&target_path).unwrap_or_default();
-    if !existing.is_empty() && !existing.ends_with('\n') {
-        existing.push('\n');
+    if updated == existing && target_path.is_file() {
+        return Ok(target_path);
     }
-    if !existing.is_empty() {
-        existing.push('\n');
-    }
-    existing.push_str(addition);
-    existing.push('\n');
 
     if let Some(parent) = target_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&target_path, existing)
+    std::fs::write(&target_path, updated)
         .with_context(|| format!("failed updating {}", target_path.display()))?;
     Ok(target_path)
+}
+
+fn parse_fallback_diff_preview_edit(preview: &str) -> RuleProposalEdit {
+    if let Some((find, replace)) = parse_unified_diff_replacement(preview) {
+        RuleProposalEdit::Replace { find, replace }
+    } else {
+        RuleProposalEdit::Append {
+            content: strip_diff_prefixes(preview).trim().to_string(),
+        }
+    }
+}
+
+fn apply_rule_edit_to_text(
+    existing: &str,
+    target_label: &str,
+    edit: &RuleProposalEdit,
+) -> Result<String> {
+    match edit {
+        RuleProposalEdit::Replace { find, replace } => {
+            let find = find.trim();
+            let replace = replace.trim();
+            if find.is_empty() || replace.is_empty() {
+                bail!("rule proposal replacement requires non-empty Find and Replace sections");
+            }
+            if let Some(meta_line) = detect_meta_instruction_line(replace) {
+                bail!(
+                    "rule proposal contains meta-instruction prose ({meta_line:?}) instead of directly applicable rule text"
+                );
+            }
+            if let Some(pos) = existing.find(find) {
+                let mut out = String::with_capacity(existing.len() + replace.len());
+                out.push_str(&existing[..pos]);
+                out.push_str(replace);
+                out.push_str(&existing[pos + find.len()..]);
+                return Ok(out);
+            }
+            if let Some((start, end)) = find_trimmed_line_span(existing, find) {
+                let mut out = String::with_capacity(existing.len() + replace.len());
+                out.push_str(&existing[..start]);
+                out.push_str(replace);
+                out.push_str(&existing[end..]);
+                return Ok(out);
+            }
+            if contains_normalized_block(existing, replace) {
+                return Ok(existing.to_string());
+            }
+            bail!(
+                "rule proposal Find snippet not found in '{target_label}'; refusing to append verbatim"
+            );
+        }
+        RuleProposalEdit::AppendToSection { section, content } => {
+            let content = content.trim();
+            if content.is_empty() {
+                bail!("rule proposal has empty content");
+            }
+            if let Some(meta_line) = detect_meta_instruction_line(content) {
+                bail!(
+                    "rule proposal contains meta-instruction prose ({meta_line:?}); use `## Find` / `## Replace` or plain rule lines"
+                );
+            }
+            if contains_normalized_block(existing, content) {
+                return Ok(existing.to_string());
+            }
+            Ok(insert_into_markdown_section(existing, section, content))
+        }
+        RuleProposalEdit::Append { content } => {
+            let content = content.trim();
+            if content.is_empty() {
+                bail!("rule proposal has empty content");
+            }
+            if let Some(meta_line) = detect_meta_instruction_line(content) {
+                bail!(
+                    "rule proposal contains meta-instruction prose ({meta_line:?}); use `## Find` / `## Replace` or `section:` with plain rule lines"
+                );
+            }
+            if contains_normalized_block(existing, content) {
+                return Ok(existing.to_string());
+            }
+            Ok(append_before_managed_block(existing, content))
+        }
+    }
+}
+
+/// Detect natural-language edit meta-instructions (e.g. "Replace the first bullet under
+/// `## Style & Guardrails` with:") so `apply_rule_proposal_to_workspace` never appends them
+/// verbatim into `AGENTS.md`.
+fn detect_meta_instruction_line(content: &str) -> Option<&str> {
+    for line in content.lines() {
+        let t = line.trim();
+        if t.is_empty()
+            || t.starts_with("- ")
+            || t.starts_with("* ")
+            || t.starts_with("+ ")
+            || t.starts_with('#')
+            || t.starts_with('>')
+            || starts_with_numbered_list(t)
+        {
+            continue;
+        }
+        let lower = t.to_ascii_lowercase();
+        let is_replace_meta = lower.starts_with("replace ")
+            && (lower.contains(" with")
+                || lower.contains(" bullet")
+                || lower.contains(" line")
+                || lower.contains(" section")
+                || lower.contains(" rule")
+                || lower.ends_with(':'));
+        let is_update_meta = (lower.starts_with("update ")
+            || lower.starts_with("change ")
+            || lower.starts_with("modify ")
+            || lower.starts_with("edit ")
+            || lower.starts_with("rewrite "))
+            && (lower.contains(" bullet")
+                || lower.contains(" line")
+                || lower.contains(" section")
+                || lower.contains(" under ")
+                || lower.ends_with(':'));
+        let is_delete_meta = (lower.starts_with("remove ") || lower.starts_with("delete "))
+            && (lower.contains(" bullet")
+                || lower.contains(" line")
+                || lower.contains(" section")
+                || lower.contains(" under "));
+        let is_insert_meta = (lower.starts_with("insert ")
+            || lower.starts_with("add the following")
+            || lower.starts_with("append the following")
+            || lower.starts_with("add under ")
+            || lower.starts_with("append under ")
+            || lower.starts_with("in section ")
+            || lower.starts_with("under section "))
+            && (lower.contains(" under ")
+                || lower.contains(" section")
+                || lower.contains(" bullet")
+                || lower.contains(" to ")
+                || lower.ends_with(':'));
+        if is_replace_meta || is_update_meta || is_delete_meta || is_insert_meta {
+            return Some(t);
+        }
+    }
+    None
+}
+
+fn starts_with_numbered_list(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i > 0 && i + 1 < bytes.len() && matches!(bytes[i], b'.' | b')') && bytes[i + 1] == b' '
+}
+
+fn contains_normalized_block(existing: &str, candidate: &str) -> bool {
+    let cand_trimmed = candidate.trim();
+    if cand_trimmed.is_empty() {
+        return true;
+    }
+    if existing.contains(cand_trimmed) {
+        return true;
+    }
+    let existing_lines: HashSet<String> = existing
+        .lines()
+        .map(collapse_whitespace)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let cand_lines: Vec<String> = cand_trimmed
+        .lines()
+        .map(collapse_whitespace)
+        .filter(|l| !l.is_empty())
+        .collect();
+    !cand_lines.is_empty() && cand_lines.iter().all(|l| existing_lines.contains(l))
+}
+
+fn find_trimmed_line_span(existing: &str, needle: &str) -> Option<(usize, usize)> {
+    let needle_lines: Vec<&str> = needle.lines().map(str::trim_end).collect();
+    if needle_lines.is_empty() {
+        return None;
+    }
+    let mut spans: Vec<(usize, usize, &str)> = Vec::new();
+    let mut offset = 0usize;
+    for chunk in existing.split_inclusive('\n') {
+        let stripped = chunk.trim_end_matches(['\r', '\n']);
+        spans.push((offset, offset + stripped.len(), stripped.trim_end()));
+        offset += chunk.len();
+    }
+    if offset < existing.len() {
+        let rest = &existing[offset..];
+        spans.push((offset, existing.len(), rest.trim_end()));
+    }
+    if needle_lines.len() > spans.len() {
+        return None;
+    }
+    for start_idx in 0..=spans.len() - needle_lines.len() {
+        let matched = needle_lines
+            .iter()
+            .enumerate()
+            .all(|(i, nl)| spans[start_idx + i].2 == *nl);
+        if matched {
+            let byte_start = spans[start_idx].0;
+            let byte_end = spans[start_idx + needle_lines.len() - 1].1;
+            return Some((byte_start, byte_end));
+        }
+    }
+    None
+}
+
+fn split_user_and_managed_block(existing: &str) -> (&str, &str) {
+    let mut offset = 0usize;
+    for chunk in existing.split_inclusive('\n') {
+        let trimmed = chunk.trim();
+        if trimmed.starts_with(crate::workspace_docs::MANAGED_START_PREFIX)
+            && trimmed.ends_with("-->")
+        {
+            return (&existing[..offset], &existing[offset..]);
+        }
+        offset += chunk.len();
+    }
+    (existing, "")
+}
+
+fn append_before_managed_block(existing: &str, addition: &str) -> String {
+    let (user_part, managed_part) = split_user_and_managed_block(existing);
+    let mut out = user_part.trim_end_matches(['\r', '\n']).to_string();
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str(addition.trim());
+    out.push('\n');
+    if !managed_part.is_empty() {
+        out.push('\n');
+        out.push_str(managed_part);
+    }
+    out
+}
+
+fn normalize_heading_text(raw: &str) -> String {
+    raw.trim()
+        .trim_matches('`')
+        .trim_start_matches('#')
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn markdown_heading_level(line: &str) -> Option<(usize, &str)> {
+    let trimmed = line.trim();
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if hashes == 0 || hashes > 6 {
+        return None;
+    }
+    let rest = trimmed[hashes..].strip_prefix(' ')?;
+    Some((hashes, rest.trim()))
+}
+
+fn insert_into_markdown_section(existing: &str, section: &str, addition: &str) -> String {
+    let target_norm = normalize_heading_text(section);
+    let (user_part, managed_part) = split_user_and_managed_block(existing);
+
+    let mut target_level: Option<usize> = None;
+    let mut insert_at: Option<usize> = None;
+    let mut offset = 0usize;
+
+    for chunk in user_part.split_inclusive('\n') {
+        if let Some((level, heading_text)) = markdown_heading_level(chunk) {
+            if let Some(t_lvl) = target_level {
+                if level <= t_lvl {
+                    insert_at = Some(offset);
+                    break;
+                }
+            } else if normalize_heading_text(heading_text) == target_norm {
+                target_level = Some(level);
+            }
+        }
+        offset += chunk.len();
+    }
+
+    let updated_user = if target_level.is_some() {
+        let idx = insert_at.unwrap_or(user_part.len());
+        let before = user_part[..idx].trim_end_matches(['\r', '\n']);
+        let after = user_part[idx..].trim_start_matches(['\r', '\n']);
+        let mut s = String::with_capacity(user_part.len() + addition.len() + 4);
+        s.push_str(before);
+        s.push('\n');
+        s.push_str(addition.trim());
+        s.push('\n');
+        if !after.is_empty() {
+            s.push('\n');
+            s.push_str(after);
+            if !after.ends_with('\n') {
+                s.push('\n');
+            }
+        }
+        s
+    } else {
+        let heading_line = {
+            let cleaned = section.trim().trim_matches('`').trim();
+            if cleaned.starts_with('#') {
+                cleaned.to_string()
+            } else {
+                format!("## {cleaned}")
+            }
+        };
+        let mut s = user_part.trim_end_matches(['\r', '\n']).to_string();
+        if !s.is_empty() {
+            s.push_str("\n\n");
+        }
+        s.push_str(&heading_line);
+        s.push('\n');
+        s.push_str(addition.trim());
+        s.push('\n');
+        s
+    };
+
+    if managed_part.is_empty() {
+        updated_user
+    } else {
+        let mut out = updated_user.trim_end_matches(['\r', '\n']).to_string();
+        out.push_str("\n\n");
+        out.push_str(managed_part);
+        out
+    }
+}
+
+/// Extract `(find, replace)` from a unified diff or `-` / `+` replacement preview block.
+/// Only triggers when BOTH `- ` removals and `+ ` additions are present (so plain Markdown
+/// bullet lists starting with `- ` are never misclassified as diffs).
+fn parse_unified_diff_replacement(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    let inner = strip_outer_code_fence(trimmed);
+    let mut find_lines = Vec::new();
+    let mut replace_lines = Vec::new();
+    let mut saw_minus = false;
+    let mut saw_plus = false;
+
+    for line in inner.lines() {
+        if line.starts_with("--- ") || line.starts_with("+++ ") || line.starts_with("@@ ") {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("- ") {
+            saw_minus = true;
+            find_lines.push(rest.to_string());
+        } else if let Some(rest) = line.strip_prefix("+ ") {
+            saw_plus = true;
+            replace_lines.push(rest.to_string());
+        } else if let Some(rest) = line.strip_prefix("  ") {
+            find_lines.push(rest.to_string());
+            replace_lines.push(rest.to_string());
+        } else if !line.trim().is_empty() {
+            return None;
+        }
+    }
+
+    if saw_minus && saw_plus {
+        let find = find_lines.join("\n").trim().to_string();
+        let replace = replace_lines.join("\n").trim().to_string();
+        if !find.is_empty() && !replace.is_empty() {
+            return Some((find, replace));
+        }
+    }
+    None
+}
+
+fn build_replace_diff_preview(find: &str, replace: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for line in find.lines() {
+        let prefixed = format!("- {line}\n");
+        if out.chars().count() + prefixed.chars().count() > max_chars {
+            out.push('…');
+            return out.trim_end().to_string();
+        }
+        out.push_str(&prefixed);
+    }
+    for line in replace.lines() {
+        let prefixed = format!("+ {line}\n");
+        if out.chars().count() + prefixed.chars().count() > max_chars {
+            out.push('…');
+            return out.trim_end().to_string();
+        }
+        out.push_str(&prefixed);
+    }
+    out.trim_end().to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -944,7 +1419,7 @@ pub fn build_self_review_prompt(input: &SelfReviewPromptInput<'_>) -> Result<Str
     );
     if input.protect_agents_md {
         prompt.push_str(&format!(
-            "4. Do not modify AGENTS.md directly. If an AGENTS.md instruction update is warranted, write a proposal file to .tau-proposals/{}.md with YAML frontmatter (`target: AGENTS.md` and `rationale: ...`) followed by the proposed rule.\n",
+            "4. Do not modify AGENTS.md directly. If an AGENTS.md instruction update is warranted, write a proposal file to .tau-proposals/{}.md with YAML frontmatter (`target: AGENTS.md`, `rationale: ...`, and optional `section: \"## Heading\"`). For a new rule, write only the exact Markdown bullet/rule lines to add (never write meta-instructions like \"Replace the first bullet...\"). To modify an existing rule, use exact `## Find` and `## Replace` sections containing verbatim lines from AGENTS.md.\n",
             input.review_id
         ));
     } else {
@@ -1494,4 +1969,218 @@ pub fn state_dir_from_db_path(state_db_path: &Path) -> Result<PathBuf> {
         .parent()
         .map(Path::to_path_buf)
         .ok_or_else(|| anyhow!("state_db path has no parent directory"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn apply_rule_proposal_rejects_meta_instruction_prose_and_leaves_file_untouched() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path();
+        let orig = "# Workspace Rules\n\n## Style & Guardrails\n- **Keep main chat responsive:** Delegate slow tasks.\n- Keep replies concise.\n";
+        std::fs::write(ws.join("AGENTS.md"), orig).unwrap();
+
+        let prop_dir = ws.join(".tau-proposals");
+        std::fs::create_dir_all(&prop_dir).unwrap();
+        let prop_rel = ".tau-proposals/rev-meta.md";
+        std::fs::write(
+            ws.join(prop_rel),
+            "---\ntarget: AGENTS.md\nrationale: Tighten delegate rule\n---\n\n\
+             Replace the first bullet under `## Style & Guardrails` with:\n\n\
+             - **Keep main chat responsive — delegate immediately:** Never run inline pre-checks.\n",
+        )
+        .unwrap();
+
+        let err = apply_rule_proposal_to_workspace(ws, "AGENTS.md", prop_rel, "")
+            .expect_err("must reject raw meta-instruction prose instead of appending verbatim");
+        assert!(
+            err.to_string().contains("meta-instruction prose"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("AGENTS.md")).unwrap(),
+            orig,
+            "AGENTS.md must remain untouched on rejected meta-instruction proposal"
+        );
+    }
+
+    #[test]
+    fn apply_rule_proposal_supports_structured_find_replace_and_is_idempotent() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path();
+        let orig = "# Workspace Rules\n\n## Style & Guardrails\n- **Keep main chat responsive:** Delegate slow tasks.\n- Keep replies concise.\n";
+        std::fs::write(ws.join("AGENTS.md"), orig).unwrap();
+
+        let prop_dir = ws.join(".tau-proposals");
+        std::fs::create_dir_all(&prop_dir).unwrap();
+        let prop_rel = ".tau-proposals/rev-replace.md";
+        let prop_text = "\
+---
+target: AGENTS.md
+rationale: Delegate immediately with zero inline pre-checks
+---
+
+## Find
+- **Keep main chat responsive:** Delegate slow tasks.
+
+## Replace
+- **Keep main chat responsive — delegate immediately:** Zero inline pre-checks.
+";
+        std::fs::write(ws.join(prop_rel), prop_text).unwrap();
+
+        let parsed = parse_rule_proposal(prop_rel, prop_text);
+        assert!(matches!(parsed.edit, RuleProposalEdit::Replace { .. }));
+        assert!(parsed.diff_preview.contains("- - **Keep main chat responsive:**"));
+        assert!(parsed
+            .diff_preview
+            .contains("+ - **Keep main chat responsive — delegate immediately:**"));
+
+        apply_rule_proposal_to_workspace(ws, "AGENTS.md", prop_rel, &parsed.diff_preview)
+            .expect("structured Find/Replace must apply cleanly");
+
+        let after_first = std::fs::read_to_string(ws.join("AGENTS.md")).unwrap();
+        assert!(!after_first.contains("Delegate slow tasks."));
+        assert_eq!(
+            after_first
+                .matches("Keep main chat responsive — delegate immediately")
+                .count(),
+            1
+        );
+        assert!(after_first.contains("- Keep replies concise."));
+
+        // Second application must be an idempotent no-op (no error, no duplicate).
+        apply_rule_proposal_to_workspace(ws, "AGENTS.md", prop_rel, &parsed.diff_preview)
+            .expect("re-applying already applied Replace must be idempotent");
+        let after_second = std::fs::read_to_string(ws.join("AGENTS.md")).unwrap();
+        assert_eq!(after_second, after_first);
+    }
+
+    #[test]
+    fn apply_rule_proposal_find_missing_refuses_to_append() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path();
+        let orig = "# Workspace Rules\n- Existing rule.\n";
+        std::fs::write(ws.join("AGENTS.md"), orig).unwrap();
+
+        let prop_dir = ws.join(".tau-proposals");
+        std::fs::create_dir_all(&prop_dir).unwrap();
+        let prop_rel = ".tau-proposals/rev-missing.md";
+        std::fs::write(
+            ws.join(prop_rel),
+            "---\ntarget: AGENTS.md\nrationale: Update nonexistent rule\n---\n\n\
+             ## Find\n- Nonexistent line.\n\n## Replace\n- New replacement line.\n",
+        )
+        .unwrap();
+
+        let err = apply_rule_proposal_to_workspace(ws, "AGENTS.md", prop_rel, "")
+            .expect_err("missing Find target must fail rather than blindly appending");
+        assert!(err.to_string().contains("not found"));
+        assert_eq!(
+            std::fs::read_to_string(ws.join("AGENTS.md")).unwrap(),
+            orig
+        );
+    }
+
+    #[test]
+    fn apply_rule_proposal_supports_section_insert_before_managed_block_and_deduplicates() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path();
+        let orig = "\
+# Workspace Rules
+
+## Style & Guardrails
+- Keep replies concise.
+
+## Other Notes
+- Something else.
+
+<!-- tau:managed:start v0.5.5 -->
+## tau Runtime Capabilities
+<!-- tau:managed:end -->
+";
+        std::fs::write(ws.join("AGENTS.md"), orig).unwrap();
+
+        let prop_dir = ws.join(".tau-proposals");
+        std::fs::create_dir_all(&prop_dir).unwrap();
+        let prop_rel = ".tau-proposals/rev-sec.md";
+        std::fs::write(
+            ws.join(prop_rel),
+            "---\ntarget: AGENTS.md\nrationale: Add verification rule\nsection: \"## Style & Guardrails\"\n---\n\n\
+             - Always verify builds with `cargo test --locked`.\n",
+        )
+        .unwrap();
+
+        apply_rule_proposal_to_workspace(ws, "AGENTS.md", prop_rel, "")
+            .expect("section-scoped insert must succeed");
+        let after_first = std::fs::read_to_string(ws.join("AGENTS.md")).unwrap();
+
+        let idx_style = after_first.find("## Style & Guardrails").unwrap();
+        let idx_new = after_first
+            .find("- Always verify builds with `cargo test --locked`.")
+            .unwrap();
+        let idx_other = after_first.find("## Other Notes").unwrap();
+        let idx_managed = after_first.find("<!-- tau:managed:start").unwrap();
+        assert!(idx_style < idx_new && idx_new < idx_other && idx_other < idx_managed);
+
+        // Re-applying must be idempotent (no duplicate)
+        apply_rule_proposal_to_workspace(ws, "AGENTS.md", prop_rel, "")
+            .expect("duplicate section insert must be idempotent");
+        let after_second = std::fs::read_to_string(ws.join("AGENTS.md")).unwrap();
+        assert_eq!(after_second, after_first);
+        assert_eq!(
+            after_second
+                .matches("Always verify builds with `cargo test --locked`.")
+                .count(),
+            1
+        );
+
+        // Plain append also inserts strictly before the managed block and deduplicates
+        let prop_append = ".tau-proposals/rev-append.md";
+        std::fs::write(
+            ws.join(prop_append),
+            "---\ntarget: AGENTS.md\nrationale: Add general note\n---\n\n- Keep diffs small.\n",
+        )
+        .unwrap();
+        apply_rule_proposal_to_workspace(ws, "AGENTS.md", prop_append, "")
+            .expect("plain append must succeed");
+        let after_append = std::fs::read_to_string(ws.join("AGENTS.md")).unwrap();
+        let idx_small = after_append.find("- Keep diffs small.").unwrap();
+        let idx_managed2 = after_append.find("<!-- tau:managed:start").unwrap();
+        assert!(idx_small < idx_managed2);
+
+        apply_rule_proposal_to_workspace(ws, "AGENTS.md", prop_append, "")
+            .expect("re-applying plain append must be idempotent");
+        assert_eq!(
+            std::fs::read_to_string(ws.join("AGENTS.md"))
+                .unwrap()
+                .matches("- Keep diffs small.")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn build_self_review_prompt_instructs_structured_proposals_and_passes_g1_lint() {
+        let prompt = build_self_review_prompt(&SelfReviewPromptInput {
+            review_id: "rev-struct01",
+            trigger_kind: "manual",
+            today_ymd: "2026-12-18",
+            focus: None,
+            consolidate: false,
+            protect_agents_md: true,
+            recent_turns: &[],
+            recent_jobs: &[],
+            existing_skills: &[],
+        })
+        .expect("build_self_review_prompt must pass G1 lint");
+
+        assert!(prompt.contains(".tau-proposals/rev-struct01.md"));
+        assert!(prompt.contains("## Find"));
+        assert!(prompt.contains("## Replace"));
+        assert!(prompt.contains("section:"));
+        assert!(prompt.contains("never write meta-instructions"));
+    }
 }

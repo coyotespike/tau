@@ -96,7 +96,7 @@ acp_model = "gemini-4-neon"
 acp_thought_level = "high"
 acp_mode = "auto"
 cooldown_secs_on_rate_limit = 1800
-allowed_origins = ["telegram", "trigger", "kanban"]
+allowed_origins = ["telegram", "trigger", "delegate", "kanban"]
 [backends.agy_neon_high.env]
 PATH = "/home/tau/.local/bin:/home/tau/.npm-global/bin:/usr/local/bin:/usr/bin:/bin"
 LANG = "en_US.UTF-8"
@@ -105,18 +105,22 @@ mode = "managed"
 auto_add_state_dir = true
 seed_tau_commands = true
 
-[backends.agy_hydrogen_low]
+[backends.agy_neon_low]
 kind = "acp"
 command = "~/.local/bin/agy"
 args = ["acp", "--stdio", "--sandbox"]
-acp_model = "gemini-4-hydrogen"
+acp_model = "gemini-4-neon"
 acp_thought_level = "low"
 acp_mode = "default"
 cooldown_secs_on_rate_limit = 900
-allowed_origins = ["trigger"]
-[backends.agy_hydrogen_low.env]
-PATH = "/usr/local/bin:/usr/bin:/bin"
+allowed_origins = ["telegram", "trigger"]
+[backends.agy_neon_low.env]
+PATH = "/home/tau/.local/bin:/home/tau/.npm-global/bin:/usr/local/bin:/usr/bin:/bin"
 LANG = "en_US.UTF-8"
+[backends.agy_neon_low.permissions]
+mode = "managed"
+auto_add_state_dir = true
+seed_tau_commands = true
 
 # --- Profiles ---
 
@@ -124,9 +128,9 @@ LANG = "en_US.UTF-8"
 enabled = true
 workspace = "~/tau-workspaces/chief"
 allowed_workspace_roots = ["~/tau-workspaces/chief"]
-primary_backend = "agy_neon_high"
-# worker_backend = "agy_hydrogen_low"      # optional lighter backend for /bg & `tau delegate` workers
-# solveit_backend = "agy_hydrogen_low"    # optional backend for `tau solveit` / `/solveit` (default: first "*sonnet*" backend)
+primary_backend = "agy_neon_low"
+worker_backend = "agy_neon_high"           # deep-reasoning backend for /bg & `tau delegate` workers
+# solveit_backend = "agy_neon_high"       # optional backend for `tau solveit` / `/solveit` (default: first "*sonnet*" backend)
 fallback_backends = []
 idle_reset_minutes = 60
 turn_timeout_secs = 1800
@@ -150,7 +154,7 @@ flush_min_turns = 4
 
 [profiles.chief.self_review]
 enabled = true
-# backend = "agy_hydrogen_low"           # falls back to worker_backend -> primary_backend
+# backend = "agy_neon_high"              # falls back to worker_backend -> primary_backend
 memory_turn_interval = 10
 skill_tool_interval = 15
 review_on_complex_job = true
@@ -185,7 +189,7 @@ enabled = true
 run_as_user = "acp-untrusted"
 workspace = "/srv/tau-untrusted/gmail"
 allowed_workspace_roots = ["/srv/tau-untrusted/gmail"]
-primary_backend = "agy_hydrogen_low"
+primary_backend = "agy_neon_low"
 fallback_backends = []
 idle_reset_minutes = 15
 turn_timeout_secs = 300

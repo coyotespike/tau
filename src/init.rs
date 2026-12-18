@@ -104,27 +104,30 @@ pub fn run_init(opts: &InitOptions) -> Result<InitSummary> {
 
     let mut backends_toml = String::new();
     let mut configured_backends: Vec<String> = Vec::new();
+    let mut worker_backend: Option<String> = None;
 
-    // Always include `agy` backend if detected, OR as the default template if no CLI was detected yet.
+    // Always include `agy` backends if detected, OR as the default template if no CLI was detected yet.
+    // Default orchestrator / primary_backend is `agy_neon_low` (fast chat routing) paired with
+    // `agy_neon_high` as `worker_backend` (deep reasoning for delegated workers).
     if detected_agy.is_some() || (detected_claude.is_none() && detected_codex.is_none()) {
         let agy_cmd = detected_agy
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "~/.local/bin/agy".to_string());
         backends_toml.push_str(&format!(
-            r#"[backends.agy_default]
+            r#"[backends.agy_neon_low]
 kind = "acp"
 command = {agy_cmd:?}
 args = ["acp", "--stdio", "--sandbox"]
 acp_model = "gemini-4-neon"
-acp_thought_level = "high"
+acp_thought_level = "low"
 acp_mode = "default"
 cooldown_secs_on_rate_limit = 1800
 allowed_origins = ["telegram", "trigger"]
-[backends.agy_default.env]
+[backends.agy_neon_low.env]
 PATH = {child_path_env:?}
 LANG = "en_US.UTF-8"
-[backends.agy_default.permissions]
+[backends.agy_neon_low.permissions]
 # Managed isolated settings under ~/.gemini/antigravity-cli/tau-<profile>/settings.json
 # Personal ~/.gemini/antigravity-cli/settings.json is never modified.
 mode = "managed" # managed | trusted | locked | orchestrator
@@ -134,9 +137,28 @@ mode = "managed" # managed | trusted | locked | orchestrator
 auto_add_state_dir = true
 seed_tau_commands = true
 
+[backends.agy_neon_high]
+kind = "acp"
+command = {agy_cmd:?}
+args = ["acp", "--stdio", "--sandbox"]
+acp_model = "gemini-4-neon"
+acp_thought_level = "high"
+acp_mode = "default"
+cooldown_secs_on_rate_limit = 1800
+allowed_origins = ["telegram", "trigger", "delegate", "kanban"]
+[backends.agy_neon_high.env]
+PATH = {child_path_env:?}
+LANG = "en_US.UTF-8"
+[backends.agy_neon_high.permissions]
+mode = "managed"
+auto_add_state_dir = true
+seed_tau_commands = true
+
 "#
         ));
-        configured_backends.push("agy_default".to_string());
+        configured_backends.push("agy_neon_low".to_string());
+        configured_backends.push("agy_neon_high".to_string());
+        worker_backend = Some("agy_neon_high".to_string());
     }
 
     if let Some(ref claude_path) = detected_claude {
@@ -186,6 +208,13 @@ LANG = "en_US.UTF-8"
         .map(|b| format!("{b:?}"))
         .collect::<Vec<_>>()
         .join(", ");
+    let worker_backend_line = match worker_backend {
+        Some(ref wb) => format!("worker_backend = {wb:?}"),
+        None => format!(
+            "# worker_backend = {primary_backend:?}          # optional separate backend for /bg & `tau delegate` workers"
+        ),
+    };
+    let review_backend_comment = worker_backend.as_deref().unwrap_or(&primary_backend);
 
     let secrets_str = secrets_path.display().to_string();
     let workspace_str = workspace_dir.display().to_string();
@@ -268,8 +297,8 @@ enabled = true
 workspace = {workspace_str:?}
 allowed_workspace_roots = [{workspace_root_str:?}]
 primary_backend = {primary_backend:?}
-# worker_backend = "agy_default"          # optional separate backend for /bg & `tau delegate` workers
-# solveit_backend = "agy_default"         # optional backend for `tau solveit` / `/solveit` (default: first "*sonnet*" backend)
+{worker_backend_line}
+# solveit_backend = "agy_claude_sonnet"   # optional backend for `tau solveit` / `/solveit` (default: first "*sonnet*" backend)
 fallback_backends = [{fallback_toml}]
 idle_reset_minutes = 0
 turn_timeout_secs = 1800
@@ -290,7 +319,7 @@ worker_mode = "trusted"
 
 [profiles.default.self_review]
 enabled = true
-# backend = "agy_default"                # falls back to worker_backend -> primary_backend
+# backend = {review_backend_comment:?}                # falls back to worker_backend -> primary_backend
 memory_turn_interval = 10
 skill_tool_interval = 15
 review_on_complex_job = true
@@ -525,5 +554,34 @@ mod tests {
             Some(crate::config::AgyPermissionMode::Trusted),
             "tau init interactive default profile must default to worker_mode = trusted"
         );
+
+        let raw_cfg_text =
+            std::fs::read_to_string(tmp.path().join("config/tau/config.toml")).unwrap();
+        assert!(
+            !raw_cfg_text.contains("agy_hydrogen_low"),
+            "tau init must not emit deprecated agy_hydrogen_low default"
+        );
+        if resolved.raw.backends.contains_key("agy_neon_low") {
+            assert_eq!(
+                resolved.raw.profiles["default"].primary_backend,
+                "agy_neon_low"
+            );
+            assert_eq!(
+                resolved.raw.profiles["default"].worker_backend.as_deref(),
+                Some("agy_neon_high")
+            );
+            assert_eq!(
+                resolved.raw.backends["agy_neon_low"]
+                    .acp_thought_level
+                    .as_deref(),
+                Some("low")
+            );
+            assert_eq!(
+                resolved.raw.backends["agy_neon_high"]
+                    .acp_thought_level
+                    .as_deref(),
+                Some("high")
+            );
+        }
     }
 }

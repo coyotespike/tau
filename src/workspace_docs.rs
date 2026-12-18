@@ -300,15 +300,27 @@ pub fn render_managed_block_for_version(
                 "- **Locked mode:** Sandboxed, restricted execution; destructive shell, network, and credential paths are denied."
                     .to_string(),
             );
+            lines.push(
+                "- **Persistence:** Persist through soft obstacles within sandboxed permissions, verify outcomes objectively before reporting done, and stop early only for spend/destructive/ambiguous hard stops or exhausted approaches."
+                    .to_string(),
+            );
         }
         Some(AgyPermissionMode::Trusted) => {
+            let max_orch_retries = profile.persistence.effective_max_orchestrator_retries();
             lines.push(format!(
                 "- **Trusted mode:** Full execution permissions enabled for this profile. Offload long-running work with `tau delegate --profile {profile_name} --prompt \"...\"` and redirect active jobs via `tau job steer <id> --prompt \"...\"`."
             ));
+            lines.push(format!(
+                "- **Persistence:** Persist through soft obstacles with a distinct approach and objective verification before reporting done; if a delegated job fails, times out, returns empty, or stalls, immediately re-delegate with `--retry-of <job_id>` (up to {max_orch_retries} retries) instead of asking whether to retry. Ask the user ONLY for (1) real spend/payment, (2) destructive/irreversible actions outside scope, or (3) genuinely ambiguous intent."
+            ));
         }
         Some(AgyPermissionMode::Managed) | None => {
+            let max_orch_retries = profile.persistence.effective_max_orchestrator_retries();
             lines.push(format!(
                 "- **Managed mode:** Sandboxed execution with approval prompts for non-allowlisted actions. Offload multi-step work via `tau delegate --profile {profile_name} --prompt \"...\"` and steer with `tau job steer <id> --prompt \"...\"`."
+            ));
+            lines.push(format!(
+                "- **Persistence:** Persist through soft obstacles with a distinct approach and objective verification before reporting done; if a delegated job fails, times out, returns empty, or stalls, immediately re-delegate with `--retry-of <job_id>` (up to {max_orch_retries} retries) instead of asking whether to retry. Ask the user ONLY for (1) real spend/payment, (2) destructive/irreversible actions outside scope, or (3) genuinely ambiguous intent."
             ));
         }
     }
@@ -1256,10 +1268,38 @@ mode = "trusted"
             render_managed_block(&trusted_cfg, "main", &trusted_cfg.raw.profiles["main"]);
         assert!(trusted_block.contains("mode `trusted`"));
         assert!(trusted_block.contains("Trusted mode:"));
+        assert!(trusted_block.contains("**Persistence:**"));
+        assert!(trusted_block.contains("--retry-of <job_id>"));
         assert!(!trusted_block.contains("Orchestrator mode"));
         assert!(!trusted_block.contains("Kanban Board"));
         assert!(!trusted_block.contains("Peers ("));
         assert!(!trusted_block.contains("Browser / SolveIt"));
+
+        let managed_cfg = base_config(
+            &ws,
+            r#"
+[profiles.main.permissions]
+mode = "managed"
+"#,
+            "",
+        );
+        let managed_block =
+            render_managed_block(&managed_cfg, "main", &managed_cfg.raw.profiles["main"]);
+        assert!(managed_block.contains("Managed mode:"));
+        assert!(managed_block.contains("**Persistence:**"));
+
+        let locked_cfg = base_config(
+            &ws,
+            r#"
+[profiles.main.permissions]
+mode = "locked"
+"#,
+            "",
+        );
+        let locked_block =
+            render_managed_block(&locked_cfg, "main", &locked_cfg.raw.profiles["main"]);
+        assert!(locked_block.contains("Locked mode:"));
+        assert!(locked_block.contains("**Persistence:**"));
     }
 
     #[cfg(unix)]

@@ -687,6 +687,16 @@ async fn handle_delegate(
     };
 
     if let Some(ref bid) = payload.backend {
+        let Some(bcfg) = runner.config.raw.backends.get(bid) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(DelegateResponse {
+                    job_id: None,
+                    status: "bad_request".into(),
+                    detail: Some(format!("unknown backend '{bid}'")),
+                }),
+            );
+        };
         if !runner.backends.contains_key(bid) {
             return (
                 StatusCode::BAD_REQUEST,
@@ -694,6 +704,19 @@ async fn handle_delegate(
                     job_id: None,
                     status: "bad_request".into(),
                     detail: Some(format!("unknown backend '{bid}'")),
+                }),
+            );
+        }
+        if !bcfg.allows_origin("delegate") {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(DelegateResponse {
+                    job_id: None,
+                    status: "forbidden".into(),
+                    detail: Some(format!(
+                        "backend \"{bid}\" does not allow origin \"delegate\" (allowed_origins: {:?})",
+                        bcfg.allowed_origins
+                    )),
                 }),
             );
         }

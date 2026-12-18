@@ -322,7 +322,7 @@ pub fn build_worker_prompt(
             "try an alternative approach"
         };
         sections.push(format!(
-            "{WORKER_PREAMBLE_MARKER} You are an autonomous background worker — never ask the user for confirmation or whether to retry. \
+            "{WORKER_PREAMBLE_MARKER} Autonomous background task — never ask the user for confirmation or whether to retry. \
              Persist through soft obstacles: diagnose errors and {distinct_note}. \
              Verify outcomes objectively (exit code, tests, file/state/HTTP inspection) before reporting done; never fabricate verification output. \
              Stop early ONLY with an explicit tag at the end of your reply: \
@@ -348,6 +348,57 @@ pub fn build_worker_prompt(
     }
     sections.push(raw_prompt.to_string());
     sections.join("\n\n")
+}
+
+/// Build a G1-compliant continuation nudge when an automated `--verify` command fails.
+pub fn build_verify_failure_nudge(
+    verify_cmd: &str,
+    code_label: &str,
+    verify_out: &str,
+    nudges_used: u8,
+    max_nudges: u8,
+    require_distinct_approach: bool,
+    done_when: Option<&str>,
+) -> String {
+    let distinct_clause = if require_distinct_approach {
+        "Do not repeat the exact same fix; diagnose the root cause and try a genuinely distinct approach, then re-verify."
+    } else {
+        "Diagnose the root cause, fix it, and re-verify."
+    };
+    let done_clause = done_when
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|d| format!("\nDone when: {d}"))
+        .unwrap_or_default();
+    format!(
+        "Verification failed (`{verify_cmd}`, exit {code_label}) [nudge {nudges_used}/{max_nudges}].\n\
+         Output:\n{verify_out}{done_clause}\n\n\
+         {distinct_clause} If a real hard-stop boundary or dead end is reached, stop explicitly with `[NEEDS_HUMAN: spend|destructive|ambiguous | <reason>]`, `[ESCALATE_SOLVEIT: <reason>]`, or `[EXHAUSTED: <summary>]`."
+    )
+}
+
+/// Build a G1-compliant continuation nudge when a worker asks for confirmation on routine retries.
+pub fn build_premature_surrender_nudge(
+    nudges_used: u8,
+    max_nudges: u8,
+    require_distinct_approach: bool,
+    done_when: Option<&str>,
+) -> String {
+    let distinct_clause = if require_distinct_approach {
+        "Take a genuinely different approach to resolve the blocker and verify the result"
+    } else {
+        "Continue resolving the blocker and verify the result"
+    };
+    let done_clause = done_when
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|d| format!(" Done when: {d}."))
+        .unwrap_or_default();
+    format!(
+        "Continue autonomously — do not ask the user for confirmation on routine retries [nudge {nudges_used}/{max_nudges}]. \
+         {distinct_clause}.{done_clause} \
+         Only stop early if a hard-stop boundary is hit (`[NEEDS_HUMAN: spend|destructive|ambiguous | <reason>]`), a CAPTCHA/browser gate blocks progress (`[ESCALATE_SOLVEIT: <reason>]`), or distinct approaches are exhausted (`[EXHAUSTED: <summary>]`)."
+    )
 }
 
 /// Strip an echoed `[Worker execution guidelines: ...]` block (e.g. from test echo mocks)
@@ -619,6 +670,7 @@ impl JobManager {
             None => runner.resolve_effective_workspace(req.chat_id).await?,
         };
 
+        let has_backend_override = req.backend_override.is_some();
         let backend_id = req
             .backend_override
             .clone()
@@ -627,6 +679,19 @@ impl JobManager {
         if !runner.backends.contains_key(&backend_id) {
             bail!("unknown backend '{backend_id}'");
         }
+        if has_backend_override {
+            let Some(bcfg) = runner.config.raw.backends.get(&backend_id) else {
+                bail!("unknown backend '{backend_id}'");
+            };
+            if !bcfg.allows_origin(&req.origin) {
+                bail!(
+                    "backend \"{backend_id}\" does not allow origin \"{}\" (allowed_origins: {:?})",
+                    req.origin,
+                    bcfg.allowed_origins
+                );
+            }
+        }
+        let allow_failover = !has_backend_override;
 
         let job_id = format!("job-{}", &Uuid::new_v4().simple().to_string()[..8]);
         let prompt_preview = make_prompt_preview(&req.prompt, 120);
@@ -947,7 +1012,7 @@ impl JobManager {
                         &job_id_bg,
                         chat_id,
                         &origin,
-                        &backend_id,
+                        &used_backend,
                         &workspace,
                         current_input.clone(),
                         warm_session.clone(),
@@ -955,6 +1020,7 @@ impl JobManager {
                         Arc::clone(&steer_notify),
                         Some(turn_timeout_cap),
                         Arc::clone(&watchdog_pivoted),
+                        allow_failover,
                     )
                     .await;
 
@@ -971,7 +1037,16 @@ impl JobManager {
                         session,
                     }) => {
                         job_tool_calls = job_tool_calls.saturating_add(tool_calls);
-                        used_backend = used_b;
+                        if used_b != used_backend {
+                            used_backend = used_b;
+                            let _ = manager
+                                .db
+                                .update_background_job_backend(
+                                    job_id_bg.clone(),
+                                    used_backend.clone(),
+                                )
+                                .await;
+                        }
                         if let Some(sess) = session {
                             warm_session = Some(sess);
                         }
@@ -1219,19 +1294,14 @@ impl JobManager {
                                         false,
                                     );
                                 }
-                                let distinct_clause = if persistence_cfg.require_distinct_approach {
-                                    "Do not repeat the exact same fix; diagnose the root cause and try a genuinely distinct approach, then re-verify."
-                                } else {
-                                    "Diagnose the root cause, fix it, and re-verify."
-                                };
-                                let done_clause = done_when
-                                    .as_deref()
-                                    .map(|d| format!("\nDone when: {d}"))
-                                    .unwrap_or_default();
-                                let nudge_text = format!(
-                                    "Verification failed (`{vc}`, exit {code_label}) [nudge {nudges_used}/{effective_max_nudges}].\n\
-                                     Output:\n{verify_out}{done_clause}\n\n\
-                                     {distinct_clause} If you hit a real hard-stop boundary or dead end, stop explicitly with `[NEEDS_HUMAN: spend|destructive|ambiguous | <reason>]`, `[ESCALATE_SOLVEIT: <reason>]`, or `[EXHAUSTED: <summary>]`."
+                                let nudge_text = build_verify_failure_nudge(
+                                    vc,
+                                    &code_label,
+                                    &verify_out,
+                                    nudges_used,
+                                    effective_max_nudges,
+                                    persistence_cfg.require_distinct_approach,
+                                    done_when.as_deref(),
                                 );
                                 current_input = PromptInput {
                                     text: nudge_text,
@@ -1272,19 +1342,11 @@ impl JobManager {
                                     false,
                                 );
                             }
-                            let distinct_clause = if persistence_cfg.require_distinct_approach {
-                                "Take a genuinely different approach to resolve the blocker and verify the result"
-                            } else {
-                                "Continue resolving the blocker and verify the result"
-                            };
-                            let done_clause = done_when
-                                .as_deref()
-                                .map(|d| format!(" Done when: {d}."))
-                                .unwrap_or_default();
-                            let nudge_text = format!(
-                                "You are an autonomous background worker — do not ask the user for confirmation on routine retries [nudge {nudges_used}/{effective_max_nudges}]. \
-                                 {distinct_clause}.{done_clause} \
-                                 Only stop early if you hit a hard-stop boundary (`[NEEDS_HUMAN: spend|destructive|ambiguous | <reason>]`), a CAPTCHA/browser gate (`[ESCALATE_SOLVEIT: <reason>]`), or exhausted distinct approaches (`[EXHAUSTED: <summary>]`)."
+                            let nudge_text = build_premature_surrender_nudge(
+                                nudges_used,
+                                effective_max_nudges,
+                                persistence_cfg.require_distinct_approach,
+                                done_when.as_deref(),
                             );
                             current_input = PromptInput {
                                 text: nudge_text,
@@ -1332,6 +1394,13 @@ impl JobManager {
 
             let finished_at = unix_now();
             let elapsed_secs = (finished_at - started_at).max(0);
+
+            if used_backend != backend_id {
+                let _ = manager
+                    .db
+                    .update_background_job_backend(job_id_bg.clone(), used_backend.clone())
+                    .await;
+            }
 
             let result_path = match write_job_result_file(
                 &workspace,
@@ -2166,7 +2235,13 @@ impl JobManager {
                     ),
                 ),
                 ReconcileOutcome::Interrupted => (
-                    format_job_interrupted_injection(&rec.row.job_id, &rec.row.prompt_preview),
+                    format_job_interrupted_injection_with_meta(
+                        &rec.row.profile_name,
+                        &rec.row.job_id,
+                        &rec.row.prompt_preview,
+                        rec.row.attempt,
+                        max_orch_retries,
+                    ),
                     format_job_interrupted_telegram(&rec.row.job_id, &rec.row.prompt_preview),
                 ),
             };
@@ -2409,10 +2484,42 @@ pub fn format_job_interrupted_notice(job_id: &str) -> String {
 
 /// Format the synthetic turn injected into main chat when a job was interrupted by a daemon restart.
 pub fn format_job_interrupted_injection(job_id: &str, prompt_preview: &str) -> String {
-    format!(
+    format_job_interrupted_injection_with_meta("", job_id, prompt_preview, 1, 2)
+}
+
+/// Format the synthetic turn injected into main chat when a job was interrupted by a daemon restart,
+/// enriched with attempt lineage and an actionable `[Action: ...]` re-delegate cue.
+pub fn format_job_interrupted_injection_with_meta(
+    profile_name: &str,
+    job_id: &str,
+    prompt_preview: &str,
+    attempt: u8,
+    max_orchestrator_retries: u8,
+) -> String {
+    let mut out = format!(
         "[Background job {job_id} interrupted] {prompt_preview}\n{}",
         format_job_interrupted_notice(job_id)
-    )
+    );
+    let eff_attempt = attempt.max(1);
+    let eff_max_retries = max_orchestrator_retries.min(MAX_WORKER_NUDGES_CAP);
+    let max_attempts = eff_max_retries.saturating_add(1);
+    let retries_used = eff_attempt.saturating_sub(1);
+    let profile_flag = if profile_name.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" --profile {profile_name}")
+    };
+
+    if retries_used < eff_max_retries {
+        out.push_str(&format!(
+            "\n[Action: interrupted on attempt {eff_attempt}/{max_attempts}. Unless this hit a hard-stop boundary (spend/destructive/ambiguous), diagnose any partial progress and immediately re-delegate using `tau delegate{profile_flag} --retry-of {job_id} --prompt '...'` — do not ask the user whether to retry.]"
+        ));
+    } else {
+        out.push_str(&format!(
+            "\n[Action: retry budget exhausted ({eff_attempt}/{max_attempts}). Report concise status, any partial progress, and next options to the user.]"
+        ));
+    }
+    out
 }
 
 /// Format the direct/fallback Telegram post when a job was interrupted by a daemon restart.
@@ -3584,5 +3691,65 @@ mod tests {
         assert_eq!(done_rows[0].len(), 2);
         assert_eq!(done_rows[0][0].callback_data, "job:back");
         assert_eq!(done_rows[0][1].callback_data, "job:peek:job-peek1234");
+    }
+
+    #[test]
+    fn worker_preamble_and_nudges_comply_with_g1_lint() {
+        let cfg = ProfilePersistenceConfig::default();
+        let prompt = build_worker_prompt(
+            "Run cargo test and fix failures.",
+            &cfg,
+            Some("All tests pass"),
+            Some("cargo test"),
+        );
+        assert!(prompt.contains(WORKER_PREAMBLE_MARKER));
+        assert!(
+            !prompt.to_ascii_lowercase().contains("you are "),
+            "worker preamble must not use 'You are ' phrasing: {prompt}"
+        );
+        crate::kanban::lint_prompt_is_compliant(&prompt)
+            .expect("worker preamble prompt must pass G1 compliance lint");
+
+        let verify_nudge =
+            build_verify_failure_nudge("cargo test", "101", "1 failed", 1, 2, true, Some("0 failures"));
+        assert!(!verify_nudge.to_ascii_lowercase().contains("you are "));
+        crate::kanban::lint_prompt_is_compliant(&verify_nudge)
+            .expect("verify failure nudge must pass G1 compliance lint");
+
+        let surrender_nudge = build_premature_surrender_nudge(1, 2, true, Some("PR green"));
+        assert!(!surrender_nudge.to_ascii_lowercase().contains("you are "));
+        crate::kanban::lint_prompt_is_compliant(&surrender_nudge)
+            .expect("premature surrender nudge must pass G1 compliance lint");
+    }
+
+    #[test]
+    fn interrupted_injection_includes_actionable_redelegate_cue_and_budget_exhaustion() {
+        let inj = format_job_interrupted_injection("job-int001", "Run benchmark");
+        assert!(inj.contains("[Background job job-int001 interrupted] Run benchmark"));
+        assert!(inj.contains("⚠️ job job-int001 was interrupted by a tau restart"));
+        assert!(inj.contains("[Action: interrupted on attempt 1/3."));
+        assert!(inj.contains("--retry-of job-int001"));
+        assert!(inj.contains("do not ask the user whether to retry"));
+        crate::kanban::lint_prompt_is_compliant(&inj)
+            .expect("interrupted injection must pass G1 compliance lint");
+
+        let with_profile = format_job_interrupted_injection_with_meta(
+            "antigravity",
+            "job-int002",
+            "Run build",
+            1,
+            2,
+        );
+        assert!(with_profile.contains("tau delegate --profile antigravity --retry-of job-int002"));
+
+        let exhausted = format_job_interrupted_injection_with_meta(
+            "antigravity",
+            "job-int003",
+            "Run build",
+            3,
+            2,
+        );
+        assert!(exhausted.contains("[Action: retry budget exhausted (3/3)."));
+        assert!(!exhausted.contains("--retry-of"));
     }
 }

@@ -932,6 +932,23 @@ impl Db {
         .await
     }
 
+    pub async fn update_background_job_backend(
+        &self,
+        job_id: String,
+        backend_id: String,
+    ) -> Result<()> {
+        self.exec(move |conn| {
+            conn.execute(
+                "UPDATE background_jobs
+                 SET backend_id = ?2
+                 WHERE job_id = ?1",
+                params![job_id, backend_id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn finish_background_job(
         &self,
