@@ -610,14 +610,147 @@ impl InteractiveProgressBuffer {
 
 impl ProfileRunner {
     pub(super) async fn cancel_active_turn(&self, target: ChatTarget) -> String {
-        self.cancel_turn_by_key(&TurnKey::Interactive(target)).await
+        self.cancel_turn_by_key_with_cause(&TurnKey::Interactive(target), InterruptCause::UserCancel)
+            .await
+    }
+
+    pub async fn cancel_active_turn_with_cause(
+        &self,
+        target: ChatTarget,
+        cause: InterruptCause,
+    ) -> String {
+        self.cancel_turn_by_key_with_cause(&TurnKey::Interactive(target), cause)
+            .await
     }
 
     pub async fn cancel_turn_by_key(&self, key: &TurnKey) -> String {
+        self.cancel_turn_by_key_with_cause(key, InterruptCause::UserCancel)
+            .await
+    }
+
+    /// Gently soft-steer an active interactive turn at the nearest safe tool boundary:
+    /// 1. If a permission request is pending, reject it cleanly with ACP-valid `reject_once` /
+    ///    `cancelled` (never sending a wire-invalid denial reason string) so the unstarted tool
+    ///    never executes, and edit the card to `🔀 Steered by user.`.
+    /// 2. Otherwise, if a tool is currently executing, allow a brief bounded settle window
+    ///    (`steer_tool_settle_ms`) for the tool call to finish cleanly.
+    /// 3. Cancel the active turn with `InterruptCause::UserSteer`, keeping the warm ACP session
+    ///    intact so the drain loop immediately submits the steer prompt on the same warm session.
+    pub async fn steer_active_interactive_turn(&self, target: ChatTarget) -> String {
+        let key = TurnKey::Interactive(target);
+        let maybe_meta = {
+            let guard = self.active_turns.lock().await;
+            guard.get(&key).map(|t| {
+                (
+                    t.chat_id,
+                    t.turn_id,
+                    t.pending_perm_messages.clone(),
+                    t.view_rx.clone(),
+                    Arc::clone(&t.cancel_flag),
+                )
+            })
+        };
+        let Some((chat_id, captured_turn_id, perm_msgs, view_rx, cancel_flag)) = maybe_meta else {
+            return "No active turn to steer.".to_string();
+        };
+
+        let mut rejected_any_perm = false;
+        for (tok, msg_id) in perm_msgs {
+            if self
+                .resolve_pending_perm_on_interrupt(
+                    chat_id,
+                    &tok,
+                    msg_id,
+                    InterruptCause::UserSteer,
+                )
+                .await
+            {
+                rejected_any_perm = true;
+            }
+        }
+
+        // If no permission was pending and a tool is actively executing, wait briefly for a clean
+        // tool boundary before cancelling the turn so side-effecting tools don't get cut mid-write.
+        if !rejected_any_perm {
+            let settle_ms = self.steer_tool_settle_ms.load(Ordering::SeqCst);
+            if settle_ms > 0 {
+                if let Some(mut rx) = view_rx {
+                    let tool_active = rx.borrow().active_tool.is_some();
+                    if tool_active && !cancel_flag.load(Ordering::SeqCst) {
+                        let settle_dur = Duration::from_millis(settle_ms);
+                        let _ = tokio::time::timeout(
+                            settle_dur,
+                            rx.wait_for(|v| v.active_tool.is_none()),
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+
+        // Verify the same turn is still active before cancelling.
+        let still_same = self
+            .active_turns
+            .lock()
+            .await
+            .get(&key)
+            .map(|t| t.turn_id == captured_turn_id)
+            .unwrap_or(false);
+        if !still_same {
+            return "Turn already completed.".to_string();
+        }
+
+        self.cancel_turn_by_key_with_cause(&key, InterruptCause::UserSteer)
+            .await
+    }
+
+    async fn resolve_pending_perm_on_interrupt(
+        &self,
+        chat_id: i64,
+        tok: &str,
+        msg_id: i64,
+        cause: InterruptCause,
+    ) -> bool {
+        let resolved_db = self
+            .db
+            .force_resolve_permission(tok.to_string(), cause.perm_resolution_reason().to_string())
+            .await
+            .unwrap_or(false);
+        let live = self.live_perms.lock().await.remove(tok);
+        if let Some(live_entry) = live {
+            if let Some(backend) = self.backends.get(&live_entry.backend_id) {
+                let decision = reject_or_cancel_decision(&live_entry.options);
+                let _ = backend
+                    .respond_permission(
+                        &live_entry.session,
+                        live_entry.process_epoch,
+                        &live_entry.request_id,
+                        decision,
+                    )
+                    .await;
+            }
+        } else if !resolved_db {
+            return false;
+        }
+        if let Some(ref tg) = self.tg {
+            let _ = tg
+                .edit_message(chat_id, msg_id, cause.perm_card_notice(), true, true)
+                .await;
+        }
+        true
+    }
+
+    pub async fn cancel_turn_by_key_with_cause(
+        &self,
+        key: &TurnKey,
+        cause: InterruptCause,
+    ) -> String {
         let maybe_turn = {
             let mut guard = self.active_turns.lock().await;
             guard.get_mut(key).map(|t| {
-                t.user_cancelled = true;
+                if t.interrupt_cause.is_none() || matches!(cause, InterruptCause::Shutdown) {
+                    t.interrupt_cause = Some(cause);
+                }
                 t.cancel_flag.store(true, Ordering::SeqCst);
                 t.cancel_notify.notify_waiters();
                 (
@@ -633,18 +766,11 @@ impl ProfileRunner {
             return "No active turn to cancel.".to_string();
         };
 
-        // Mark pending Telegram permission prompts as cancelled
+        // Resolve any remaining pending Telegram permission prompts cleanly with ACP-valid rejection.
         for (tok, msg_id) in perm_msgs {
             let _ = self
-                .db
-                .force_resolve_permission(tok.clone(), "cancelled_by_user".to_string())
+                .resolve_pending_perm_on_interrupt(chat_id, &tok, msg_id, cause)
                 .await;
-            self.live_perms.lock().await.remove(&tok);
-            if let Some(ref tg) = self.tg {
-                let _ = tg
-                    .edit_message(chat_id, msg_id, "🚫 Cancelled by `/cancel`.", true, true)
-                    .await;
-            }
         }
 
         // Verify turn_id didn't advance before cancelling backend (P0-7)
@@ -661,7 +787,10 @@ impl ProfileRunner {
 
         if let Some(backend) = self.backends.get(&backend_id) {
             match backend.cancel(&session).await {
-                Ok(true) => "Cancelled the running turn.".to_string(),
+                Ok(true) => match cause {
+                    InterruptCause::UserSteer => "Steered the running turn.".to_string(),
+                    _ => "Cancelled the running turn.".to_string(),
+                },
                 Ok(false) => "Turn already finished.".to_string(),
                 Err(err) => format!("Cancel error: {err}"),
             }
@@ -733,6 +862,7 @@ impl ProfileRunner {
                 backend_id: preferred_backend.to_string(),
                 tool_calls: 0,
                 session: None,
+                interrupt_cause: None,
             });
         }
 
@@ -775,7 +905,10 @@ impl ProfileRunner {
                     None
                 };
 
-                let resume_id = existing_vs.as_ref().map(|v| v.vendor_session_id.as_str());
+                let resume_id = opts
+                    .resume_vendor_session_id
+                    .as_deref()
+                    .or_else(|| existing_vs.as_ref().map(|v| v.vendor_session_id.as_str()));
                 let mut env = self.config.build_child_env(&self.profile_cfg, backend_cfg)?;
                 if let Some(ref jid) = opts.job_id {
                     env.insert(crate::jobs::JOB_ID_ENV.to_string(), jid.clone());
@@ -864,6 +997,16 @@ impl ProfileRunner {
                         workspace,
                     )
                     .await;
+                } else if let Some(ref jid) = opts.job_id {
+                    if !opened.vendor_session_id.trim().is_empty() {
+                        let _ = self
+                            .db
+                            .update_background_job_vendor_session(
+                                jid.clone(),
+                                opened.vendor_session_id.clone(),
+                            )
+                            .await;
+                    }
                 }
 
                 (opened, fresh)
@@ -891,6 +1034,7 @@ impl ProfileRunner {
                     } else {
                         Some(handle)
                     },
+                    interrupt_cause: Some(InterruptCause::UserCancel),
                 });
             }
 
@@ -911,9 +1055,10 @@ impl ProfileRunner {
                     session: handle.clone(),
                     backend_id: backend_id.clone(),
                     pending_perm_messages: Vec::new(),
-                    user_cancelled: false,
+                    interrupt_cause: None,
                     cancel_flag: Arc::clone(&turn_cancel_flag),
                     cancel_notify: Arc::clone(&turn_cancel_notify),
+                    view_rx: None,
                 },
             );
 
@@ -1050,6 +1195,7 @@ impl ProfileRunner {
             let mut failed = false;
             let mut empty_output = false;
             let mut loop_detected = false;
+            let mut final_interrupt_cause: Option<InterruptCause> = None;
             let mut interrupt_cancel_sent = false;
             let mut interrupt_cancel_handle: Option<tokio::task::JoinHandle<()>> = None;
             let mut prior_orchestrator_denials: Vec<DeniedToolCall> = Vec::new();
@@ -1068,6 +1214,9 @@ impl ProfileRunner {
             // - Interactive transient outage countdown retry ladder (`RetryLadder`).
             loop {
                 let (view_tx, view_rx) = watch::channel(TurnView::default());
+                if let Some(meta) = self.active_turns.lock().await.get_mut(&opts.turn_key) {
+                    meta.view_rx = Some(view_rx.clone());
+                }
                 let view_rx_watchdog = view_rx.clone();
                 let job_progress_handle = opts.job_id.as_ref().map(|jid| {
                     let mut rx = view_rx.clone();
@@ -1228,8 +1377,14 @@ impl ProfileRunner {
                                 turn_key = ?opts.turn_key,
                                 "turn exceeded turn_timeout_secs; cancelling strictly its own TurnKey"
                             );
-                            let _ = self.cancel_turn_by_key(&opts.turn_key).await;
+                            let _ = self
+                                .cancel_turn_by_key_with_cause(
+                                    &opts.turn_key,
+                                    InterruptCause::Timeout,
+                                )
+                                .await;
                             timed_out = true;
+                            final_interrupt_cause = Some(InterruptCause::Timeout);
                             final_output = Some(format!(
                                 "⏱ Turn timed out after {}s and was cancelled.",
                                 timeout_secs
@@ -1247,6 +1402,16 @@ impl ProfileRunner {
                                 ControlEvent::ToolCallCounted => {
                                     tool_seen = true;
                                     tool_calls = tool_calls.saturating_add(1);
+                                    if let Some(ref jid) = opts.job_id {
+                                        let _ = self
+                                            .db
+                                            .update_background_job_progress_meta(
+                                                jid.clone(),
+                                                tool_calls,
+                                                None,
+                                            )
+                                            .await;
+                                    }
                                 }
                                 ControlEvent::ToolLabelObserved { label, signature } => {
                                     tool_seen = true;
@@ -1314,9 +1479,16 @@ impl ProfileRunner {
                                                                     &known_secrets,
                                                                 )
                                                                 .await;
-                                                            let _ = self.cancel_turn_by_key(&opts.turn_key).await;
+                                                            let _ = self
+                                                                .cancel_turn_by_key_with_cause(
+                                                                    &opts.turn_key,
+                                                                    InterruptCause::LoopWatchdog,
+                                                                )
+                                                                .await;
                                                             loop_detected = true;
                                                             failed = true;
+                                                            final_interrupt_cause =
+                                                                Some(InterruptCause::LoopWatchdog);
                                                             final_output = Some(format!(
                                                                 "⚠️ Worker aborted (loop_detected): {reason} on `{rep_label}` after pivot steer."
                                                             ));
@@ -1343,9 +1515,16 @@ impl ProfileRunner {
                                                                 &known_secrets,
                                                             )
                                                             .await;
-                                                        let _ = self.cancel_turn_by_key(&opts.turn_key).await;
+                                                        let _ = self
+                                                            .cancel_turn_by_key_with_cause(
+                                                                &opts.turn_key,
+                                                                InterruptCause::LoopWatchdog,
+                                                            )
+                                                            .await;
                                                         loop_detected = true;
                                                         failed = true;
+                                                        final_interrupt_cause =
+                                                            Some(InterruptCause::LoopWatchdog);
                                                         final_output = Some(format!(
                                                             "⚠️ Worker aborted (loop_detected): {reason} on `{rep_label}` after pivot steer."
                                                         ));
@@ -1451,9 +1630,16 @@ impl ProfileRunner {
                                                                 reason = %reason,
                                                                 "worker loop watchdog hard trigger on approval; aborting job (loop_detected)"
                                                             );
-                                                            let _ = self.cancel_turn_by_key(&opts.turn_key).await;
+                                                            let _ = self
+                                                                .cancel_turn_by_key_with_cause(
+                                                                    &opts.turn_key,
+                                                                    InterruptCause::LoopWatchdog,
+                                                                )
+                                                                .await;
                                                             loop_detected = true;
                                                             failed = true;
+                                                            final_interrupt_cause =
+                                                                Some(InterruptCause::LoopWatchdog);
                                                             final_output = Some(format!(
                                                                 "⚠️ Worker aborted (loop_detected): {reason} on `{rep_label}` after pivot steer."
                                                             ));
@@ -1471,9 +1657,16 @@ impl ProfileRunner {
                                                             reason = %reason,
                                                             "worker loop watchdog hard trigger on approval; aborting job (loop_detected)"
                                                         );
-                                                        let _ = self.cancel_turn_by_key(&opts.turn_key).await;
+                                                        let _ = self
+                                                            .cancel_turn_by_key_with_cause(
+                                                                &opts.turn_key,
+                                                                InterruptCause::LoopWatchdog,
+                                                            )
+                                                            .await;
                                                         loop_detected = true;
                                                         failed = true;
+                                                        final_interrupt_cause =
+                                                            Some(InterruptCause::LoopWatchdog);
                                                         final_output = Some(format!(
                                                             "⚠️ Worker aborted (loop_detected): {reason} on `{rep_label}` after pivot steer."
                                                         ));
@@ -1545,14 +1738,16 @@ impl ProfileRunner {
                                     stop_reason,
                                     ..
                                 } => {
-                                    let user_cancelled = interrupt_cancel_sent
-                                        || self
-                                            .active_turns
-                                            .lock()
-                                            .await
-                                            .get(&opts.turn_key)
-                                            .map(|m| m.user_cancelled)
-                                            .unwrap_or(false);
+                                    let recorded_cause = self
+                                        .active_turns
+                                        .lock()
+                                        .await
+                                        .get(&opts.turn_key)
+                                        .and_then(|m| m.interrupt_cause);
+                                    let effective_cause = recorded_cause.or(
+                                        interrupt_cancel_sent.then_some(InterruptCause::UserCancel),
+                                    );
+                                    let user_cancelled = effective_cause.is_some();
 
                                     if !user_cancelled && stop_reason != StopReason::Cancelled {
                                         if let Some((parsed_secs, summary)) =
@@ -1573,9 +1768,14 @@ impl ProfileRunner {
                                     }
 
                                     if final_text.trim().is_empty() {
-                                        if user_cancelled {
+                                        if let Some(cause) = effective_cause {
                                             cancelled = true;
-                                            final_output = Some("🚫 Turn cancelled.".to_string());
+                                            final_interrupt_cause = Some(cause);
+                                            final_output = if cause.is_user_steer() {
+                                                None
+                                            } else {
+                                                Some(cause.cancel_notice().to_string())
+                                            };
                                         } else if denial_recoveries == 0
                                             && backend_cfg.kind == BackendKind::Acp
                                             && (!orchestrator_denials.is_empty()
@@ -1655,10 +1855,16 @@ impl ProfileRunner {
                                             final_output = Some("(no text response)".to_string());
                                         }
                                     } else {
-                                        if stop_reason == StopReason::Cancelled
-                                            && (user_cancelled
-                                                || (orchestrator_denials.is_empty()
-                                                    && prior_orchestrator_denials.is_empty()))
+                                        if let Some(cause) = effective_cause {
+                                            final_interrupt_cause = Some(cause);
+                                            if cause.is_user_steer()
+                                                || stop_reason == StopReason::Cancelled
+                                            {
+                                                cancelled = true;
+                                            }
+                                        } else if stop_reason == StopReason::Cancelled
+                                            && orchestrator_denials.is_empty()
+                                            && prior_orchestrator_denials.is_empty()
                                         {
                                             cancelled = true;
                                         }
@@ -1845,10 +2051,22 @@ impl ProfileRunner {
                             )
                             .await;
                             if !completed_sleep {
+                                let recorded_cause = self
+                                    .active_turns
+                                    .lock()
+                                    .await
+                                    .get(&opts.turn_key)
+                                    .and_then(|m| m.interrupt_cause)
+                                    .unwrap_or(InterruptCause::UserCancel);
                                 cancelled = true;
                                 failed = false;
                                 rate_limited = None;
-                                final_output = Some("🚫 Turn cancelled.".to_string());
+                                final_interrupt_cause = Some(recorded_cause);
+                                final_output = if recorded_cause.is_user_steer() {
+                                    None
+                                } else {
+                                    Some(recorded_cause.cancel_notice().to_string())
+                                };
                                 break;
                             }
 
@@ -1979,6 +2197,7 @@ impl ProfileRunner {
                     } else {
                         Some(handle)
                     },
+                    interrupt_cause: final_interrupt_cause,
                 });
             }
 
@@ -2046,7 +2265,9 @@ impl ProfileRunner {
             }
 
             if let Some(reply_text) = final_output {
-                if opts.send_final_reply_to_telegram {
+                let suppress_steered_cancel_send =
+                    final_interrupt_cause == Some(InterruptCause::UserSteer) && cancelled;
+                if opts.send_final_reply_to_telegram && !suppress_steered_cancel_send {
                     if let Some(ref tg) = self.tg {
                         let ph_id = *placeholder_id.lock().await;
                         let req = crate::outbox::OutboxEnqueueRequest::immediate(
@@ -2074,6 +2295,7 @@ impl ProfileRunner {
                     } else {
                         Some(handle)
                     },
+                    interrupt_cause: final_interrupt_cause,
                 });
             }
             return Ok(BackgroundJobRunResult {
@@ -2081,7 +2303,7 @@ impl ProfileRunner {
                 timed_out,
                 cancelled,
                 failed,
-                empty_output: true,
+                empty_output: !cancelled,
                 loop_detected,
                 backend_id: backend_id.clone(),
                 tool_calls,
@@ -2090,6 +2312,7 @@ impl ProfileRunner {
                 } else {
                     Some(handle)
                 },
+                interrupt_cause: final_interrupt_cause,
             });
         }
 
@@ -2103,6 +2326,7 @@ impl ProfileRunner {
             backend_id: preferred_backend.to_string(),
             tool_calls: 0,
             session: None,
+            interrupt_cause: None,
         })
     }
 
@@ -2335,6 +2559,8 @@ impl ProfileRunner {
                             LivePermEntry {
                                 session: handle.clone(),
                                 backend_id: backend_id.to_string(),
+                                process_epoch,
+                                request_id: request_id.clone(),
                                 tool_name: tool_name.clone(),
                                 tool_kind: tool_kind.clone(),
                                 raw_input: raw_input.clone(),

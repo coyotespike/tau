@@ -723,6 +723,7 @@ fn fresh_session_job_context_returns_none_when_empty_and_formats_compact_lines()
             notify: true,
             parent_job_id: None,
             attempt: 1,
+            ..Default::default()
         },
         BackgroundJobRow {
             job_id: "job-fail001".into(),
@@ -743,6 +744,7 @@ fn fresh_session_job_context_returns_none_when_empty_and_formats_compact_lines()
             notify: true,
             parent_job_id: None,
             attempt: 1,
+            ..Default::default()
         },
     ];
     let rendered = format_fresh_session_job_context(&rows, now).unwrap();
@@ -874,6 +876,7 @@ async fn part_a_empty_output_guard_retries_once_on_zero_tools_and_fails_loud_aft
             done_when: None,
             max_nudges: None,
             retry_of: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -923,6 +926,7 @@ async fn part_a_empty_output_guard_retries_once_on_zero_tools_and_fails_loud_aft
             done_when: None,
             max_nudges: None,
             retry_of: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -968,6 +972,7 @@ async fn part_a_empty_output_guard_retries_once_on_zero_tools_and_fails_loud_aft
             done_when: None,
             max_nudges: None,
             retry_of: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1049,6 +1054,7 @@ async fn part_a_shutdown_aware_worker_marks_interrupted_and_skips_in_process_del
             done_when: None,
             max_nudges: None,
             retry_of: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1141,6 +1147,7 @@ async fn part_a_crash_proof_delivery_no_premature_injected_empty_and_no_reply_gu
         notify: true,
         parent_job_id: None,
         attempt: 1,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -1196,6 +1203,7 @@ async fn part_a_crash_proof_delivery_no_premature_injected_empty_and_no_reply_gu
         notify: true,
         parent_job_id: None,
         attempt: 1,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -1235,6 +1243,7 @@ async fn part_a_crash_proof_delivery_no_premature_injected_empty_and_no_reply_gu
         notify: true,
         parent_job_id: None,
         attempt: 1,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -1275,6 +1284,7 @@ async fn part_a_crash_proof_delivery_no_premature_injected_empty_and_no_reply_gu
         notify: true,
         parent_job_id: None,
         attempt: 1,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -1298,6 +1308,7 @@ async fn part_a_crash_proof_delivery_no_premature_injected_empty_and_no_reply_gu
         notify: false,
         parent_job_id: None,
         attempt: 1,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -1321,6 +1332,7 @@ async fn part_a_crash_proof_delivery_no_premature_injected_empty_and_no_reply_gu
         notify: true,
         parent_job_id: None,
         attempt: 1,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -1344,6 +1356,7 @@ async fn part_a_crash_proof_delivery_no_premature_injected_empty_and_no_reply_gu
         notify: true,
         parent_job_id: None,
         attempt: 1,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -1453,6 +1466,7 @@ async fn part_a_fresh_session_compact_job_context_skips_idle_resumed_and_already
         notify: true,
         parent_job_id: None,
         attempt: 1,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -1475,6 +1489,7 @@ async fn part_a_fresh_session_compact_job_context_skips_idle_resumed_and_already
         notify: true,
         parent_job_id: None,
         attempt: 1,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -1510,6 +1525,7 @@ async fn part_a_fresh_session_compact_job_context_skips_idle_resumed_and_already
         notify: true,
         parent_job_id: None,
         attempt: 1,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -1803,6 +1819,7 @@ async fn part_b_active_anti_thrash_watchdog_pivots_once_then_hard_aborts_with_lo
             done_when: None,
             max_nudges: Some(2),
             retry_of: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1954,6 +1971,7 @@ default_chat_id = 123456789
             done_when: None,
             max_nudges: None,
             retry_of: None,
+            ..Default::default()
         })
         .await
         .expect_err("JobManager::submit must reject backend not allowing origin delegate");
@@ -2031,6 +2049,7 @@ default_chat_id = 123456789
             done_when: None,
             max_nudges: Some(0),
             retry_of: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -2065,6 +2084,7 @@ default_chat_id = 123456789
             done_when: None,
             max_nudges: Some(0),
             retry_of: None,
+            ..Default::default()
         })
         .await
         .unwrap();

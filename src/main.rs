@@ -185,6 +185,12 @@ enum Commands {
         /// Optional parent job_id when re-delegating a failed/stalled attempt
         #[arg(long = "retry-of")]
         retry_of: Option<String>,
+        /// Optional cohort ID grouping parallel jobs into one combined orchestrator wake-up
+        #[arg(long = "cohort")]
+        cohort_id: Option<String>,
+        /// Optional Kanban board card ID linked to this job (receives `--verify` proofs in `task_proofs`)
+        #[arg(long = "card-id")]
+        card_id: Option<String>,
         /// Poll `/jobs/{job_id}` until the background job finishes
         #[arg(long, default_value_t = false)]
         wait: bool,
@@ -557,6 +563,27 @@ enum JobAction {
         #[arg(long)]
         token_env: Option<String>,
     },
+    /// Continue a completed/stopped background job on its saved warm `vendor_session_id` (`POST /jobs/{job_id}/continue`)
+    Continue {
+        /// Completed/stopped background job ID (e.g. `job-1a2b3c4d`)
+        job_id: String,
+        /// Follow-up prompt to run on the saved warm vendor session
+        #[arg(long)]
+        prompt: String,
+        #[arg(long = "verify")]
+        verify_cmd: Option<String>,
+        #[arg(long = "done-when")]
+        done_when: Option<String>,
+        #[arg(long = "max-nudges")]
+        max_nudges: Option<u8>,
+        #[arg(long = "cohort")]
+        cohort_id: Option<String>,
+        #[arg(long)]
+        token_name: Option<String>,
+        /// Optional env var name holding the Bearer token directly
+        #[arg(long)]
+        token_env: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -642,6 +669,12 @@ enum PeerAction {
         /// Poll `GET /jobs/{job_id}` on the remote peer until the job finishes
         #[arg(long, default_value_t = false)]
         wait: bool,
+        /// Optional local profile to associate with local `background_jobs` tracking
+        #[arg(long = "local-profile")]
+        local_profile: Option<String>,
+        /// Optional cohort ID grouping this remote peer job with sibling jobs
+        #[arg(long = "cohort")]
+        cohort_id: Option<String>,
         #[arg(long, default_value_t = false)]
         json: bool,
     },
@@ -676,6 +709,7 @@ enum KvAction {
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum BoardAction {
     /// Create a new task card
     Create {
@@ -705,6 +739,9 @@ enum BoardAction {
         idempotency_key: Option<String>,
         #[arg(long)]
         status: Option<String>,
+        /// Optional shell verification command whose result is recorded in `task_proofs`
+        #[arg(long = "verify")]
+        verify_cmd: Option<String>,
         #[arg(long, default_value_t = false)]
         json: bool,
     },
@@ -1538,6 +1575,8 @@ async fn main() -> Result<()> {
             done_when,
             max_nudges,
             retry_of,
+            cohort_id,
+            card_id,
             wait,
             token_name,
             token_env,
@@ -1555,6 +1594,8 @@ async fn main() -> Result<()> {
                     done_when,
                     max_nudges,
                     retry_of,
+                    cohort_id,
+                    card_id,
                     wait,
                     token_name,
                     token_env,
@@ -1591,6 +1632,8 @@ async fn main() -> Result<()> {
                     done_when: done,
                     max_nudges: None,
                     retry_of,
+                    cohort_id: None,
+                    card_id: None,
                     wait,
                     token_name,
                     token_env,
@@ -1686,7 +1729,19 @@ async fn main() -> Result<()> {
                             .get("prompt_preview")
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
-                        println!("{jid}\t[{st}]\t{prof}\t{preview}");
+                        let peer_info = match (
+                            j.get("remote_peer").and_then(|v| v.as_str()),
+                            j.get("remote_job_id").and_then(|v| v.as_str()),
+                        ) {
+                            (Some(p), Some(rj)) => format!(" [peer:{p}/{rj}]"),
+                            _ => String::new(),
+                        };
+                        let cohort_info = j
+                            .get("cohort_id")
+                            .and_then(|v| v.as_str())
+                            .map(|c| format!(" [cohort:{c}]"))
+                            .unwrap_or_default();
+                        println!("{jid}\t[{st}]\t{prof}{peer_info}{cohort_info}\t{preview}");
                     }
                 }
                 Ok(())
@@ -1718,6 +1773,50 @@ async fn main() -> Result<()> {
                 let text = resp.text().await.unwrap_or_default();
                 if !status.is_success() {
                     bail!("job cancel failed ({status}): {text}");
+                }
+                println!("{text}");
+                Ok(())
+            }
+            JobAction::Continue {
+                job_id,
+                prompt,
+                verify_cmd,
+                done_when,
+                max_nudges,
+                cohort_id,
+                token_name,
+                token_env,
+            } => {
+                let clean_id = job_id.trim();
+                if clean_id.is_empty() || clean_id.contains('/') || clean_id.contains("..") {
+                    bail!("invalid job_id '{job_id}'");
+                }
+                let (bind, secret) = resolve_job_http_token(
+                    &cfg,
+                    token_name.as_deref(),
+                    token_env.as_deref(),
+                    None,
+                    true,
+                )?;
+                let url = format!("http://{bind}/jobs/{clean_id}/continue");
+                let body = json!({
+                    "prompt": prompt,
+                    "verify_cmd": verify_cmd,
+                    "done_when": done_when,
+                    "max_nudges": max_nudges,
+                    "cohort_id": cohort_id,
+                });
+                let resp = reqwest::Client::new()
+                    .post(&url)
+                    .header("Authorization", format!("Bearer {secret}"))
+                    .json(&body)
+                    .send()
+                    .await
+                    .with_context(|| format!("failed POST to {url}"))?;
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    bail!("job continue failed ({status}): {text}");
                 }
                 println!("{text}");
                 Ok(())
@@ -2202,8 +2301,135 @@ async fn run_peer_command(cfg: &ResolvedConfig, action: PeerAction) -> Result<()
             backend,
             notify,
             wait,
+            local_profile,
+            cohort_id,
             json: as_json,
         } => {
+            if !wait {
+                let effective_local_profile = local_profile
+                    .clone()
+                    .or_else(|| {
+                        cfg.raw
+                            .profiles
+                            .iter()
+                            .find(|(_, p)| p.enabled)
+                            .map(|(name, _)| name.clone())
+                    })
+                    .unwrap_or_else(|| "default".to_string());
+
+                // First try routing through the running local daemon `POST /peer/delegate` so
+                // it inserts into `background_jobs` AND runs a live background poller.
+                if let Ok((bind, secret)) = resolve_scoped_token(
+                    cfg,
+                    None,
+                    &effective_local_profile,
+                    Some("delegate"),
+                    false,
+                ) {
+                    let local_url = format!("http://{bind}/peer/delegate");
+                    let body = json!({
+                        "peer": peer,
+                        "local_profile": effective_local_profile,
+                        "remote_profile": profile,
+                        "prompt": prompt,
+                        "workspace": workspace,
+                        "backend": backend,
+                        "notify": notify,
+                        "remote_notify": notify,
+                        "cohort_id": cohort_id,
+                    });
+                    if let Ok(resp) = reqwest::Client::new()
+                        .post(&local_url)
+                        .header("Authorization", format!("Bearer {secret}"))
+                        .json(&body)
+                        .send()
+                        .await
+                    {
+                        let status = resp.status();
+                        let text = resp.text().await.unwrap_or_default();
+                        if status.is_success() {
+                            if as_json {
+                                println!("{text}");
+                            } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                                let local_jid = v.get("job_id").and_then(|x| x.as_str()).unwrap_or("-");
+                                let rjid = v.get("remote_job_id").and_then(|x| x.as_str()).unwrap_or("-");
+                                let st = v.get("status").and_then(|x| x.as_str()).unwrap_or("queued");
+                                println!(
+                                    "peer={peer} remote_job_id={rjid} local_job_id={local_jid} status={st}"
+                                );
+                            } else {
+                                println!("{text}");
+                            }
+                            return Ok(());
+                        } else if status != reqwest::StatusCode::NOT_FOUND {
+                            bail!("local peer delegate failed ({status}): {text}");
+                        }
+                    }
+                }
+
+                // Fallback when local HTTP daemon is offline: submit directly to the peer and
+                // record the remote job in local `tau.sqlite` (`background_jobs`) so `tau job list`
+                // and startup reconciliation track it cleanly.
+                let client = PeerClient::from_config(cfg, &peer)?;
+                let res = client
+                    .delegate(&PeerDelegateRequest {
+                        prompt: prompt.clone(),
+                        profile,
+                        workspace: workspace.clone(),
+                        backend,
+                        notify,
+                        wait: false,
+                    })
+                    .await?;
+                if let Ok(db) = Db::open(&cfg.state_db_path) {
+                    let now = tau::db::unix_now();
+                    let local_job_id = format!(
+                        "job-{}",
+                        &uuid::Uuid::new_v4().simple().to_string()[..8]
+                    );
+                    let chat_id = cfg
+                        .raw
+                        .profiles
+                        .get(&effective_local_profile)
+                        .and_then(|p| p.telegram.as_ref())
+                        .and_then(|t| t.default_chat_id)
+                        .unwrap_or(0);
+                    let preview: String = prompt
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(120)
+                        .collect();
+                    let _ = db
+                        .insert_background_job(tau::db::BackgroundJobRow {
+                            job_id: local_job_id,
+                            profile_name: effective_local_profile,
+                            chat_id,
+                            backend_id: format!("peer:{peer}"),
+                            workspace: workspace
+                                .unwrap_or_else(|| format!("peer:{peer}/{}", res.profile)),
+                            prompt_preview: preview,
+                            status: res.status.clone(),
+                            created_at: now,
+                            started_at: Some(now),
+                            notify,
+                            cohort_id,
+                            remote_peer: Some(peer.clone()),
+                            remote_job_id: Some(res.job_id.clone()),
+                            prompt_full: Some(prompt),
+                            ..Default::default()
+                        })
+                        .await;
+                }
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!("{}", format_peer_delegate(&res));
+                }
+                return Ok(());
+            }
+
             let client = PeerClient::from_config(cfg, &peer)?;
             let res = client
                 .delegate(&PeerDelegateRequest {
@@ -2276,6 +2502,8 @@ struct DelegateCall {
     done_when: Option<String>,
     max_nudges: Option<u8>,
     retry_of: Option<String>,
+    cohort_id: Option<String>,
+    card_id: Option<String>,
     wait: bool,
     token_name: Option<String>,
     token_env: Option<String>,
@@ -2293,6 +2521,8 @@ async fn run_delegate(cfg: &ResolvedConfig, call: DelegateCall) -> Result<()> {
         done_when,
         max_nudges,
         retry_of,
+        cohort_id,
+        card_id,
         wait,
         token_name,
         token_env,
@@ -2344,6 +2574,8 @@ async fn run_delegate(cfg: &ResolvedConfig, call: DelegateCall) -> Result<()> {
         "done_when": done_when,
         "max_nudges": max_nudges,
         "retry_of": retry_of,
+        "cohort_id": cohort_id,
+        "card_id": card_id,
     });
     let resp = client
         .post(&url)
@@ -3077,6 +3309,7 @@ fn run_board_command(board_db_path: &Path, config_path: &Path, action: BoardActi
             deadline,
             idempotency_key,
             status,
+            verify_cmd,
             json: as_json,
         } => {
             let scheduled_at = match schedule.as_deref() {
@@ -3103,6 +3336,7 @@ fn run_board_command(board_db_path: &Path, config_path: &Path, action: BoardActi
                 labels,
                 parent_ids: parents,
                 actor: Some("cli".to_string()),
+                verify_cmd,
             })?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&card)?);
@@ -4456,6 +4690,120 @@ mod tests {
                 assert_eq!(retry_of.as_deref(), Some("job-abcdef12"));
             }
             other => panic!("expected Solveit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_milestone2_cohort_card_continue_peer_and_board_verify_flags() {
+        let del = Cli::try_parse_from([
+            "tau",
+            "delegate",
+            "--profile",
+            "default",
+            "--prompt",
+            "parallel worker A",
+            "--cohort",
+            "batch-42",
+            "--card-id",
+            "card-99",
+            "--verify",
+            "cargo test --locked",
+        ])
+        .unwrap();
+        match del.command {
+            Commands::Delegate {
+                cohort_id,
+                card_id,
+                verify_cmd,
+                ..
+            } => {
+                assert_eq!(cohort_id.as_deref(), Some("batch-42"));
+                assert_eq!(card_id.as_deref(), Some("card-99"));
+                assert_eq!(verify_cmd.as_deref(), Some("cargo test --locked"));
+            }
+            other => panic!("expected Delegate, got {other:?}"),
+        }
+
+        let cont = Cli::try_parse_from([
+            "tau",
+            "job",
+            "continue",
+            "job-deadbeef",
+            "--prompt",
+            "finish step 2",
+            "--verify",
+            "echo ok",
+            "--cohort",
+            "batch-42",
+        ])
+        .unwrap();
+        match cont.command {
+            Commands::Job {
+                action:
+                    JobAction::Continue {
+                        job_id,
+                        prompt,
+                        verify_cmd,
+                        cohort_id,
+                        ..
+                    },
+            } => {
+                assert_eq!(job_id, "job-deadbeef");
+                assert_eq!(prompt, "finish step 2");
+                assert_eq!(verify_cmd.as_deref(), Some("echo ok"));
+                assert_eq!(cohort_id.as_deref(), Some("batch-42"));
+            }
+            other => panic!("expected Job::Continue, got {other:?}"),
+        }
+
+        let peer_del = Cli::try_parse_from([
+            "tau",
+            "peer",
+            "delegate",
+            "peer-alpha",
+            "--prompt",
+            "remote check",
+            "--local-profile",
+            "main",
+            "--cohort",
+            "cross-1",
+        ])
+        .unwrap();
+        match peer_del.command {
+            Commands::Peer {
+                action:
+                    PeerAction::Delegate {
+                        peer,
+                        local_profile,
+                        cohort_id,
+                        ..
+                    },
+            } => {
+                assert_eq!(peer, "peer-alpha");
+                assert_eq!(local_profile.as_deref(), Some("main"));
+                assert_eq!(cohort_id.as_deref(), Some("cross-1"));
+            }
+            other => panic!("expected Peer::Delegate, got {other:?}"),
+        }
+
+        let board_create = Cli::try_parse_from([
+            "tau",
+            "board",
+            "create",
+            "--title",
+            "Verify release",
+            "--verify",
+            "cargo test",
+        ])
+        .unwrap();
+        match board_create.command {
+            Commands::Board {
+                action: BoardAction::Create { verify_cmd, .. },
+                ..
+            } => {
+                assert_eq!(verify_cmd.as_deref(), Some("cargo test"));
+            }
+            other => panic!("expected Board::Create, got {other:?}"),
         }
     }
 }

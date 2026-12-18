@@ -758,6 +758,7 @@ async fn worker_empty_output_after_tools_sends_one_shot_warm_summary_nudge() {
             max_nudges: Some(2),
             retry_of: None,
             notify: true,
+            ..Default::default()
         })
         .await
         .unwrap();

@@ -15,6 +15,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::db::unix_now;
 pub use crate::kanban::BoardCard;
@@ -63,6 +64,73 @@ pub struct CreateTaskInput {
     pub parent_ids: Vec<String>,
     #[serde(default)]
     pub actor: Option<String>,
+    #[serde(default)]
+    pub verify_cmd: Option<String>,
+}
+
+/// One durable row from `task_events`, consumed in cursor order by the Kanban transition notifier.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskEventRow {
+    pub id: i64,
+    pub task_id: String,
+    pub event_type: String,
+    pub actor: String,
+    pub detail: String,
+    pub created_at: i64,
+}
+
+/// Per-card Telegram/profile subscriber stored in `task_subscriptions`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskSubscriptionRow {
+    pub id: i64,
+    pub task_id: String,
+    pub profile_name: String,
+    pub chat_id: i64,
+    pub thread_id: Option<i64>,
+    pub created_at: i64,
+}
+
+/// One durable row from `task_proofs`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskProofRow {
+    pub id: i64,
+    pub task_id: String,
+    pub kind: String,
+    pub value: String,
+    pub created_at: i64,
+}
+
+/// Format an objective, deterministic `--verify` execution proof string suitable for `task_proofs`.
+pub fn format_verify_proof(
+    cmd: &str,
+    exit_code: Option<i32>,
+    output: &str,
+    git_head: Option<&str>,
+) -> String {
+    let exit_label = exit_code
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "timeout/spawn-error".to_string());
+    let digest = Sha256::digest(output.as_bytes());
+    let sha_hex = format!("{digest:x}");
+    let short_sha = &sha_hex[..16.min(sha_hex.len())];
+    let trimmed_out = output.trim();
+    let snippet = if trimmed_out.is_empty() {
+        "(no output)".to_string()
+    } else if trimmed_out.chars().count() <= 400 {
+        trimmed_out.replace('\n', " | ")
+    } else {
+        let head: String = trimmed_out.chars().take(400).collect();
+        format!("{}…", head.replace('\n', " | "))
+    };
+    let head_part = git_head
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|h| format!(" git_head={h}"))
+        .unwrap_or_default();
+    format!(
+        "cmd=`{}` exit={exit_label} output_sha256={short_sha}{head_part} output=\"{snippet}\"",
+        cmd.trim()
+    )
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -261,18 +329,23 @@ impl BoardStore {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let verify_cmd = input
+            .verify_cmd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
         tx.execute(
             "INSERT INTO tasks (
                 id, title, notes, status, assignee, priority, origin, idempotency_key,
                 scheduled_at, deadline_at, claim_worker, claim_expires_at,
                 block_kind, block_recurrences, consecutive_failures, max_retries,
-                created_by_card_id, summary, created_at, updated_at, completed_at
+                created_by_card_id, summary, created_at, updated_at, completed_at, verify_cmd
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                 ?9, ?10, NULL, NULL,
                 NULL, 0, 0, ?11,
-                ?12, '', ?13, ?13, ?14
+                ?12, '', ?13, ?13, ?14, ?15
              )",
             params![
                 id,
@@ -289,6 +362,7 @@ impl BoardStore {
                 created_by,
                 now,
                 completed_at,
+                verify_cmd,
             ],
         )
         .with_context(|| format!("failed to insert task '{id}'"))?;
@@ -683,6 +757,244 @@ impl BoardStore {
         record_event(&tx, id, "commented", author.trim(), body, now)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Record a structured proof entry in `task_proofs` and emit a `proof_added` event.
+    pub fn add_proof(&self, task_id: &str, kind: &str, value: &str, actor: &str) -> Result<i64> {
+        let val = value.trim();
+        if val.is_empty() {
+            bail!("proof value must not be empty");
+        }
+        let kind_clean = kind.trim();
+        let effective_kind = if kind_clean.is_empty() {
+            infer_proof_kind(val)
+        } else {
+            kind_clean
+        };
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_task_exists(&tx, task_id)?;
+        let now = unix_now();
+        tx.execute(
+            "INSERT INTO task_proofs (task_id, kind, value, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![task_id, effective_kind, val, now],
+        )?;
+        let proof_id = tx.last_insert_rowid();
+        tx.execute(
+            "UPDATE tasks SET updated_at = ?1 WHERE id = ?2",
+            params![now, task_id],
+        )?;
+        record_event(
+            &tx,
+            task_id,
+            "proof_added",
+            actor.trim(),
+            &format!("kind={effective_kind} value={val}"),
+            now,
+        )?;
+        tx.commit()?;
+        Ok(proof_id)
+    }
+
+    /// Record an objective `--verify` execution result into `task_proofs` (`kind = "verify_exec"`).
+    pub fn record_verify_proof(
+        &self,
+        task_id: &str,
+        cmd: &str,
+        exit_code: Option<i32>,
+        output: &str,
+        git_head: Option<&str>,
+        actor: &str,
+    ) -> Result<i64> {
+        let formatted = format_verify_proof(cmd, exit_code, output, git_head);
+        self.add_proof(task_id, "verify_exec", &formatted, actor)
+    }
+
+    /// List all proof rows stored for a task in chronological order.
+    pub fn list_proofs(&self, task_id: &str) -> Result<Vec<TaskProofRow>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, task_id, kind, value, created_at
+             FROM task_proofs
+             WHERE task_id = ?1
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![task_id], |r| {
+                Ok(TaskProofRow {
+                    id: r.get(0)?,
+                    task_id: r.get(1)?,
+                    kind: r.get(2)?,
+                    value: r.get(3)?,
+                    created_at: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Transition a task's status explicitly (e.g. into `review`, `blocked`, `archived`), emitting
+    /// a dedicated event in `task_events` and cleaning up subscriptions on `archived`.
+    pub fn set_status(
+        &self,
+        id: &str,
+        new_status: &str,
+        actor: &str,
+        reason: Option<&str>,
+    ) -> Result<BoardCard> {
+        let status = validate_status(new_status)?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_task_exists(&tx, id)?;
+        let now = unix_now();
+        let completed_at = if status == "done" { Some(now) } else { None };
+        tx.execute(
+            "UPDATE tasks
+             SET status = ?1,
+                 claim_worker = CASE WHEN ?1 = 'running' THEN claim_worker ELSE NULL END,
+                 claim_expires_at = CASE WHEN ?1 = 'running' THEN claim_expires_at ELSE NULL END,
+                 updated_at = ?2,
+                 completed_at = COALESCE(?3, completed_at)
+             WHERE id = ?4",
+            params![status, now, completed_at, id],
+        )?;
+        if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+            tx.execute(
+                "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![id, actor.trim(), r, now],
+            )?;
+        }
+        let event_type = match status {
+            "review" => "review",
+            "blocked" => "blocked",
+            "archived" => "archived",
+            "done" => "completed",
+            _ => "status_changed",
+        };
+        let detail = reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|r| format!("status={status} reason={r}"))
+            .unwrap_or_else(|| format!("status={status}"));
+        record_event(&tx, id, event_type, actor.trim(), &detail, now)?;
+        if status == "archived" {
+            tx.execute(
+                "DELETE FROM task_subscriptions WHERE task_id = ?1",
+                params![id],
+            )?;
+        }
+        let card = load_card(&tx, id)?;
+        tx.commit()?;
+        Ok(card)
+    }
+
+    /// Subscribe `(profile_name, chat_id, thread_id)` to state-transition notifications for `task_id`.
+    pub fn subscribe_task(
+        &self,
+        task_id: &str,
+        profile_name: &str,
+        chat_id: i64,
+        thread_id: Option<i64>,
+    ) -> Result<()> {
+        if chat_id == 0 {
+            return Ok(());
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_task_exists(&tx, task_id)?;
+        let now = unix_now();
+        let norm_thread = crate::telegram::normalize_thread_id(thread_id);
+        tx.execute(
+            "INSERT OR IGNORE INTO task_subscriptions (task_id, profile_name, chat_id, thread_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![task_id, profile_name.trim(), chat_id, norm_thread, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// List all notification subscribers for a given task.
+    pub fn list_task_subscriptions(&self, task_id: &str) -> Result<Vec<TaskSubscriptionRow>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, task_id, profile_name, chat_id, thread_id, created_at
+             FROM task_subscriptions
+             WHERE task_id = ?1
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![task_id], |r| {
+                Ok(TaskSubscriptionRow {
+                    id: r.get(0)?,
+                    task_id: r.get(1)?,
+                    profile_name: r.get(2)?,
+                    chat_id: r.get(3)?,
+                    thread_id: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Remove all notification subscriptions for `task_id`.
+    pub fn unsubscribe_task(&self, task_id: &str) -> Result<usize> {
+        let conn = self.lock_conn()?;
+        let deleted = conn.execute(
+            "DELETE FROM task_subscriptions WHERE task_id = ?1",
+            params![task_id],
+        )?;
+        Ok(deleted)
+    }
+
+    /// Read a durable event cursor from `board_meta` (defaults to `0` when absent).
+    pub fn get_notifier_cursor(&self, cursor_key: &str) -> Result<i64> {
+        let conn = self.lock_conn()?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM board_meta WHERE key = ?1",
+                params![cursor_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0))
+    }
+
+    /// Persist a durable event cursor into `board_meta`.
+    pub fn set_notifier_cursor(&self, cursor_key: &str, event_id: i64) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO board_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![cursor_key, event_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// List `task_events` strictly after `after_id`, ordered ascending by `id`.
+    pub fn list_events_after(&self, after_id: i64, limit: usize) -> Result<Vec<TaskEventRow>> {
+        let conn = self.lock_conn()?;
+        let cap = limit.clamp(1, 500) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT id, task_id, event_type, actor, detail, created_at
+             FROM task_events
+             WHERE id > ?1
+             ORDER BY id ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![after_id, cap], |r| {
+                Ok(TaskEventRow {
+                    id: r.get(0)?,
+                    task_id: r.get(1)?,
+                    event_type: r.get(2)?,
+                    actor: r.get(3)?,
+                    detail: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     pub fn add_label(&self, id: &str, label: &str) -> Result<()> {
@@ -1404,6 +1716,41 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
             ",
         )?;
     }
+    if version < 2 {
+        let cols: HashSet<String> = conn
+            .prepare("PRAGMA table_info(tasks)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .collect();
+        if !cols.contains("verify_cmd") {
+            conn.execute("ALTER TABLE tasks ADD COLUMN verify_cmd TEXT", [])?;
+        }
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS task_subscriptions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                profile_name TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                thread_id INTEGER,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_task_subscriptions_unique
+                ON task_subscriptions (task_id, profile_name, chat_id, COALESCE(thread_id, 0));
+
+            CREATE INDEX IF NOT EXISTS idx_task_subscriptions_task
+                ON task_subscriptions (task_id);
+
+            CREATE TABLE IF NOT EXISTS board_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            PRAGMA user_version = 2;
+            ",
+        )?;
+    }
     Ok(())
 }
 
@@ -1619,6 +1966,7 @@ pub async fn record_trigger_outcome_and_escalate(
                 labels: vec!["trigger-fault".to_string(), dedup_clone],
                 parent_ids: Vec::new(),
                 actor: Some("tau-trigger".to_string()),
+                verify_cmd: None,
             })?;
             Ok((Some(card.id), None))
         })
@@ -1781,7 +2129,7 @@ fn recompute_ready(tx: &Transaction<'_>, completed_parent_id: &str, actor: &str,
 fn load_card(conn: &Connection, id: &str) -> Result<BoardCard> {
     let mut card = conn
         .query_row(
-            "SELECT id, title, notes, assignee, status, priority, origin, deadline_at, scheduled_at
+            "SELECT id, title, notes, assignee, status, priority, origin, deadline_at, scheduled_at, verify_cmd
              FROM tasks WHERE id = ?1",
             params![id],
             |r| {
@@ -1800,6 +2148,7 @@ fn load_card(conn: &Connection, id: &str) -> Result<BoardCard> {
                     proofs: Vec::new(),
                     parent_ids: Vec::new(),
                     child_ids: Vec::new(),
+                    verify_cmd: r.get(9)?,
                 })
             },
         )

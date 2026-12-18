@@ -974,7 +974,9 @@ impl ProfileRunner {
                     • `/bg <task>` / `/delegate <task>` — run a task in a detached background worker\n\
                     • `/solveit <task>` — background Sonnet worker, captcha clicks authorized\n\
                     • `/jobs` — live background jobs card (peek, refresh, cancel)\n\
-                    • `/steer [job_id|bg] <msg>` — steer active turn or running background job mid-flight\n\
+                    • `/steer [job_id|bg] <msg>` — soft-steer active turn or running background job mid-flight\n\
+                    • `/followup <msg>` — queue a follow-up message to run right after the current turn without interrupting\n\
+                    • `/queue [followup|steer]` — view or switch busy-chat queue mode (`followup` default | `steer`)\n\
                     • `/cancel [job_id|all]` — abort active turn, a specific job, or all\n\
                     • `/pause` / `/resume_hub` — pause or resume background dispatch\n\
                     • `/update [check|force]` — update tau from the configured source (detached restart)",
@@ -1129,6 +1131,7 @@ impl ProfileRunner {
                         done_when: None,
                         max_nudges: None,
                         retry_of: None,
+                        ..Default::default()
                     })
                     .await
                 {
@@ -1321,13 +1324,13 @@ impl ProfileRunner {
                     let _ = tg
                         .send_message_in_thread(
                             chat_id,
-                            "🔀 Steering — cancelling current turn and running your new message next.",
+                            "🔀 Steering — settling current tool boundary and running your new message next on this warm session.",
                             false,
                             Some(message_id),
                             thread_id,
                         )
                         .await;
-                    let _ = self.cancel_active_turn(target).await;
+                    let _ = self.steer_active_interactive_turn(target).await;
                     return true;
                 }
 
@@ -1382,13 +1385,13 @@ impl ProfileRunner {
                     let _ = tg
                         .send_message_in_thread(
                             chat_id,
-                            "🔀 Steering — cancelling current turn and running your new message next.",
+                            "🔀 Steering — settling current tool boundary and running your new message next on this warm session.",
                             false,
                             Some(message_id),
                             thread_id,
                         )
                         .await;
-                    let _ = self.cancel_active_turn(target).await;
+                    let _ = self.steer_active_interactive_turn(target).await;
                 } else {
                     let runner = Arc::clone(self);
                     let prompt_input = PromptInput {
@@ -1405,6 +1408,160 @@ impl ProfileRunner {
                             )
                             .await;
                     });
+                }
+                true
+            }
+            "/followup" => {
+                if arg.is_empty() {
+                    let _ = tg
+                        .send_message_in_thread(
+                            chat_id,
+                            "Usage: `/followup <message>` — queues a follow-up prompt to run immediately after the active turn finishes without interrupting it.",
+                            true,
+                            Some(message_id),
+                            thread_id,
+                        )
+                        .await;
+                    return true;
+                }
+                let (run_now, send_notice) = {
+                    let mut map = self.chat_queues.lock().await;
+                    let entry = map.entry(target).or_default();
+                    if entry.running {
+                        let is_first = match entry.pending.as_mut() {
+                            Some(existing) => {
+                                if !existing.text.is_empty() {
+                                    existing.text.push_str("\n\n");
+                                }
+                                existing.text.push_str(arg);
+                                existing.last_message_id = message_id;
+                                existing.prompt_count += 1;
+                                false
+                            }
+                            None => {
+                                entry.pending = Some(PendingPrompt {
+                                    text: arg.to_string(),
+                                    attachments: Vec::new(),
+                                    last_message_id: message_id,
+                                    busy_notice_msg_id: None,
+                                    prompt_count: 1,
+                                    is_private_chat,
+                                });
+                                true
+                            }
+                        };
+                        (false, is_first)
+                    } else {
+                        entry.running = true;
+                        (true, false)
+                    }
+                };
+                if run_now {
+                    let runner = Arc::clone(self);
+                    let prompt_input = PromptInput {
+                        text: arg.to_string(),
+                        attachments: Vec::new(),
+                    };
+                    tokio::spawn(async move {
+                        runner
+                            .run_interactive_drain_loop(
+                                target,
+                                is_private_chat,
+                                prompt_input,
+                                Some(message_id),
+                            )
+                            .await;
+                    });
+                } else if send_notice {
+                    let buttons = vec![
+                        InlineButton {
+                            text: "🔀 Steer now".to_string(),
+                            callback_data: format!("busy:{chat_id}:steer"),
+                        },
+                        InlineButton {
+                            text: "🚀 Run in background".to_string(),
+                            callback_data: format!("busy:{chat_id}:bg"),
+                        },
+                        InlineButton {
+                            text: "🚫 Cancel current & run now".to_string(),
+                            callback_data: format!("busy:{chat_id}:cancel"),
+                        },
+                    ];
+                    let html = "📝 <b>Follow-up queued</b> — will run right after the current turn completes without interrupting it.";
+                    if let Ok(sent) = tg
+                        .send_html_with_keyboard_in_thread(chat_id, html, &buttons, None, thread_id)
+                        .await
+                    {
+                        let mut map = self.chat_queues.lock().await;
+                        if let Some(pending) = map.get_mut(&target).and_then(|s| s.pending.as_mut())
+                        {
+                            pending.busy_notice_msg_id = Some(sent.message_id);
+                        }
+                    }
+                } else {
+                    let _ = tg
+                        .send_message_in_thread(
+                            chat_id,
+                            "📝 Appended to queued follow-up message.",
+                            false,
+                            Some(message_id),
+                            thread_id,
+                        )
+                        .await;
+                }
+                true
+            }
+            "/queue" => {
+                if arg.is_empty() {
+                    let mode = self.effective_queue_mode(target);
+                    let label = match mode {
+                        QueueMode::Followup => "followup (queue without interrupting)",
+                        QueueMode::Steer => "steer (soft-steer active turn at tool boundary)",
+                    };
+                    let _ = tg
+                        .send_message_in_thread(
+                            chat_id,
+                            &format!(
+                                "📬 Queue mode: `{label}`.\nSwitch with `/queue followup` or `/queue steer`."
+                            ),
+                            true,
+                            Some(message_id),
+                            thread_id,
+                        )
+                        .await;
+                    return true;
+                }
+                let new_mode = match arg.trim().to_ascii_lowercase().as_str() {
+                    "followup" | "follow-up" | "queue" | "default" => Some(QueueMode::Followup),
+                    "steer" | "interrupt" => Some(QueueMode::Steer),
+                    _ => None,
+                };
+                match new_mode {
+                    Some(m) => {
+                        self.set_chat_queue_mode(target, m);
+                        let desc = match m {
+                            QueueMode::Followup => {
+                                "✅ Queue mode set to `followup` — new messages wait until the active turn finishes."
+                            }
+                            QueueMode::Steer => {
+                                "✅ Queue mode set to `steer` — new messages soft-steer the active turn at the next tool boundary."
+                            }
+                        };
+                        let _ = tg
+                            .send_message_in_thread(chat_id, desc, true, Some(message_id), thread_id)
+                            .await;
+                    }
+                    None => {
+                        let _ = tg
+                            .send_message_in_thread(
+                                chat_id,
+                                "Usage: `/queue [followup|steer]`",
+                                true,
+                                Some(message_id),
+                                thread_id,
+                            )
+                            .await;
+                    }
                 }
                 true
             }
@@ -2243,6 +2400,7 @@ impl ProfileRunner {
                     allow_mode_override: true,
                     timeout_secs_override: None,
                     reuse_session: None,
+                    resume_vendor_session_id: None,
                     interrupt_flag: None,
                     interrupt_notify: None,
                     use_worker_permissions: false,
@@ -3255,6 +3413,19 @@ impl ProfileRunner {
                 return;
             }
             match action {
+                "steer" => {
+                    tg.answer_callback_query(&cb.id, Some("Steering active turn")).await;
+                    let _ = tg
+                        .edit_message(
+                            chat_id,
+                            msg.message_id,
+                            "🔀 Soft-steering at tool boundary — running your queued message next on this warm session.",
+                            false,
+                            true,
+                        )
+                        .await;
+                    let _ = self.steer_active_interactive_turn(target).await;
+                }
                 "bg" => {
                     tg.answer_callback_query(&cb.id, Some("Moving to background")).await;
                     let popped = {
@@ -3289,6 +3460,7 @@ impl ProfileRunner {
                             done_when: None,
                             max_nudges: None,
                             retry_of: None,
+                            ..Default::default()
                         })
                         .await
                     {

@@ -141,7 +141,68 @@ pub struct BackgroundJobRow {
     pub parent_job_id: Option<String>,
     #[serde(default = "default_attempt_one")]
     pub attempt: u8,
+    #[serde(default)]
+    pub cohort_id: Option<String>,
+    #[serde(default)]
+    pub remote_peer: Option<String>,
+    #[serde(default)]
+    pub remote_job_id: Option<String>,
+    #[serde(default)]
+    pub vendor_session_id: Option<String>,
+    #[serde(default)]
+    pub tool_calls_count: u32,
+    #[serde(default)]
+    pub auto_resume_attempts: u8,
+    #[serde(default)]
+    pub resume_deadline: Option<i64>,
+    #[serde(default)]
+    pub last_tool: Option<String>,
+    #[serde(default)]
+    pub card_id: Option<String>,
+    #[serde(default)]
+    pub prompt_full: Option<String>,
 }
+
+impl Default for BackgroundJobRow {
+    fn default() -> Self {
+        Self {
+            job_id: String::new(),
+            profile_name: String::new(),
+            chat_id: 0,
+            thread_id: None,
+            backend_id: String::new(),
+            workspace: String::new(),
+            prompt_preview: String::new(),
+            status: "queued".to_string(),
+            result_path: None,
+            result_preview: None,
+            delivered_to_chat: false,
+            injected_to_context: false,
+            created_at: 0,
+            started_at: None,
+            finished_at: None,
+            notify: true,
+            parent_job_id: None,
+            attempt: 1,
+            cohort_id: None,
+            remote_peer: None,
+            remote_job_id: None,
+            vendor_session_id: None,
+            tool_calls_count: 0,
+            auto_resume_attempts: 0,
+            resume_deadline: None,
+            last_tool: None,
+            card_id: None,
+            prompt_full: None,
+        }
+    }
+}
+
+const BACKGROUND_JOB_SELECT_COLS: &str = "job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview, \
+status, result_path, result_preview, delivered_to_chat, injected_to_context, \
+created_at, started_at, finished_at, notify, parent_job_id, attempt, \
+cohort_id, remote_peer, remote_job_id, vendor_session_id, tool_calls_count, \
+auto_resume_attempts, resume_deadline, last_tool, card_id, prompt_full";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReviewCountersRow {
@@ -1113,8 +1174,11 @@ impl Db {
                 "INSERT INTO background_jobs
                  (job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview, status,
                   result_path, result_preview, delivered_to_chat, injected_to_context,
-                  created_at, started_at, finished_at, notify, parent_job_id, attempt)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                  created_at, started_at, finished_at, notify, parent_job_id, attempt,
+                  cohort_id, remote_peer, remote_job_id, vendor_session_id, tool_calls_count,
+                  auto_resume_attempts, resume_deadline, last_tool, card_id, prompt_full)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
+                         ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
                 params![
                     row.job_id,
                     row.profile_name,
@@ -1134,6 +1198,16 @@ impl Db {
                     if row.notify { 1 } else { 0 },
                     row.parent_job_id,
                     i64::from(row.attempt.max(1)),
+                    row.cohort_id,
+                    row.remote_peer,
+                    row.remote_job_id,
+                    row.vendor_session_id,
+                    i64::from(row.tool_calls_count),
+                    i64::from(row.auto_resume_attempts),
+                    row.resume_deadline,
+                    row.last_tool,
+                    row.card_id,
+                    row.prompt_full,
                 ],
             )?;
             Ok(())
@@ -1266,16 +1340,110 @@ impl Db {
         .await
     }
 
+    pub async fn update_background_job_vendor_session(
+        &self,
+        job_id: String,
+        vendor_session_id: String,
+    ) -> Result<()> {
+        self.exec(move |conn| {
+            conn.execute(
+                "UPDATE background_jobs
+                 SET vendor_session_id = ?2
+                 WHERE job_id = ?1",
+                params![job_id, vendor_session_id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn update_background_job_progress_meta(
+        &self,
+        job_id: String,
+        tool_calls_count: u32,
+        last_tool: Option<String>,
+    ) -> Result<()> {
+        self.exec(move |conn| {
+            conn.execute(
+                "UPDATE background_jobs
+                 SET tool_calls_count = MAX(tool_calls_count, ?2),
+                     last_tool = COALESCE(?3, last_tool)
+                 WHERE job_id = ?1",
+                params![job_id, i64::from(tool_calls_count), last_tool],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn increment_background_job_auto_resume(&self, job_id: String) -> Result<u8> {
+        self.exec(move |conn| {
+            conn.execute(
+                "UPDATE background_jobs
+                 SET auto_resume_attempts = auto_resume_attempts + 1
+                 WHERE job_id = ?1",
+                params![job_id],
+            )?;
+            let next: i64 = conn
+                .query_row(
+                    "SELECT auto_resume_attempts FROM background_jobs WHERE job_id = ?1",
+                    params![job_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            Ok(next.clamp(0, u8::MAX as i64) as u8)
+        })
+        .await
+    }
+
+    pub async fn list_background_jobs_by_cohort(
+        &self,
+        cohort_id: String,
+    ) -> Result<Vec<BackgroundJobRow>> {
+        self.exec(move |conn| {
+            let sql = format!(
+                "SELECT {BACKGROUND_JOB_SELECT_COLS}
+                 FROM background_jobs
+                 WHERE cohort_id = ?1
+                 ORDER BY created_at ASC, job_id ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(params![cohort_id], map_background_job_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn list_active_peer_jobs(&self) -> Result<Vec<BackgroundJobRow>> {
+        self.exec(move |conn| {
+            let sql = format!(
+                "SELECT {BACKGROUND_JOB_SELECT_COLS}
+                 FROM background_jobs
+                 WHERE remote_peer IS NOT NULL
+                   AND remote_job_id IS NOT NULL
+                   AND status IN ('running', 'queued', 'finishing', 'steering')
+                 ORDER BY created_at ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map([], map_background_job_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
     pub async fn list_non_terminal_background_jobs(&self) -> Result<Vec<BackgroundJobRow>> {
         self.exec(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview,
-                        status, result_path, result_preview, delivered_to_chat, injected_to_context,
-                        created_at, started_at, finished_at, notify, parent_job_id, attempt
+            let sql = format!(
+                "SELECT {BACKGROUND_JOB_SELECT_COLS}
                  FROM background_jobs
                  WHERE status IN ('running', 'queued', 'finishing', 'steering')
-                 ORDER BY created_at ASC",
-            )?;
+                 ORDER BY created_at ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt
                 .query_map([], map_background_job_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1292,18 +1460,17 @@ impl Db {
         since_ts: i64,
     ) -> Result<Vec<BackgroundJobRow>> {
         self.exec(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview,
-                        status, result_path, result_preview, delivered_to_chat, injected_to_context,
-                        created_at, started_at, finished_at, notify, parent_job_id, attempt
+            let sql = format!(
+                "SELECT {BACKGROUND_JOB_SELECT_COLS}
                  FROM background_jobs
                  WHERE status IN ('completed', 'failed', 'timed_out', 'interrupted')
                    AND notify = 1
                    AND chat_id != 0
                    AND delivered_to_chat = 0
                    AND COALESCE(finished_at, created_at) >= ?1
-                 ORDER BY COALESCE(finished_at, created_at) ASC, created_at ASC",
-            )?;
+                 ORDER BY COALESCE(finished_at, created_at) ASC, created_at ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt
                 .query_map(params![since_ts], map_background_job_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1324,10 +1491,8 @@ impl Db {
     ) -> Result<Vec<BackgroundJobRow>> {
         let cap = limit.clamp(1, 50) as i64;
         self.exec(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview,
-                        status, result_path, result_preview, delivered_to_chat, injected_to_context,
-                        created_at, started_at, finished_at, notify, parent_job_id, attempt
+            let sql = format!(
+                "SELECT {BACKGROUND_JOB_SELECT_COLS}
                  FROM background_jobs
                  WHERE profile_name = ?1
                    AND chat_id = ?2
@@ -1338,8 +1503,9 @@ impl Db {
                  ORDER BY CASE WHEN status IN ('running', 'queued', 'finishing', 'steering') THEN 0 ELSE 1 END,
                           COALESCE(finished_at, created_at) DESC,
                           created_at DESC
-                 LIMIT ?4",
-            )?;
+                 LIMIT ?4"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt
                 .query_map(params![profile_name, chat_id, since_ts, cap], map_background_job_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1350,15 +1516,12 @@ impl Db {
 
     pub async fn get_background_job(&self, job_id: String) -> Result<Option<BackgroundJobRow>> {
         self.exec(move |conn| {
+            let sql = format!(
+                "SELECT {BACKGROUND_JOB_SELECT_COLS}
+                 FROM background_jobs WHERE job_id = ?1"
+            );
             let row = conn
-                .query_row(
-                    "SELECT job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview,
-                            status, result_path, result_preview, delivered_to_chat, injected_to_context,
-                            created_at, started_at, finished_at, notify, parent_job_id, attempt
-                     FROM background_jobs WHERE job_id = ?1",
-                    params![job_id],
-                    map_background_job_row,
-                )
+                .query_row(&sql, params![job_id], map_background_job_row)
                 .optional()?;
             Ok(row)
         })
@@ -1376,63 +1539,59 @@ impl Db {
             let mut rows = Vec::new();
             match (profile_name, chat_id) {
                 (Some(p), Some(cid)) => {
-                    let mut stmt = conn.prepare(
-                        "SELECT job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview,
-                                status, result_path, result_preview, delivered_to_chat, injected_to_context,
-                                created_at, started_at, finished_at, notify, parent_job_id, attempt
+                    let sql = format!(
+                        "SELECT {BACKGROUND_JOB_SELECT_COLS}
                          FROM background_jobs
                          WHERE profile_name = ?1 AND chat_id = ?2
                          ORDER BY CASE WHEN status IN ('running', 'queued', 'finishing', 'steering') THEN 0 ELSE 1 END,
                                   created_at DESC
-                         LIMIT ?3",
-                    )?;
+                         LIMIT ?3"
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
                     let mapped = stmt.query_map(params![p, cid, cap], map_background_job_row)?;
                     for item in mapped {
                         rows.push(item?);
                     }
                 }
                 (Some(p), None) => {
-                    let mut stmt = conn.prepare(
-                        "SELECT job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview,
-                                status, result_path, result_preview, delivered_to_chat, injected_to_context,
-                                created_at, started_at, finished_at, notify, parent_job_id, attempt
+                    let sql = format!(
+                        "SELECT {BACKGROUND_JOB_SELECT_COLS}
                          FROM background_jobs
                          WHERE profile_name = ?1
                          ORDER BY CASE WHEN status IN ('running', 'queued', 'finishing', 'steering') THEN 0 ELSE 1 END,
                                   created_at DESC
-                         LIMIT ?2",
-                    )?;
+                         LIMIT ?2"
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
                     let mapped = stmt.query_map(params![p, cap], map_background_job_row)?;
                     for item in mapped {
                         rows.push(item?);
                     }
                 }
                 (None, Some(cid)) => {
-                    let mut stmt = conn.prepare(
-                        "SELECT job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview,
-                                status, result_path, result_preview, delivered_to_chat, injected_to_context,
-                                created_at, started_at, finished_at, notify, parent_job_id, attempt
+                    let sql = format!(
+                        "SELECT {BACKGROUND_JOB_SELECT_COLS}
                          FROM background_jobs
                          WHERE chat_id = ?1
                          ORDER BY CASE WHEN status IN ('running', 'queued', 'finishing', 'steering') THEN 0 ELSE 1 END,
                                   created_at DESC
-                         LIMIT ?2",
-                    )?;
+                         LIMIT ?2"
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
                     let mapped = stmt.query_map(params![cid, cap], map_background_job_row)?;
                     for item in mapped {
                         rows.push(item?);
                     }
                 }
                 (None, None) => {
-                    let mut stmt = conn.prepare(
-                        "SELECT job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview,
-                                status, result_path, result_preview, delivered_to_chat, injected_to_context,
-                                created_at, started_at, finished_at, notify, parent_job_id, attempt
+                    let sql = format!(
+                        "SELECT {BACKGROUND_JOB_SELECT_COLS}
                          FROM background_jobs
                          ORDER BY CASE WHEN status IN ('running', 'queued', 'finishing', 'steering') THEN 0 ELSE 1 END,
                                   created_at DESC
-                         LIMIT ?1",
-                    )?;
+                         LIMIT ?1"
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
                     let mapped = stmt.query_map(params![cap], map_background_job_row)?;
                     for item in mapped {
                         rows.push(item?);
@@ -1509,17 +1668,16 @@ impl Db {
         self.exec(move |conn| {
             let excluded: std::collections::HashSet<String> = exclude_ids.into_iter().collect();
             let tx = conn.transaction()?;
-            let mut stmt = tx.prepare(
-                "SELECT job_id, profile_name, chat_id, thread_id, backend_id, workspace, prompt_preview,
-                        status, result_path, result_preview, delivered_to_chat, injected_to_context,
-                        created_at, started_at, finished_at, notify, parent_job_id, attempt
+            let sql = format!(
+                "SELECT {BACKGROUND_JOB_SELECT_COLS}
                  FROM background_jobs
                  WHERE profile_name = ?1
                    AND chat_id = ?2
                    AND injected_to_context = 0
                    AND status IN ('completed', 'failed', 'cancelled', 'timed_out', 'interrupted')
-                 ORDER BY COALESCE(finished_at, created_at) ASC, created_at ASC",
-            )?;
+                 ORDER BY COALESCE(finished_at, created_at) ASC, created_at ASC"
+            );
+            let mut stmt = tx.prepare(&sql)?;
             let mut rows: Vec<BackgroundJobRow> = stmt
                 .query_map(params![profile_name, chat_id], map_background_job_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
@@ -2271,6 +2429,52 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
 
         conn.execute_batch("PRAGMA user_version = 8;")?;
     }
+    if version < 9 {
+        let has_bg_jobs: bool = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'background_jobs'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if has_bg_jobs {
+            let cols: std::collections::HashSet<String> = conn
+                .prepare("PRAGMA table_info(background_jobs)")?
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            let additions: &[(&str, &str)] = &[
+                ("cohort_id", "ALTER TABLE background_jobs ADD COLUMN cohort_id TEXT"),
+                ("remote_peer", "ALTER TABLE background_jobs ADD COLUMN remote_peer TEXT"),
+                ("remote_job_id", "ALTER TABLE background_jobs ADD COLUMN remote_job_id TEXT"),
+                ("vendor_session_id", "ALTER TABLE background_jobs ADD COLUMN vendor_session_id TEXT"),
+                (
+                    "tool_calls_count",
+                    "ALTER TABLE background_jobs ADD COLUMN tool_calls_count INTEGER NOT NULL DEFAULT 0",
+                ),
+                (
+                    "auto_resume_attempts",
+                    "ALTER TABLE background_jobs ADD COLUMN auto_resume_attempts INTEGER NOT NULL DEFAULT 0",
+                ),
+                ("resume_deadline", "ALTER TABLE background_jobs ADD COLUMN resume_deadline INTEGER"),
+                ("last_tool", "ALTER TABLE background_jobs ADD COLUMN last_tool TEXT"),
+                ("card_id", "ALTER TABLE background_jobs ADD COLUMN card_id TEXT"),
+                ("prompt_full", "ALTER TABLE background_jobs ADD COLUMN prompt_full TEXT"),
+            ];
+            for (col, ddl) in additions {
+                if !cols.contains(*col) {
+                    conn.execute(ddl, [])?;
+                }
+            }
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_background_jobs_cohort
+                    ON background_jobs (cohort_id)
+                    WHERE cohort_id IS NOT NULL;",
+            )?;
+        }
+        conn.execute_batch("PRAGMA user_version = 9;")?;
+    }
     Ok(())
 }
 
@@ -2336,6 +2540,8 @@ fn map_pending_rule_proposal_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Pend
 
 fn map_background_job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BackgroundJobRow> {
     let attempt_raw: i64 = r.get(17)?;
+    let tool_calls_raw: i64 = r.get(22)?;
+    let auto_resume_raw: i64 = r.get(23)?;
     Ok(BackgroundJobRow {
         job_id: r.get(0)?,
         profile_name: r.get(1)?,
@@ -2355,6 +2561,16 @@ fn map_background_job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BackgroundJ
         notify: r.get::<_, i64>(15)? != 0,
         parent_job_id: r.get(16)?,
         attempt: attempt_raw.clamp(1, u8::MAX as i64) as u8,
+        cohort_id: r.get(18)?,
+        remote_peer: r.get(19)?,
+        remote_job_id: r.get(20)?,
+        vendor_session_id: r.get(21)?,
+        tool_calls_count: tool_calls_raw.clamp(0, u32::MAX as i64) as u32,
+        auto_resume_attempts: auto_resume_raw.clamp(0, u8::MAX as i64) as u8,
+        resume_deadline: r.get(24)?,
+        last_tool: r.get(25)?,
+        card_id: r.get(26)?,
+        prompt_full: r.get(27)?,
     })
 }
 
@@ -2419,6 +2635,7 @@ mod tests {
             notify: true,
             parent_job_id: None,
             attempt: 1,
+            ..Default::default()
         })
         .await
         .unwrap();

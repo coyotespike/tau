@@ -433,6 +433,7 @@ async fn live_job_progress_http_endpoints_and_ring_buffer_updates() {
             done_when: None,
             max_nudges: None,
             retry_of: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -588,6 +589,7 @@ async fn telegram_jobs_card_peek_refresh_back_and_cancel_callbacks() {
         notify: true,
         parent_job_id: None,
         attempt: 1,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -609,6 +611,7 @@ async fn telegram_jobs_card_peek_refresh_back_and_cancel_callbacks() {
             done_when: None,
             max_nudges: None,
             retry_of: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -791,6 +794,7 @@ async fn telegram_jobs_callbacks_enforce_auth_and_chat_scoping() {
             done_when: None,
             max_nudges: None,
             retry_of: None,
+            ..Default::default()
         })
         .await
         .unwrap();

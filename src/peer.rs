@@ -145,6 +145,15 @@ pub struct PeerDelegateResult {
     pub waited: bool,
 }
 
+/// Snapshot of a remote peer background job (`GET /jobs/{job_id}`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerJobStatus {
+    pub job_id: String,
+    pub status: String,
+    pub summary: Option<String>,
+    pub error: Option<String>,
+}
+
 /// Authenticated HTTP client for a single configured peer hub.
 pub struct PeerClient {
     peer_name: String,
@@ -483,7 +492,10 @@ impl PeerClient {
                 .get("status")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if matches!(st, "completed" | "failed" | "cancelled" | "timed_out") {
+            if matches!(
+                st,
+                "completed" | "failed" | "cancelled" | "timed_out" | "interrupted"
+            ) {
                 return Ok(PeerDelegateResult {
                     peer: self.peer_name.clone(),
                     profile: target_profile,
@@ -492,6 +504,7 @@ impl PeerClient {
                     detail: None,
                     summary: job_val
                         .get("summary")
+                        .or_else(|| job_val.get("result_preview"))
                         .and_then(Value::as_str)
                         .map(str::to_string),
                     error: job_val
@@ -502,6 +515,53 @@ impl PeerClient {
                 });
             }
         }
+    }
+
+    /// Fetch the current status of a remote peer job (`GET {peer.url}/jobs/{job_id}`).
+    pub async fn get_job_status(&self, job_id: &str) -> Result<PeerJobStatus> {
+        let token = self.require_token()?;
+        let clean_job_id = validate_path_segment("job_id", job_id)?;
+        let poll_url = format!("{}/jobs/{clean_job_id}", self.peer.url);
+        let resp = self
+            .client
+            .get(&poll_url)
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .with_context(|| format!("failed GET to {poll_url}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            bail!(
+                "peer '{}' job status '{}' failed (HTTP {}): {}",
+                self.peer_name,
+                clean_job_id,
+                status.as_u16(),
+                text
+            );
+        }
+        let val: Value = serde_json::from_str(&text)
+            .with_context(|| format!("invalid JSON from {poll_url}: {text}"))?;
+        let st = val
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let summary = val
+            .get("summary")
+            .or_else(|| val.get("result_preview"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let error = val
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        Ok(PeerJobStatus {
+            job_id: clean_job_id.to_string(),
+            status: st,
+            summary,
+            error,
+        })
     }
 }
 

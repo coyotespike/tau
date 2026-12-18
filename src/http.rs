@@ -24,7 +24,10 @@ use crate::config::{
     check_workspace_not_forbidden, expand_tilde_str, HttpTokenConfig, ResolvedConfig,
 };
 use crate::db::Db;
-use crate::jobs::{DelegateRequest, JobStatusView, SteerError};
+use crate::jobs::{
+    ContinueError, ContinueJobRequest, DelegateRequest, JobStatusView, PeerDelegateTrackRequest,
+    SteerError,
+};
 use crate::session::{ProfileRunner, TriggerRequest};
 use crate::telegram::MAX_ATTACHMENT_BYTES;
 
@@ -127,6 +130,10 @@ pub struct DelegatePayload {
     pub max_nudges: Option<u8>,
     #[serde(default)]
     pub retry_of: Option<String>,
+    #[serde(default, alias = "cohort")]
+    pub cohort_id: Option<String>,
+    #[serde(default)]
+    pub card_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -149,6 +156,44 @@ pub struct JobsQuery {
 #[derive(Debug, Deserialize)]
 pub struct SteerJobPayload {
     pub prompt: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ContinueJobPayload {
+    pub prompt: String,
+    #[serde(default)]
+    pub verify_cmd: Option<String>,
+    #[serde(default)]
+    pub done_when: Option<String>,
+    #[serde(default)]
+    pub max_nudges: Option<u8>,
+    #[serde(default, alias = "cohort")]
+    pub cohort_id: Option<String>,
+    #[serde(default)]
+    pub notify: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PeerDelegateHttpPayload {
+    pub peer: String,
+    pub local_profile: String,
+    #[serde(default)]
+    pub remote_profile: Option<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub backend: Option<String>,
+    #[serde(default)]
+    pub chat_id: Option<i64>,
+    #[serde(default)]
+    pub thread_id: Option<i64>,
+    #[serde(default = "default_true")]
+    pub notify: bool,
+    #[serde(default = "default_true")]
+    pub remote_notify: bool,
+    #[serde(default, alias = "cohort")]
+    pub cohort_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -183,6 +228,8 @@ pub struct CreateBoardCardPayload {
     pub wake_at: Option<Value>,
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub verify_cmd: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -212,7 +259,9 @@ pub fn build_router(state: HttpState, max_body_bytes: usize) -> Router {
         .route("/jobs", get(handle_list_jobs))
         .route("/jobs/{job_id}", get(handle_get_job))
         .route("/jobs/{job_id}/steer", post(handle_steer_job))
+        .route("/jobs/{job_id}/continue", post(handle_continue_job))
         .route("/jobs/{job_id}/cancel", post(handle_cancel_job))
+        .route("/peer/delegate", post(handle_peer_delegate))
         .route("/review", post(handle_review))
         .route("/board/cards", post(handle_create_board_card))
         .route("/board/cards/{id}", get(handle_get_board_card))
@@ -738,6 +787,11 @@ async fn handle_delegate(
             done_when: payload.done_when,
             max_nudges: payload.max_nudges,
             retry_of: payload.retry_of,
+            cohort_id: payload.cohort_id,
+            card_id: payload.card_id,
+            resume_vendor_session_id: None,
+            auto_resume_attempts: 0,
+            resume_deadline: None,
         })
         .await
     {
@@ -916,6 +970,259 @@ async fn handle_steer_job(
         Err(SteerError::Internal(msg)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": msg })),
+        ),
+    }
+}
+
+async fn handle_continue_job(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    AxumPath(job_id): AxumPath<String>,
+    Json(payload): Json<ContinueJobPayload>,
+) -> (StatusCode, Json<Value>) {
+    if !check_host_header(&headers, &state.allowed_hosts) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "invalid Host header" })),
+        );
+    }
+    let Some(token_cfg) = authenticate_bearer(&headers, &state.scoped_tokens) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "missing or invalid Bearer token" })),
+        );
+    };
+    if !token_cfg
+        .targets
+        .iter()
+        .any(|t| t == "delegate" || t == "isolated")
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": format!(
+                    "token '{}' not scoped for target 'delegate' or 'isolated'",
+                    token_cfg.name
+                )
+            })),
+        );
+    }
+    if state.db.is_paused().await.unwrap_or(false) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "tau hub is paused" })),
+        );
+    }
+    if payload.prompt.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "prompt must not be empty" })),
+        );
+    }
+
+    let job = match state.db.get_background_job(job_id.clone()).await {
+        Ok(Some(j)) => j,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("job '{job_id}' not found") })),
+            );
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            );
+        }
+    };
+
+    if !token_cfg.profiles.iter().any(|p| p == &job.profile_name) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": format!(
+                    "token '{}' not scoped for profile '{}'",
+                    token_cfg.name, job.profile_name
+                )
+            })),
+        );
+    }
+
+    let Some(runner) = state.runners.get(&job.profile_name).cloned() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("profile '{}' is not active", job.profile_name) })),
+        );
+    };
+
+    match runner
+        .jobs
+        .continue_job(
+            &job_id,
+            ContinueJobRequest {
+                prompt: payload.prompt,
+                verify_cmd: payload.verify_cmd,
+                done_when: payload.done_when,
+                max_nudges: payload.max_nudges,
+                cohort_id: payload.cohort_id,
+                notify: payload.notify,
+            },
+        )
+        .await
+    {
+        Ok(accepted) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "ok": true,
+                "job_id": accepted.job_id,
+                "parent_job_id": job_id,
+                "status": accepted.status,
+            })),
+        ),
+        Err(ContinueError::NotFound(id)) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("job '{id}' not found") })),
+        ),
+        Err(ContinueError::StillActive { job_id, status }) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!("job '{job_id}' is still active (status: '{status}')"),
+                "status": status,
+            })),
+        ),
+        Err(ContinueError::NoResumableSession(id)) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "error": format!("job '{id}' has no saved vendor_session_id to resume warmly")
+            })),
+        ),
+        Err(ContinueError::EmptyPrompt) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "prompt must not be empty" })),
+        ),
+        Err(ContinueError::Internal(msg)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": msg })),
+        ),
+    }
+}
+
+async fn handle_peer_delegate(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(payload): Json<PeerDelegateHttpPayload>,
+) -> (StatusCode, Json<Value>) {
+    if !check_host_header(&headers, &state.allowed_hosts) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "invalid Host header" })),
+        );
+    }
+    let Some(token_cfg) = authenticate_bearer(&headers, &state.scoped_tokens) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "missing or invalid Bearer token" })),
+        );
+    };
+    if !token_cfg
+        .profiles
+        .iter()
+        .any(|p| p == &payload.local_profile)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": format!(
+                    "token '{}' not scoped for profile '{}'",
+                    token_cfg.name, payload.local_profile
+                )
+            })),
+        );
+    }
+    if !token_cfg
+        .targets
+        .iter()
+        .any(|t| t == "delegate" || t == "isolated")
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": format!(
+                    "token '{}' not scoped for target 'delegate' or 'isolated'",
+                    token_cfg.name
+                )
+            })),
+        );
+    }
+    if state.db.is_paused().await.unwrap_or(false) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "tau hub is paused" })),
+        );
+    }
+    if payload.prompt.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "prompt must not be empty" })),
+        );
+    }
+    let Some(runner) = state.runners.get(&payload.local_profile).cloned() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("profile '{}' is not active", payload.local_profile) })),
+        );
+    };
+    let chat_id = if let Some(cid) = payload.chat_id {
+        if !state.config.allowed_users.contains(&cid) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "chat_id is not in allowed_telegram_user_ids" })),
+            );
+        }
+        cid
+    } else {
+        runner
+            .profile_cfg
+            .telegram
+            .as_ref()
+            .and_then(|t| t.default_chat_id)
+            .unwrap_or(0)
+    };
+
+    match runner
+        .jobs
+        .submit_peer_delegate(
+            Arc::clone(&state.config),
+            PeerDelegateTrackRequest {
+                peer_name: payload.peer,
+                local_profile: payload.local_profile,
+                remote_profile: payload.remote_profile,
+                prompt: payload.prompt,
+                workspace: payload.workspace,
+                backend: payload.backend,
+                chat_id,
+                thread_id: payload.thread_id,
+                notify: payload.notify,
+                remote_notify: payload.remote_notify,
+                cohort_id: payload.cohort_id,
+            },
+        )
+        .await
+    {
+        Ok(accepted) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "ok": true,
+                "job_id": accepted.job_id,
+                "peer": accepted.remote_peer,
+                "remote_job_id": accepted.remote_job_id,
+                "profile": accepted.remote_profile,
+                "status": accepted.status,
+            })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": err.to_string() })),
         ),
     }
 }
@@ -1302,6 +1609,7 @@ async fn handle_create_board_card(
         labels,
         parent_ids: Vec::new(),
         actor: Some(peer_origin),
+        verify_cmd: payload.verify_cmd,
     };
 
     let res = tokio::task::spawn_blocking(move || -> Result<_> {

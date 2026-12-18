@@ -341,6 +341,7 @@ async fn job_manager_steer_reuses_warm_vendor_session_and_handles_queued_jobs() 
             done_when: None,
             max_nudges: None,
             retry_of: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -366,6 +367,7 @@ async fn job_manager_steer_reuses_warm_vendor_session_and_handles_queued_jobs() 
             done_when: None,
             max_nudges: None,
             retry_of: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -628,6 +630,7 @@ async fn telegram_steer_routes_job_id_bg_and_idle_single_job() {
             done_when: None,
             max_nudges: None,
             retry_of: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -672,6 +675,7 @@ async fn telegram_steer_routes_job_id_bg_and_idle_single_job() {
             done_when: None,
             max_nudges: None,
             retry_of: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -709,6 +713,7 @@ async fn telegram_steer_routes_job_id_bg_and_idle_single_job() {
             done_when: None,
             max_nudges: None,
             retry_of: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -747,6 +752,7 @@ async fn telegram_steer_routes_job_id_bg_and_idle_single_job() {
             done_when: None,
             max_nudges: None,
             retry_of: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -766,6 +772,7 @@ async fn telegram_steer_routes_job_id_bg_and_idle_single_job() {
             done_when: None,
             max_nudges: None,
             retry_of: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -806,6 +813,7 @@ async fn telegram_steer_routes_job_id_bg_and_idle_single_job() {
             done_when: None,
             max_nudges: None,
             retry_of: None,
+            ..Default::default()
         })
         .await
         .unwrap();

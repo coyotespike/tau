@@ -366,46 +366,81 @@ impl ProfileRunner {
             attachments: combined_attachments,
         };
 
+        let queue_mode = self.effective_queue_mode(target);
+
         // Atomically claim the chat turn slot or coalesce into PendingPrompt when busy.
-        let (run_prompt, send_busy_notice) = {
+        let (run_prompt, send_busy_notice, should_soft_steer, replaced_busy_mid) = {
             let mut map = self.chat_queues.lock().await;
             let entry = map.entry(target).or_default();
             if entry.running {
-                let is_first = match entry.pending.as_mut() {
-                    Some(existing) => {
-                        if !prompt_input.text.is_empty() {
-                            if !existing.text.is_empty() {
-                                existing.text.push_str("\n\n");
+                if queue_mode == QueueMode::Steer {
+                    let old_mid = entry.pending.as_ref().and_then(|p| p.busy_notice_msg_id);
+                    entry.pending = Some(PendingPrompt {
+                        text: prompt_input.text,
+                        attachments: prompt_input.attachments,
+                        last_message_id,
+                        busy_notice_msg_id: None,
+                        prompt_count: msgs.len(),
+                        is_private_chat,
+                    });
+                    (None, false, true, old_mid)
+                } else {
+                    let is_first = match entry.pending.as_mut() {
+                        Some(existing) => {
+                            if !prompt_input.text.is_empty() {
+                                if !existing.text.is_empty() {
+                                    existing.text.push_str("\n\n");
+                                }
+                                existing.text.push_str(&prompt_input.text);
                             }
-                            existing.text.push_str(&prompt_input.text);
+                            existing.attachments.extend(prompt_input.attachments);
+                            existing.last_message_id = last_message_id;
+                            existing.prompt_count += msgs.len();
+                            false
                         }
-                        existing.attachments.extend(prompt_input.attachments);
-                        existing.last_message_id = last_message_id;
-                        existing.prompt_count += msgs.len();
-                        false
-                    }
-                    None => {
-                        entry.pending = Some(PendingPrompt {
-                            text: prompt_input.text,
-                            attachments: prompt_input.attachments,
-                            last_message_id,
-                            busy_notice_msg_id: None,
-                            prompt_count: msgs.len(),
-                            is_private_chat,
-                        });
-                        true
-                    }
-                };
-                (None, is_first)
+                        None => {
+                            entry.pending = Some(PendingPrompt {
+                                text: prompt_input.text,
+                                attachments: prompt_input.attachments,
+                                last_message_id,
+                                busy_notice_msg_id: None,
+                                prompt_count: msgs.len(),
+                                is_private_chat,
+                            });
+                            true
+                        }
+                    };
+                    (None, is_first, false, None)
+                }
             } else {
                 entry.running = true;
-                (Some(prompt_input), false)
+                (Some(prompt_input), false, false, None)
             }
         };
 
         let Some(first_prompt) = run_prompt else {
-            if send_busy_notice {
+            if should_soft_steer {
+                if let Some(mid) = replaced_busy_mid {
+                    let _ = tg
+                        .edit_message(chat_id, mid, "🔀 Replaced by steering message.", false, true)
+                        .await;
+                }
+                let _ = tg
+                    .send_message_in_thread(
+                        chat_id,
+                        "🔀 Steering — settling current tool boundary and running your message next on this warm session.",
+                        false,
+                        Some(last_message_id),
+                        thread_id,
+                    )
+                    .await;
+                let _ = self.steer_active_interactive_turn(target).await;
+            } else if send_busy_notice {
                 let buttons = vec![
+                    InlineButton {
+                        text: "🔀 Steer now".to_string(),
+                        callback_data: format!("busy:{chat_id}:steer"),
+                    },
                     InlineButton {
                         text: "🚀 Run in background".to_string(),
                         callback_data: format!("busy:{chat_id}:bg"),
@@ -415,7 +450,7 @@ impl ProfileRunner {
                         callback_data: format!("busy:{chat_id}:cancel"),
                     },
                 ];
-                let html = "⏳ <b>Queued</b> — waiting for the current turn to finish.\nSend more messages to append, or choose an action:";
+                let html = "⏳ <b>Queued (follow-up)</b> — waiting for the current turn to finish.\nSend more messages to append, or choose an action:";
                 if let Ok(sent) = tg
                     .send_html_with_keyboard_in_thread(chat_id, html, &buttons, None, thread_id)
                     .await
@@ -447,6 +482,26 @@ impl ProfileRunner {
         synthetic_prompt: String,
         fallback_direct_msg: String,
     ) -> tokio::sync::oneshot::Receiver<SyntheticTurnOutcome> {
+        self.inject_cohort_completion_turn(
+            vec![job_id],
+            chat_id,
+            thread_id,
+            synthetic_prompt,
+            fallback_direct_msg,
+        )
+        .await
+    }
+
+    /// Inject a single combined synthetic completion turn for one or more jobs (e.g. a parallel
+    /// cohort barrier), atomically marking all `job_ids` delivered/injected once completed.
+    pub async fn inject_cohort_completion_turn(
+        self: &Arc<Self>,
+        job_ids: Vec<String>,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        synthetic_prompt: String,
+        fallback_direct_msg: String,
+    ) -> tokio::sync::oneshot::Receiver<SyntheticTurnOutcome> {
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let target = ChatTarget::new(chat_id, thread_id);
 
@@ -460,7 +515,7 @@ impl ProfileRunner {
             let delivered = self
                 .send_direct_job_fallbacks(
                     target,
-                    std::slice::from_ref(&job_id),
+                    &job_ids,
                     std::slice::from_ref(&fallback_direct_msg),
                 )
                 .await;
@@ -472,10 +527,12 @@ impl ProfileRunner {
         // in SQLite before delivery succeeds!) so intervening user turns do not double-bridge while
         // a crash or restart mid-turn leaves `injected_to_context = 0, delivered_to_chat = 0` for
         // startup reconciliation.
-        self.in_flight_synthetic_jobs
-            .lock()
-            .await
-            .insert(job_id.clone());
+        {
+            let mut in_flight = self.in_flight_synthetic_jobs.lock().await;
+            for jid in &job_ids {
+                in_flight.insert(jid.clone());
+            }
+        }
 
         let start_now = {
             let mut map = self.chat_queues.lock().await;
@@ -483,7 +540,7 @@ impl ProfileRunner {
             if entry.running {
                 match entry.pending_synthetic.as_mut() {
                     Some(existing) => {
-                        existing.job_ids.push(job_id);
+                        existing.job_ids.extend(job_ids);
                         if !existing.text.is_empty() {
                             existing.text.push_str("\n\n");
                         }
@@ -493,7 +550,7 @@ impl ProfileRunner {
                     }
                     None => {
                         entry.pending_synthetic = Some(PendingSyntheticTurn {
-                            job_ids: vec![job_id],
+                            job_ids,
                             text: synthetic_prompt,
                             fallback_messages: vec![fallback_direct_msg],
                             done_txs: vec![done_tx],
@@ -504,7 +561,7 @@ impl ProfileRunner {
             } else {
                 entry.running = true;
                 Some(PendingSyntheticTurn {
-                    job_ids: vec![job_id],
+                    job_ids,
                     text: synthetic_prompt,
                     fallback_messages: vec![fallback_direct_msg],
                     done_txs: vec![done_tx],
@@ -548,6 +605,7 @@ impl ProfileRunner {
         first_item: DrainTurnItem,
     ) {
         let mut current = first_item;
+        let mut warm_steer_session: Option<SessionHandle> = None;
         loop {
             match current {
                 DrainTurnItem::User {
@@ -555,25 +613,37 @@ impl ProfileRunner {
                     reply_to,
                     is_private_chat,
                 } => {
-                    if let Err(err) = self
-                        .run_single_interactive_turn(target, is_private_chat, prompt, reply_to)
+                    match self
+                        .run_single_interactive_turn(
+                            target,
+                            is_private_chat,
+                            prompt,
+                            reply_to,
+                            warm_steer_session.take(),
+                        )
                         .await
                     {
-                        error!(profile = %self.profile_name, chat_id = target.chat_id, error = %err, "prompt turn failed");
-                        if let Some(ref tg) = self.tg {
-                            let _ = tg
-                                .send_message_in_thread(
-                                    target.chat_id,
-                                    &format!("⚠️ Turn error: `{err}`"),
-                                    true,
-                                    None,
-                                    target.thread_id,
-                                )
-                                .await;
+                        Ok(steered_session) => {
+                            warm_steer_session = steered_session;
+                        }
+                        Err(err) => {
+                            error!(profile = %self.profile_name, chat_id = target.chat_id, error = %err, "prompt turn failed");
+                            if let Some(ref tg) = self.tg {
+                                let _ = tg
+                                    .send_message_in_thread(
+                                        target.chat_id,
+                                        &format!("⚠️ Turn error: `{err}`"),
+                                        true,
+                                        None,
+                                        target.thread_id,
+                                    )
+                                    .await;
+                            }
                         }
                     }
                 }
                 DrainTurnItem::Synthetic(item) => {
+                    warm_steer_session = None;
                     self.run_single_synthetic_turn(target, item).await;
                 }
             }
@@ -654,6 +724,7 @@ impl ProfileRunner {
                     allow_mode_override: true,
                     timeout_secs_override: None,
                     reuse_session: None,
+                    resume_vendor_session_id: None,
                     interrupt_flag: None,
                     interrupt_notify: None,
                     use_worker_permissions: false,
@@ -877,6 +948,15 @@ impl ProfileRunner {
                     .await;
             }
         }
+        // If a single combined fallback message covered multiple cohort job IDs, mark all of them.
+        if fallback_messages.len() == 1 && job_ids.len() > 1 {
+            for jid in job_ids.iter().skip(1) {
+                let _ = self
+                    .db
+                    .update_background_job_delivery(jid.clone(), all_ok, false)
+                    .await;
+            }
+        }
         all_ok
     }
 
@@ -886,7 +966,8 @@ impl ProfileRunner {
         is_private_chat: bool,
         mut prompt_input: PromptInput,
         reply_to: Option<i64>,
-    ) -> Result<()> {
+        reuse_session: Option<SessionHandle>,
+    ) -> Result<Option<SessionHandle>> {
         let chat_id = target.chat_id;
         let thread_id = target.thread_id;
         let scope_key = self.session_profile_key(thread_id);
@@ -1008,7 +1089,8 @@ impl ProfileRunner {
                     job_id: None,
                     allow_mode_override: true,
                     timeout_secs_override: None,
-                    reuse_session: None,
+                    reuse_session,
+                    resume_vendor_session_id: None,
                     interrupt_flag: None,
                     interrupt_notify: None,
                     use_worker_permissions: false,
@@ -1022,6 +1104,11 @@ impl ProfileRunner {
             )
             .await?;
 
+        let steered_warm_session = if run_res.interrupt_cause == Some(InterruptCause::UserSteer) {
+            run_res.session.clone()
+        } else {
+            None
+        };
         let ok = !run_res.failed && !run_res.cancelled && !run_res.timed_out;
         self.finalize_turn_learning(
             &scope_key,
@@ -1034,7 +1121,7 @@ impl ProfileRunner {
             false,
         )
         .await;
-        Ok(())
+        Ok(steered_warm_session)
     }
 
 

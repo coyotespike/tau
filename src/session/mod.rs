@@ -5,6 +5,7 @@ mod queue;
 mod stream;
 
 pub use commands::*;
+pub use crate::config::QueueMode;
 pub use queue::InboundBatchSettings;
 pub use stream::*;
 
@@ -17,11 +18,13 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{watch, Mutex, Notify};
 use tracing::{debug, info, warn};
 
 use crate::agy_perms::resolve_worker_managed_plan;
-use crate::backend::{AgentBackend, PermissionOption, PromptInput, SessionHandle};
+use crate::backend::{
+    AgentBackend, PermissionOption, PromptInput, RequestId, SessionHandle, TurnView,
+};
 use crate::config::{
     ensure_agent_doc_symlinks, expand_tilde_str, ApprovalPolicy, ProfileConfig, ResolvedConfig,
 };
@@ -72,6 +75,75 @@ pub enum TurnKey {
     Job(String),
 }
 
+/// Typed reason why an active turn was interrupted/cancelled so Telegram, logs, and recovery
+/// logic distinguish user steering, explicit cancellation, watchdogs, timeouts, updates, and shutdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterruptCause {
+    UserCancel,
+    UserSteer,
+    LoopWatchdog,
+    Timeout,
+    UpdateDrain,
+    Shutdown,
+}
+
+impl InterruptCause {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::UserCancel => "user_cancel",
+            Self::UserSteer => "user_steer",
+            Self::LoopWatchdog => "loop_watchdog",
+            Self::Timeout => "timeout",
+            Self::UpdateDrain => "update_drain",
+            Self::Shutdown => "shutdown",
+        }
+    }
+
+    pub fn is_user_steer(&self) -> bool {
+        matches!(self, Self::UserSteer)
+    }
+
+    pub fn is_user_cancel(&self) -> bool {
+        matches!(self, Self::UserCancel)
+    }
+
+    pub fn cancel_notice(&self) -> &'static str {
+        match self {
+            Self::UserCancel => "🚫 Turn cancelled.",
+            Self::UserSteer => "🔀 Turn steered.",
+            Self::LoopWatchdog => "⚠️ Turn stopped by loop watchdog.",
+            Self::Timeout => "⏱ Turn timed out and was cancelled.",
+            Self::UpdateDrain => "🔄 Turn interrupted for tau update.",
+            Self::Shutdown => "⚠️ Turn interrupted by tau shutdown.",
+        }
+    }
+
+    pub fn perm_resolution_reason(&self) -> &'static str {
+        match self {
+            Self::UserCancel => "cancelled_by_user",
+            Self::UserSteer => "steered_by_user",
+            Self::LoopWatchdog => "loop_watchdog",
+            Self::Timeout => "timed_out",
+            Self::UpdateDrain => "update_drain",
+            Self::Shutdown => "shutdown",
+        }
+    }
+
+    pub fn perm_card_notice(&self) -> &'static str {
+        match self {
+            Self::UserCancel => "🚫 Cancelled by `/cancel`.",
+            Self::UserSteer => "🔀 Steered by user.",
+            Self::LoopWatchdog => "⚠️ Stopped by loop watchdog.",
+            Self::Timeout => "⏱ Turn timed out — permission request cancelled.",
+            Self::UpdateDrain => "🔄 Interrupted for tau update — permission request cancelled.",
+            Self::Shutdown => "⚠️ Interrupted by tau shutdown — permission request cancelled.",
+        }
+    }
+}
+
+/// Default maximum time (ms) tool-boundary soft steer waits for an active tool to settle before cancelling.
+pub const DEFAULT_STEER_TOOL_SETTLE_MS: u64 = 3_000;
+
 #[derive(Debug, Clone)]
 pub struct BackgroundJobRunResult {
     pub output: Option<String>,
@@ -83,6 +155,7 @@ pub struct BackgroundJobRunResult {
     pub backend_id: String,
     pub tool_calls: u32,
     pub session: Option<SessionHandle>,
+    pub interrupt_cause: Option<InterruptCause>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -128,6 +201,7 @@ struct TurnOptions {
     allow_mode_override: bool,
     timeout_secs_override: Option<u64>,
     reuse_session: Option<SessionHandle>,
+    resume_vendor_session_id: Option<String>,
     interrupt_flag: Option<Arc<AtomicBool>>,
     interrupt_notify: Option<Arc<Notify>>,
     use_worker_permissions: bool,
@@ -141,13 +215,15 @@ struct ActiveTurnMeta {
     turn_id: i64,
     session: SessionHandle,
     backend_id: String,
-    /// Pending permission tokens belonging to this turn (for instant Telegram message edits on `/cancel`).
+    /// Pending permission tokens belonging to this turn (for instant Telegram message edits & ACP rejection on cancel/steer).
     pending_perm_messages: Vec<(String, i64)>, // (token, message_id)
-    /// True when `/cancel` or a turn timeout explicitly cancelled this turn.
-    user_cancelled: bool,
-    /// Interrupt flag & notify woken immediately by `/cancel` (also aborts retry countdowns).
+    /// Typed cause when `/cancel`, `/steer`, timeout, watchdog, update drain, or shutdown interrupted this turn.
+    interrupt_cause: Option<InterruptCause>,
+    /// Interrupt flag & notify woken immediately by `/cancel` / `/steer` (also aborts retry countdowns).
     cancel_flag: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
+    /// Live turn view receiver used by tool-boundary soft steer to wait briefly for an active tool to settle.
+    view_rx: Option<watch::Receiver<TurnView>>,
 }
 
 
@@ -155,6 +231,8 @@ struct ActiveTurnMeta {
 struct LivePermEntry {
     session: SessionHandle,
     backend_id: String,
+    process_epoch: u64,
+    request_id: RequestId,
     tool_name: String,
     tool_kind: String,
     raw_input: serde_json::Value,
@@ -209,8 +287,10 @@ pub struct ProfileRunner {
     live_perms: Arc<Mutex<HashMap<String, LivePermEntry>>>,
     idle_observers: Arc<Mutex<IdleObserverMap>>,
     idle_flush_debounce_ms: Arc<AtomicU64>,
+    steer_tool_settle_ms: Arc<AtomicU64>,
     inbound_batch_override: std::sync::RwLock<Option<InboundBatchSettings>>,
     retry_ladder_override: std::sync::RwLock<Option<crate::retry::RetryLadder>>,
+    chat_queue_modes: std::sync::RwLock<HashMap<ChatTarget, QueueMode>>,
     seen_callback_updates: Mutex<HashSet<i64>>,
     in_flight_synthetic_jobs: Arc<Mutex<HashSet<String>>>,
     turn_seq: AtomicI64,
@@ -275,8 +355,10 @@ impl ProfileRunner {
             live_perms: Arc::new(Mutex::new(HashMap::new())),
             idle_observers: Arc::new(Mutex::new(HashMap::new())),
             idle_flush_debounce_ms: Arc::new(AtomicU64::new(2000)),
+            steer_tool_settle_ms: Arc::new(AtomicU64::new(DEFAULT_STEER_TOOL_SETTLE_MS)),
             inbound_batch_override: std::sync::RwLock::new(None),
             retry_ladder_override: std::sync::RwLock::new(None),
+            chat_queue_modes: std::sync::RwLock::new(HashMap::new()),
             seen_callback_updates: Mutex::new(HashSet::new()),
             in_flight_synthetic_jobs: Arc::new(Mutex::new(HashSet::new())),
             turn_seq: AtomicI64::new(1),
@@ -289,6 +371,32 @@ impl ProfileRunner {
     pub fn set_idle_flush_debounce_ms(&self, ms: u64) {
         self.idle_flush_debounce_ms
             .store(ms.max(10), Ordering::SeqCst);
+    }
+
+    /// Override maximum tool-boundary settle wait (ms) for soft steer (defaults to 3000ms).
+    pub fn set_steer_tool_settle_ms(&self, ms: u64) {
+        self.steer_tool_settle_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// Effective per-chat queue mode (`Followup` default, or `Steer`).
+    pub fn effective_queue_mode(&self, target: ChatTarget) -> QueueMode {
+        if let Ok(guard) = self.chat_queue_modes.read() {
+            if let Some(&mode) = guard.get(&target) {
+                return mode;
+            }
+        }
+        self.profile_cfg
+            .telegram
+            .as_ref()
+            .map(|t| t.queue_mode)
+            .unwrap_or_default()
+    }
+
+    /// Set a runtime per-chat queue mode override (`Followup` or `Steer`).
+    pub fn set_chat_queue_mode(&self, target: ChatTarget, mode: QueueMode) {
+        if let Ok(mut guard) = self.chat_queue_modes.write() {
+            guard.insert(target, mode);
+        }
     }
 
     /// Override inbound burst-batching timings (primarily for deterministic tests).
@@ -609,6 +717,7 @@ impl ProfileRunner {
                     allow_mode_override: false,
                     timeout_secs_override: None,
                     reuse_session: None,
+                    resume_vendor_session_id: None,
                     interrupt_flag: None,
                     interrupt_notify: None,
                     use_worker_permissions: is_isolated,
@@ -691,6 +800,7 @@ impl ProfileRunner {
                 allow_mode_override,
                 timeout_secs_override: None,
                 reuse_session: None,
+                resume_vendor_session_id: None,
                 interrupt_flag: None,
                 interrupt_notify: None,
                 use_worker_permissions: true,
@@ -718,6 +828,7 @@ impl ProfileRunner {
         workspace: &Path,
         prompt_input: PromptInput,
         reuse_session: Option<SessionHandle>,
+        resume_vendor_session_id: Option<String>,
         interrupt_flag: Arc<AtomicBool>,
         interrupt_notify: Arc<Notify>,
         timeout_secs_override: Option<u64>,
@@ -727,7 +838,8 @@ impl ProfileRunner {
         let session_row = self.load_or_default_session(chat_id).await?;
         let ws_buf = workspace.to_path_buf();
         let allow_mode_override = origin == "telegram";
-        let effective_allow_failover = allow_failover && reuse_session.is_none();
+        let effective_allow_failover =
+            allow_failover && reuse_session.is_none() && resume_vendor_session_id.is_none();
         self.execute_turn_with_failover(
             TurnOptions {
                 chat_id,
@@ -750,6 +862,7 @@ impl ProfileRunner {
                 allow_mode_override,
                 timeout_secs_override,
                 reuse_session,
+                resume_vendor_session_id,
                 interrupt_flag: Some(interrupt_flag),
                 interrupt_notify: Some(interrupt_notify),
                 use_worker_permissions: true,
@@ -1131,6 +1244,7 @@ impl ProfileRunner {
                     allow_mode_override: false,
                     timeout_secs_override: Some(cfg.max_review_timeout_secs.max(10)),
                     reuse_session: None,
+                    resume_vendor_session_id: None,
                     interrupt_flag: None,
                     interrupt_notify: None,
                     use_worker_permissions: true,

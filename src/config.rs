@@ -693,6 +693,16 @@ pub enum DraftPreviewMode {
     Text,
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueMode {
+    /// Queue incoming messages while a turn is running and run them right after it completes without interrupting.
+    #[default]
+    Followup,
+    /// Soft-steer the active turn at the next tool boundary and run the new message on the same warm session.
+    Steer,
+}
+
 fn default_inbound_batch_coalesce_ms() -> u64 {
     300
 }
@@ -732,6 +742,9 @@ pub struct TelegramProfileConfig {
     /// Live draft streaming preview mode (`"progress"` default | `"text"`).
     #[serde(default)]
     pub draft_preview_mode: DraftPreviewMode,
+    /// How incoming messages during an active turn are handled (`"followup"` default | `"steer"`).
+    #[serde(default)]
+    pub queue_mode: QueueMode,
 }
 
 impl TelegramProfileConfig {

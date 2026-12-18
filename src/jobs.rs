@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -20,15 +20,38 @@ use uuid::Uuid;
 
 use crate::approval::escape_html;
 use crate::backend::{PromptInput, SessionHandle};
+use crate::board::BoardStore;
 use crate::chat_update::scrub_secrets;
-use crate::config::{JobCompletionMode, ProfilePersistenceConfig, MAX_WORKER_NUDGES_CAP};
+use crate::config::{
+    expand_tilde_str, JobCompletionMode, ProfilePersistenceConfig, ResolvedConfig,
+    MAX_WORKER_NUDGES_CAP,
+};
 use crate::db::{unix_now, BackgroundJobRow, Db};
+use crate::peer::{PeerClient, PeerDelegateRequest};
 use crate::self_review::WorkspaceLearningSnapshot;
 use crate::session::{BackgroundJobRunResult, ProfileRunner, TurnKey};
 use crate::solveit::SOLVEIT_PREAMBLE;
 use crate::telegram::{
     normalize_thread_id, InlineButton, TELEGRAM_MAX_CALLBACK_DATA_BYTES, TELEGRAM_MAX_MESSAGE_CHARS,
 };
+
+/// Maximum automatic boot-resume attempts per interrupted job (persisted in SQLite before spawn).
+pub const MAX_AUTO_RESUME_ATTEMPTS: u8 = 2;
+
+/// Minimum interval (seconds) between periodic `.tau-jobs/<job_id>.tail` disk flushes.
+pub const TAIL_FLUSH_INTERVAL_SECS: u64 = 10;
+
+/// Maximum persisted bytes in `.tau-jobs/<job_id>.tail`.
+pub const MAX_JOB_TAIL_BYTES: usize = 4_096;
+
+/// Default window (seconds) during which an interrupted job remains eligible for boot auto-resume.
+pub const DEFAULT_RESUME_DEADLINE_SECS: i64 = 4 * 3_600;
+
+/// Default cohort barrier wait timeout (seconds) before flushing settled jobs with still-running siblings.
+pub const DEFAULT_COHORT_BARRIER_TIMEOUT_SECS: u64 = 1_800;
+
+/// Default poll interval (ms) for background remote peer job trackers.
+pub const DEFAULT_PEER_POLL_INTERVAL_MS: u64 = 3_000;
 
 /// Env var set on every background worker child process so nested `tau update` can exclude
 /// itself from the active-job drain wait.
@@ -123,6 +146,128 @@ pub struct DelegateRequest {
     pub max_nudges: Option<u8>,
     /// Optional parent `job_id` when re-delegating a previous attempt (`--retry-of <job_id>`).
     pub retry_of: Option<String>,
+    /// Optional cohort identifier grouping parallel jobs into a single combined orchestrator wake-up.
+    pub cohort_id: Option<String>,
+    /// Optional Kanban board card ID linked to this job (receives `--verify` proofs in `task_proofs`).
+    pub card_id: Option<String>,
+    /// Optional saved vendor session ID to resume warmly (`tau job continue` / warm boot auto-resume).
+    pub resume_vendor_session_id: Option<String>,
+    /// Pre-seeded boot auto-resume attempt counter (for safe boot auto-resume lineage).
+    pub auto_resume_attempts: u8,
+    /// Optional Unix timestamp after which boot auto-resume will no longer automatically launch.
+    pub resume_deadline: Option<i64>,
+}
+
+impl Default for DelegateRequest {
+    fn default() -> Self {
+        Self {
+            profile_name: String::new(),
+            prompt: String::new(),
+            attachments: Vec::new(),
+            chat_id: 0,
+            thread_id: None,
+            workspace: None,
+            backend_override: None,
+            notify: true,
+            origin: "delegate".to_string(),
+            verify_cmd: None,
+            done_when: None,
+            max_nudges: None,
+            retry_of: None,
+            cohort_id: None,
+            card_id: None,
+            resume_vendor_session_id: None,
+            auto_resume_attempts: 0,
+            resume_deadline: None,
+        }
+    }
+}
+
+/// Request to continue a completed/stopped background job on its saved warm `vendor_session_id`.
+#[derive(Debug, Clone, Default)]
+pub struct ContinueJobRequest {
+    pub prompt: String,
+    pub verify_cmd: Option<String>,
+    pub done_when: Option<String>,
+    pub max_nudges: Option<u8>,
+    pub cohort_id: Option<String>,
+    pub notify: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContinueError {
+    NotFound(String),
+    StillActive { job_id: String, status: String },
+    NoResumableSession(String),
+    EmptyPrompt,
+    Internal(String),
+}
+
+impl fmt::Display for ContinueError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(id) => write!(f, "job '{id}' not found"),
+            Self::StillActive { job_id, status } => write!(
+                f,
+                "job '{job_id}' is still active (status: '{status}'); use `tau job steer` instead"
+            ),
+            Self::NoResumableSession(id) => write!(
+                f,
+                "job '{id}' has no saved vendor_session_id to resume warmly; use `tau delegate --retry-of {id}` instead"
+            ),
+            Self::EmptyPrompt => write!(f, "continue prompt must not be empty"),
+            Self::Internal(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ContinueError {}
+
+/// Request to submit an async remote peer delegation and track it locally in `background_jobs`.
+#[derive(Debug, Clone)]
+pub struct PeerDelegateTrackRequest {
+    pub peer_name: String,
+    pub local_profile: String,
+    pub remote_profile: Option<String>,
+    pub prompt: String,
+    pub workspace: Option<String>,
+    pub backend: Option<String>,
+    pub chat_id: i64,
+    pub thread_id: Option<i64>,
+    pub notify: bool,
+    pub remote_notify: bool,
+    pub cohort_id: Option<String>,
+}
+
+/// Result of submitting and locally tracking an async remote peer delegation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerDelegateTrackAccepted {
+    pub job_id: String,
+    pub remote_peer: String,
+    pub remote_job_id: String,
+    pub remote_profile: String,
+    pub status: String,
+}
+
+/// Lightweight workspace/git forensics captured when a background worker is interrupted.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JobForensics {
+    pub branch: Option<String>,
+    pub head_sha: Option<String>,
+    pub dirty_files: Vec<String>,
+    pub last_tool: Option<String>,
+    pub output_tail: Option<String>,
+}
+
+/// Decision produced by safe boot auto-resume evaluation for an interrupted job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootAutoResumeDecision {
+    /// Safe warm ACP `session/resume` on the exact saved `vendor_session_id`.
+    WarmSessionResume { vendor_session_id: String },
+    /// Guaranteed zero side effects (`tool_calls_count == 0`): safe to re-run initial prompt.
+    ColdReplayZeroTools,
+    /// Must NOT blind cold-replay: wake orchestrator with `.tail` excerpt + git forensics.
+    EscalateWithForensics { reason: String },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -189,6 +334,9 @@ struct ActiveJobState {
     current_activity: Option<String>,
     recent_events: VecDeque<JobProgressEvent>,
     output_tail: Option<String>,
+    workspace: PathBuf,
+    last_tail_flush: Option<Instant>,
+    last_tool: Option<String>,
 }
 
 impl ActiveJobState {
@@ -249,6 +397,7 @@ struct ActiveJobControl {
 pub struct ReconciledJob {
     pub row: BackgroundJobRow,
     pub outcome: ReconcileOutcome,
+    pub forensics: Option<JobForensics>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,6 +409,9 @@ pub enum ReconcileOutcome {
         elapsed_secs: i64,
     },
     Interrupted,
+    /// A non-terminal async peer job (`remote_peer` + `remote_job_id`) whose remote poller
+    /// should be resumed on startup rather than marking it interrupted.
+    ResumePeerPoll,
     /// A recent terminal job (`completed | failed | timed_out`) whose delivery was dropped
     /// (e.g. daemon restarted mid-synthetic-turn) and is replayed cleanly on startup.
     UndeliveredTerminal {
@@ -605,7 +757,7 @@ pub fn build_verify_command_env(
     env
 }
 
-async fn run_verify_command(
+pub(crate) async fn run_verify_command(
     workspace: &Path,
     cmd: &str,
     timeout_secs: u64,
@@ -689,6 +841,11 @@ pub struct JobManager {
     active_jobs: Mutex<HashMap<String, ActiveJobControl>>,
     shutting_down: Arc<AtomicBool>,
     shutdown_rx: RwLock<Option<watch::Receiver<bool>>>,
+    cohort_lock: Mutex<()>,
+    cohort_claimed_ids: Mutex<HashSet<String>>,
+    cohort_armed_timers: Mutex<HashSet<String>>,
+    cohort_barrier_timeout_secs: Arc<AtomicU64>,
+    peer_poll_interval_ms: Arc<AtomicU64>,
 }
 
 impl JobManager {
@@ -700,7 +857,26 @@ impl JobManager {
             active_jobs: Mutex::new(HashMap::new()),
             shutting_down: Arc::new(AtomicBool::new(false)),
             shutdown_rx: RwLock::new(None),
+            cohort_lock: Mutex::new(()),
+            cohort_claimed_ids: Mutex::new(HashSet::new()),
+            cohort_armed_timers: Mutex::new(HashSet::new()),
+            cohort_barrier_timeout_secs: Arc::new(AtomicU64::new(
+                DEFAULT_COHORT_BARRIER_TIMEOUT_SECS,
+            )),
+            peer_poll_interval_ms: Arc::new(AtomicU64::new(DEFAULT_PEER_POLL_INTERVAL_MS)),
         }
+    }
+
+    /// Override the cohort barrier timeout in seconds (0 disables timeout flushing; useful for tests).
+    pub fn set_cohort_barrier_timeout_secs(&self, secs: u64) {
+        self.cohort_barrier_timeout_secs
+            .store(secs, Ordering::SeqCst);
+    }
+
+    /// Override the remote peer job poller interval in milliseconds (useful for tests).
+    pub fn set_peer_poll_interval_ms(&self, ms: u64) {
+        self.peer_poll_interval_ms
+            .store(ms.max(20), Ordering::SeqCst);
     }
 
     /// Attach the daemon's shutdown broadcast receiver so detached workers immediately observe
@@ -785,17 +961,40 @@ impl JobManager {
                 );
             }
         }
-        let allow_failover = !has_backend_override;
+        let resume_vendor_session_id = req
+            .resume_vendor_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let allow_failover = !has_backend_override && resume_vendor_session_id.is_none();
+        let cohort_id = req
+            .cohort_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let card_id = req
+            .card_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let auto_resume_attempts = req.auto_resume_attempts;
+        let created_at = unix_now();
+        let resume_deadline = req
+            .resume_deadline
+            .or(Some(created_at + DEFAULT_RESUME_DEADLINE_SECS));
 
         let job_id = format!("job-{}", &Uuid::new_v4().simple().to_string()[..8]);
         let prompt_preview = make_prompt_preview(&req.prompt, 120);
+        let prompt_full = req.prompt.clone();
         let thread_id = normalize_thread_id(req.thread_id);
         let initial_status = if self.semaphore.available_permits() > 0 {
             "running"
         } else {
             "queued"
         };
-        let created_at = unix_now();
 
         let (parent_job_id, attempt) = match req
             .retry_of
@@ -859,6 +1058,9 @@ impl JobManager {
             current_activity: Some("queued".to_string()),
             recent_events: initial_events,
             output_tail: None,
+            workspace: workspace.clone(),
+            last_tail_flush: None,
+            last_tool: None,
         }));
         let interrupt_flag = Arc::new(AtomicBool::new(false));
         let cancel_notify = Arc::new(Notify::new());
@@ -900,6 +1102,16 @@ impl JobManager {
                 notify: req.notify,
                 parent_job_id,
                 attempt,
+                cohort_id: cohort_id.clone(),
+                remote_peer: None,
+                remote_job_id: None,
+                vendor_session_id: resume_vendor_session_id.clone(),
+                tool_calls_count: 0,
+                auto_resume_attempts,
+                resume_deadline,
+                last_tool: None,
+                card_id: card_id.clone(),
+                prompt_full: Some(prompt_full),
             })
             .await
         {
@@ -1072,6 +1284,7 @@ impl JobManager {
             };
             let mut current_input = initial_input.clone();
             let mut warm_session: Option<SessionHandle> = None;
+            let mut initial_resume_vs = resume_vendor_session_id.clone();
             let mut job_tool_calls: u32 = 0;
             let mut used_backend = backend_id.clone();
             let mut retried_empty = false;
@@ -1102,6 +1315,11 @@ impl JobManager {
                     .min(runner.profile_cfg.turn_timeout_secs)
                     .max(1);
 
+                let turn_resume_vs = if warm_session.is_none() {
+                    initial_resume_vs.take()
+                } else {
+                    None
+                };
                 let run_res = runner
                     .execute_background_job_turn(
                         &job_id_bg,
@@ -1111,6 +1329,7 @@ impl JobManager {
                         &workspace,
                         current_input.clone(),
                         warm_session.clone(),
+                        turn_resume_vs,
                         Arc::clone(&interrupt_flag),
                         Arc::clone(&steer_notify),
                         Some(turn_timeout_cap),
@@ -1130,8 +1349,20 @@ impl JobManager {
                         backend_id: used_b,
                         tool_calls,
                         session,
+                        ..
                     }) => {
                         job_tool_calls = job_tool_calls.saturating_add(tool_calls);
+                        if job_tool_calls > 0 {
+                            let last_tool_snap = state.lock().await.last_tool.clone();
+                            let _ = manager
+                                .db
+                                .update_background_job_progress_meta(
+                                    job_id_bg.clone(),
+                                    job_tool_calls,
+                                    last_tool_snap,
+                                )
+                                .await;
+                        }
                         if used_b != used_backend {
                             used_backend = used_b;
                             let _ = manager
@@ -1143,6 +1374,15 @@ impl JobManager {
                                 .await;
                         }
                         if let Some(sess) = session {
+                            if !sess.vendor_session_id.trim().is_empty() {
+                                let _ = manager
+                                    .db
+                                    .update_background_job_vendor_session(
+                                        job_id_bg.clone(),
+                                        sess.vendor_session_id.clone(),
+                                    )
+                                    .await;
+                            }
                             warm_session = Some(sess);
                         }
 
@@ -1391,6 +1631,28 @@ impl JobManager {
                                 runner.profile_cfg.run_as_user.as_deref(),
                             )
                             .await;
+                            if let Some(ref cid) = card_id {
+                                let board_path = resolve_board_db_path_for_config(&runner.config);
+                                let cid_owned = cid.clone();
+                                let vc_owned = vc.clone();
+                                let out_owned = verify_out.clone();
+                                let ws_head = workspace.clone();
+                                let actor = format!("job:{job_id_bg}");
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let head = capture_git_short_head(&ws_head);
+                                    if let Ok(store) = BoardStore::open(&board_path) {
+                                        let _ = store.record_verify_proof(
+                                            &cid_owned,
+                                            &vc_owned,
+                                            exit_code,
+                                            &out_owned,
+                                            head.as_deref(),
+                                            &actor,
+                                        );
+                                    }
+                                })
+                                .await;
+                            }
                             if exit_code == Some(0) {
                                 let mut st = state.lock().await;
                                 st.push_event(
@@ -1561,6 +1823,16 @@ impl JobManager {
             let result_preview = make_prompt_preview(&full_body, 300);
 
             if skip_delivery {
+                let tail_snap = state.lock().await.output_tail.clone();
+                if let Some(ref tail) = tail_snap {
+                    let ws_tail = workspace.clone();
+                    let jid_tail = job_id_bg.clone();
+                    let tail_owned = tail.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = write_job_tail_file(&ws_tail, &jid_tail, &tail_owned);
+                    })
+                    .await;
+                }
                 let _ = manager
                     .db
                     .finish_background_job(
@@ -1589,7 +1861,43 @@ impl JobManager {
 
             let max_orch_retries = persistence_cfg.effective_max_orchestrator_retries();
 
-            if notify && chat_id != 0 && runner.profile_cfg.job_completion == JobCompletionMode::Direct {
+            if cohort_id.is_some() {
+                // Persist terminal status & drop from active_jobs BEFORE evaluating the cohort barrier.
+                let _ = manager
+                    .db
+                    .finish_background_job(
+                        job_id_bg.clone(),
+                        final_status.clone(),
+                        result_path.clone(),
+                        Some(result_preview),
+                        false,
+                        finished_at,
+                    )
+                    .await;
+                manager.active_jobs.lock().await.remove(&job_id_bg);
+
+                if notify && chat_id != 0 {
+                    if let Some(ref cid) = cohort_id {
+                        let is_urgent_blocker = final_status == "timed_out"
+                            || matches!(
+                                parse_worker_stop_tag(&full_body),
+                                Some(
+                                    WorkerStopTag::NeedsHuman { .. }
+                                        | WorkerStopTag::EscalateSolveit(_)
+                                )
+                            );
+                        manager
+                            .handle_cohort_job_settled(
+                                &runner,
+                                cid,
+                                chat_id,
+                                thread_id,
+                                is_urgent_blocker,
+                            )
+                            .await;
+                    }
+                }
+            } else if notify && chat_id != 0 && runner.profile_cfg.job_completion == JobCompletionMode::Direct {
                 let direct_msg = format_job_completion_telegram(
                     &job_id_bg,
                     &final_status,
@@ -1699,6 +2007,632 @@ impl JobManager {
             job_id,
             status: initial_status.to_string(),
         })
+    }
+
+    /// Continue a completed/stopped background job on its saved warm `vendor_session_id`
+    /// instead of cold-restarting from scratch.
+    pub async fn continue_job(
+        self: &Arc<Self>,
+        job_id: &str,
+        req: ContinueJobRequest,
+    ) -> std::result::Result<DelegateAccepted, ContinueError> {
+        let prompt = req.prompt.trim();
+        if prompt.is_empty() {
+            return Err(ContinueError::EmptyPrompt);
+        }
+
+        let Some(row) = self
+            .db
+            .get_background_job(job_id.to_string())
+            .await
+            .map_err(|e| ContinueError::Internal(e.to_string()))?
+        else {
+            return Err(ContinueError::NotFound(job_id.to_string()));
+        };
+
+        let reconciled = self.reconcile_row_if_gone(row).await;
+        if is_non_terminal_job_status(&reconciled.status) {
+            return Err(ContinueError::StillActive {
+                job_id: reconciled.job_id,
+                status: reconciled.status,
+            });
+        }
+
+        let Some(vs_id) = reconciled
+            .vendor_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+        else {
+            return Err(ContinueError::NoResumableSession(reconciled.job_id));
+        };
+
+        self.submit(DelegateRequest {
+            profile_name: reconciled.profile_name,
+            prompt: prompt.to_string(),
+            attachments: Vec::new(),
+            chat_id: reconciled.chat_id,
+            thread_id: reconciled.thread_id,
+            workspace: Some(PathBuf::from(&reconciled.workspace)),
+            backend_override: Some(reconciled.backend_id),
+            notify: req.notify.unwrap_or(reconciled.notify),
+            origin: "delegate".to_string(),
+            verify_cmd: req.verify_cmd,
+            done_when: req.done_when,
+            max_nudges: req.max_nudges,
+            retry_of: Some(reconciled.job_id),
+            cohort_id: req.cohort_id,
+            card_id: reconciled.card_id,
+            resume_vendor_session_id: Some(vs_id),
+            auto_resume_attempts: 0,
+            resume_deadline: None,
+        })
+        .await
+        .map_err(|e| ContinueError::Internal(e.to_string()))
+    }
+
+    /// Submit an async `tau peer delegate` to a remote hub and track it in local `background_jobs`
+    /// with a lightweight background poller so `/jobs`, `tau job list`, cohorts, and restarts all
+    /// observe cross-hub delegated work cleanly.
+    pub async fn submit_peer_delegate(
+        self: &Arc<Self>,
+        config: Arc<ResolvedConfig>,
+        req: PeerDelegateTrackRequest,
+    ) -> Result<PeerDelegateTrackAccepted> {
+        if req.prompt.trim().is_empty() {
+            bail!("peer delegate prompt must not be empty");
+        }
+        let client = PeerClient::from_config(&config, &req.peer_name)?;
+        let remote_res = client
+            .delegate(&PeerDelegateRequest {
+                prompt: req.prompt.clone(),
+                profile: req.remote_profile.clone(),
+                workspace: req.workspace.clone(),
+                backend: req.backend.clone(),
+                notify: req.remote_notify,
+                wait: false,
+            })
+            .await?;
+
+        self.track_existing_peer_job(
+            config,
+            req.peer_name,
+            remote_res.job_id,
+            remote_res.profile,
+            remote_res.status,
+            req.local_profile,
+            req.prompt,
+            req.workspace,
+            req.chat_id,
+            req.thread_id,
+            req.notify,
+            req.cohort_id,
+        )
+        .await
+    }
+
+    /// Record an already-submitted remote peer job into local `background_jobs` and start a
+    /// background poller task to mirror its status and deliver completion notifications.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn track_existing_peer_job(
+        self: &Arc<Self>,
+        config: Arc<ResolvedConfig>,
+        peer_name: String,
+        remote_job_id: String,
+        remote_profile: String,
+        initial_status: String,
+        local_profile: String,
+        prompt: String,
+        workspace: Option<String>,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        notify: bool,
+        cohort_id: Option<String>,
+    ) -> Result<PeerDelegateTrackAccepted> {
+        let local_job_id = format!("job-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let created_at = unix_now();
+        let prompt_preview = make_prompt_preview(&prompt, 120);
+        let status = if is_non_terminal_job_status(&initial_status)
+            || is_terminal_job_status(&initial_status)
+        {
+            initial_status
+        } else {
+            "queued".to_string()
+        };
+        let norm_thread = normalize_thread_id(thread_id);
+        let norm_cohort = cohort_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let ws_str = workspace
+            .clone()
+            .unwrap_or_else(|| format!("peer:{peer_name}/{remote_profile}"));
+
+        let row = BackgroundJobRow {
+            job_id: local_job_id.clone(),
+            profile_name: local_profile,
+            chat_id,
+            thread_id: norm_thread,
+            backend_id: format!("peer:{peer_name}"),
+            workspace: ws_str,
+            prompt_preview,
+            status: status.clone(),
+            result_path: None,
+            result_preview: None,
+            delivered_to_chat: false,
+            injected_to_context: false,
+            created_at,
+            started_at: Some(created_at),
+            finished_at: None,
+            notify,
+            parent_job_id: None,
+            attempt: 1,
+            cohort_id: norm_cohort,
+            remote_peer: Some(peer_name.clone()),
+            remote_job_id: Some(remote_job_id.clone()),
+            vendor_session_id: None,
+            tool_calls_count: 0,
+            auto_resume_attempts: 0,
+            resume_deadline: None,
+            last_tool: None,
+            card_id: None,
+            prompt_full: Some(prompt),
+        };
+        self.db.insert_background_job(row.clone()).await?;
+        if is_non_terminal_job_status(&row.status) {
+            self.spawn_peer_job_poller(config, row).await;
+        }
+        Ok(PeerDelegateTrackAccepted {
+            job_id: local_job_id,
+            remote_peer: peer_name,
+            remote_job_id,
+            remote_profile,
+            status,
+        })
+    }
+
+    /// Spawn a lightweight background poller for an active remote peer job tracked in
+    /// `background_jobs`. Survives restarts cleanly (does not mark the job `interrupted` on
+    /// shutdown; startup reconciliation re-attaches the poller).
+    pub async fn spawn_peer_job_poller(
+        self: &Arc<Self>,
+        config: Arc<ResolvedConfig>,
+        row: BackgroundJobRow,
+    ) {
+        let (Some(peer_name), Some(remote_job_id)) =
+            (row.remote_peer.clone(), row.remote_job_id.clone())
+        else {
+            return;
+        };
+        let local_job_id = row.job_id.clone();
+
+        // Register in `active_jobs` so `/jobs` live card and `reconcile_row_if_gone` know it's tracked.
+        let mut initial_events = VecDeque::with_capacity(MAX_JOB_PROGRESS_EVENTS);
+        initial_events.push_back(JobProgressEvent {
+            ts: unix_now(),
+            kind: "lifecycle".to_string(),
+            summary: format!("tracking peer:{peer_name}/{remote_job_id}"),
+        });
+        let state = Arc::new(Mutex::new(ActiveJobState {
+            status: row.status.clone(),
+            queued_prompt: None,
+            prompt_preview: row.prompt_preview.clone(),
+            pending_steer: None,
+            cancel_reason: CancelReason::None,
+            created_at: row.created_at,
+            started_at: row.started_at,
+            current_activity: Some(format!("peer:{peer_name} ({remote_job_id})")),
+            recent_events: initial_events,
+            output_tail: None,
+            workspace: PathBuf::from(&row.workspace),
+            last_tail_flush: None,
+            last_tool: None,
+        }));
+        let interrupt_flag = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(Notify::new());
+        let steer_notify = Arc::new(Notify::new());
+        {
+            let mut active = self.active_jobs.lock().await;
+            if active.contains_key(&local_job_id) {
+                return;
+            }
+            active.insert(
+                local_job_id.clone(),
+                ActiveJobControl {
+                    profile_name: row.profile_name.clone(),
+                    chat_id: row.chat_id,
+                    thread_id: row.thread_id,
+                    state: Arc::clone(&state),
+                    interrupt_flag: Arc::clone(&interrupt_flag),
+                    cancel_notify: Arc::clone(&cancel_notify),
+                    steer_notify,
+                },
+            );
+        }
+
+        let manager = Arc::clone(self);
+        let mut shutdown_rx = self.clone_shutdown_rx();
+        tokio::spawn(async move {
+            let Ok(client) = PeerClient::from_config(&config, &peer_name) else {
+                warn!(
+                    job_id = %local_job_id,
+                    peer = %peer_name,
+                    "cannot poll remote peer job: peer config unavailable"
+                );
+                manager.active_jobs.lock().await.remove(&local_job_id);
+                return;
+            };
+
+            let mut consecutive_poll_errors = 0u32;
+            loop {
+                if manager.is_shutting_down() {
+                    // Leave DB status non-terminal so next boot re-attaches the poller cleanly!
+                    manager.active_jobs.lock().await.remove(&local_job_id);
+                    return;
+                }
+                if interrupt_flag.load(Ordering::SeqCst) {
+                    let _ = manager
+                        .db
+                        .finish_background_job(
+                            local_job_id.clone(),
+                            "cancelled".to_string(),
+                            None,
+                            Some(format!(
+                                "Stopped tracking remote peer job {peer_name}/{remote_job_id}."
+                            )),
+                            false,
+                            unix_now(),
+                        )
+                        .await;
+                    manager.active_jobs.lock().await.remove(&local_job_id);
+                    return;
+                }
+
+                let poll_ms = manager.peer_poll_interval_ms.load(Ordering::SeqCst).max(20);
+                let sleep_dur = Duration::from_millis(poll_ms);
+                tokio::select! {
+                    _ = cancel_notify.notified() => {
+                        continue;
+                    }
+                    _ = async {
+                        match shutdown_rx.as_mut() {
+                            Some(rx) => {
+                                if *rx.borrow() {
+                                    return;
+                                }
+                                let _ = rx.changed().await;
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        manager.active_jobs.lock().await.remove(&local_job_id);
+                        return;
+                    }
+                    _ = tokio::time::sleep(sleep_dur) => {}
+                }
+
+                match client.get_job_status(&remote_job_id).await {
+                    Ok(st) => {
+                        consecutive_poll_errors = 0;
+                        if st.status == "running" {
+                            let _ = manager
+                                .db
+                                .mark_background_job_running(local_job_id.clone(), unix_now())
+                                .await;
+                            let mut s = state.lock().await;
+                            s.status = "running".to_string();
+                            s.current_activity =
+                                Some(format!("peer:{peer_name}/{remote_job_id} running"));
+                        } else if is_terminal_job_status(&st.status) {
+                            let finished_at = unix_now();
+                            let elapsed_secs =
+                                (finished_at - row.started_at.unwrap_or(row.created_at)).max(0);
+                            let body = st
+                                .summary
+                                .or(st.error)
+                                .unwrap_or_else(|| format!("Remote peer job finished ({})", st.status));
+                            let preview = make_prompt_preview(&body, 300);
+                            let _ = manager
+                                .db
+                                .finish_background_job(
+                                    local_job_id.clone(),
+                                    st.status.clone(),
+                                    None,
+                                    Some(preview),
+                                    false,
+                                    finished_at,
+                                )
+                                .await;
+                            manager.active_jobs.lock().await.remove(&local_job_id);
+
+                            if row.notify && row.chat_id != 0 {
+                                if let Ok(runner) = manager.resolve_runner(&row.profile_name) {
+                                    if let Some(ref cid) = row.cohort_id {
+                                        let is_urgent = st.status == "timed_out"
+                                            || matches!(
+                                                parse_worker_stop_tag(&body),
+                                                Some(
+                                                    WorkerStopTag::NeedsHuman { .. }
+                                                        | WorkerStopTag::EscalateSolveit(_)
+                                                )
+                                            );
+                                        manager
+                                            .handle_cohort_job_settled(
+                                                &runner,
+                                                cid,
+                                                row.chat_id,
+                                                row.thread_id,
+                                                is_urgent,
+                                            )
+                                            .await;
+                                    } else {
+                                        let synthetic_prompt = format!(
+                                            "[Remote peer job {local_job_id} (peer:{peer_name} remote:{remote_job_id}) {} in {elapsed_secs}s] {}\n{body}",
+                                            st.status, row.prompt_preview
+                                        );
+                                        let direct_msg = format_job_completion_telegram(
+                                            &format!("{local_job_id} (peer:{peer_name}/{remote_job_id})"),
+                                            &st.status,
+                                            elapsed_secs,
+                                            &row.prompt_preview,
+                                            &body,
+                                        );
+                                        deliver_job_completion(
+                                            &runner,
+                                            &manager.db,
+                                            &local_job_id,
+                                            row.chat_id,
+                                            row.thread_id,
+                                            synthetic_prompt,
+                                            direct_msg,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        consecutive_poll_errors = consecutive_poll_errors.saturating_add(1);
+                        warn!(
+                            job_id = %local_job_id,
+                            peer = %peer_name,
+                            remote_job_id = %remote_job_id,
+                            errors = consecutive_poll_errors,
+                            error = %err,
+                            "remote peer job poll error"
+                        );
+                        if consecutive_poll_errors >= 12 {
+                            let msg = format!(
+                                "Lost contact with peer '{peer_name}' polling '{remote_job_id}': {err}"
+                            );
+                            let _ = manager
+                                .db
+                                .finish_background_job(
+                                    local_job_id.clone(),
+                                    "failed".to_string(),
+                                    None,
+                                    Some(make_prompt_preview(&msg, 300)),
+                                    false,
+                                    unix_now(),
+                                )
+                                .await;
+                            manager.active_jobs.lock().await.remove(&local_job_id);
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Evaluate the parallel cohort barrier when any cohort member reaches a terminal state.
+    ///
+    /// Holds delivery while siblings are still running (emitting 0 individual wake-ups) and
+    /// emits **one combined orchestrator wake-up** once all cohort members settle, or early
+    /// when a member hits a hard blocker (`[NEEDS_HUMAN]` / `[ESCALATE_SOLVEIT]` / `timed_out`)
+    /// or when the cohort barrier timeout elapses.
+    async fn handle_cohort_job_settled(
+        self: &Arc<Self>,
+        runner: &Arc<ProfileRunner>,
+        cohort_id: &str,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        is_urgent_blocker: bool,
+    ) {
+        let should_arm_timer = {
+            let _cohort_guard = self.cohort_lock.lock().await;
+            let Ok(rows) = self
+                .db
+                .list_background_jobs_by_cohort(cohort_id.to_string())
+                .await
+            else {
+                return;
+            };
+            let claimed = self.cohort_claimed_ids.lock().await;
+            let still_running: Vec<BackgroundJobRow> = rows
+                .iter()
+                .filter(|r| is_non_terminal_job_status(&r.status))
+                .cloned()
+                .collect();
+            let settled_undelivered: Vec<BackgroundJobRow> = rows
+                .iter()
+                .filter(|r| {
+                    is_terminal_job_status(&r.status)
+                        && r.notify
+                        && r.chat_id != 0
+                        && !r.delivered_to_chat
+                        && !r.injected_to_context
+                        && !claimed.contains(&r.job_id)
+                })
+                .cloned()
+                .collect();
+            drop(claimed);
+
+            if settled_undelivered.is_empty() {
+                return;
+            }
+
+            if !still_running.is_empty() && !is_urgent_blocker {
+                true
+            } else {
+                // Claim all settled job IDs atomically before releasing cohort_lock.
+                {
+                    let mut claimed_mut = self.cohort_claimed_ids.lock().await;
+                    for r in &settled_undelivered {
+                        claimed_mut.insert(r.job_id.clone());
+                    }
+                }
+                drop(_cohort_guard);
+                self.deliver_cohort_batch(
+                    runner,
+                    cohort_id,
+                    chat_id,
+                    thread_id,
+                    settled_undelivered,
+                    still_running,
+                    is_urgent_blocker,
+                    false,
+                )
+                .await;
+                return;
+            }
+        };
+
+        if should_arm_timer {
+            let timeout_secs = self.cohort_barrier_timeout_secs.load(Ordering::SeqCst);
+            if timeout_secs > 0 {
+                let mut armed = self.cohort_armed_timers.lock().await;
+                if armed.insert(cohort_id.to_string()) {
+                    drop(armed);
+                    let manager = Arc::clone(self);
+                    let runner_t = Arc::clone(runner);
+                    let cid_owned = cohort_id.to_string();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(timeout_secs)).await;
+                        manager.cohort_armed_timers.lock().await.remove(&cid_owned);
+                        if manager.is_shutting_down() {
+                            return;
+                        }
+                        let (settled, running) = {
+                            let _guard = manager.cohort_lock.lock().await;
+                            let Ok(rows) = manager
+                                .db
+                                .list_background_jobs_by_cohort(cid_owned.clone())
+                                .await
+                            else {
+                                return;
+                            };
+                            let mut claimed = manager.cohort_claimed_ids.lock().await;
+                            let running: Vec<BackgroundJobRow> = rows
+                                .iter()
+                                .filter(|r| is_non_terminal_job_status(&r.status))
+                                .cloned()
+                                .collect();
+                            let settled: Vec<BackgroundJobRow> = rows
+                                .iter()
+                                .filter(|r| {
+                                    is_terminal_job_status(&r.status)
+                                        && r.notify
+                                        && r.chat_id != 0
+                                        && !r.delivered_to_chat
+                                        && !r.injected_to_context
+                                        && !claimed.contains(&r.job_id)
+                                })
+                                .cloned()
+                                .collect();
+                            if settled.is_empty() {
+                                return;
+                            }
+                            for r in &settled {
+                                claimed.insert(r.job_id.clone());
+                            }
+                            (settled, running)
+                        };
+                        manager
+                            .deliver_cohort_batch(
+                                &runner_t,
+                                &cid_owned,
+                                chat_id,
+                                thread_id,
+                                settled,
+                                running,
+                                false,
+                                true,
+                            )
+                            .await;
+                    });
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn deliver_cohort_batch(
+        &self,
+        runner: &Arc<ProfileRunner>,
+        cohort_id: &str,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        settled: Vec<BackgroundJobRow>,
+        still_running: Vec<BackgroundJobRow>,
+        early_blocker: bool,
+        barrier_timed_out: bool,
+    ) {
+        let mut bodies: HashMap<String, String> = HashMap::new();
+        for row in &settled {
+            let rp = resolve_job_result_path(row);
+            let body = if let Some(parsed) = parse_job_result_file(&rp) {
+                parsed.body
+            } else {
+                row.result_preview
+                    .clone()
+                    .unwrap_or_else(|| "(no output)".to_string())
+            };
+            bodies.insert(row.job_id.clone(), body);
+        }
+        let max_orch_retries = runner
+            .profile_cfg
+            .persistence
+            .effective_max_orchestrator_retries();
+        let synthetic_prompt = format_cohort_completion_injection(
+            cohort_id,
+            &runner.profile_name,
+            &settled,
+            &still_running,
+            &bodies,
+            max_orch_retries,
+            early_blocker,
+            barrier_timed_out,
+        );
+        let direct_msg = format_cohort_completion_telegram(
+            cohort_id,
+            &settled,
+            &still_running,
+            &bodies,
+            early_blocker,
+            barrier_timed_out,
+        );
+        let job_ids: Vec<String> = settled.iter().map(|r| r.job_id.clone()).collect();
+
+        deliver_cohort_completion(
+            runner,
+            &self.db,
+            &job_ids,
+            chat_id,
+            thread_id,
+            synthetic_prompt,
+            direct_msg,
+        )
+        .await;
+
+        let mut claimed = self.cohort_claimed_ids.lock().await;
+        for jid in &job_ids {
+            claimed.remove(jid);
+        }
     }
 
     /// Steer a running or queued background job mid-flight.
@@ -1971,12 +2905,19 @@ impl JobManager {
                 return;
             }
             st.current_activity = Some(clean.clone());
-            st.push_event(unix_now(), "tool", clean, false);
+            st.last_tool = Some(clean.clone());
+            st.push_event(unix_now(), "tool", clean.clone(), false);
+            drop(st);
+            let _ = self
+                .db
+                .update_background_job_progress_meta(job_id.to_string(), 0, Some(clean))
+                .await;
         }
     }
 
     /// Record partial assistant text for an active background job: extracts a 1-line status
-    /// update (coalesced in the ring buffer) and keeps a bounded output tail for Peek.
+    /// update (coalesced in the ring buffer), keeps a bounded output tail for Peek, and
+    /// periodically flushes `.tau-jobs/<job_id>.tail` to disk for crash forensics.
     pub async fn record_job_assistant_progress(
         &self,
         job_id: &str,
@@ -1986,6 +2927,7 @@ impl JobManager {
         let scrubbed = scrub_secrets(partial_text, known_secrets);
         let status_line = extract_latest_status_line(&scrubbed);
         let tail = extract_output_tail(&scrubbed, 8, 600);
+        let disk_tail = extract_output_tail(&scrubbed, 40, MAX_JOB_TAIL_BYTES);
         if status_line.is_none() && tail.is_none() {
             return;
         }
@@ -1993,6 +2935,7 @@ impl JobManager {
             let guard = self.active_jobs.lock().await;
             guard.get(job_id).map(|c| Arc::clone(&c.state))
         };
+        let mut flush_to_disk: Option<(PathBuf, String)> = None;
         if let Some(state) = state {
             let mut st = state.lock().await;
             if st.cancel_reason == CancelReason::UserCancel {
@@ -2001,10 +2944,26 @@ impl JobManager {
             if let Some(t) = tail {
                 st.output_tail = Some(t);
             }
+            if let Some(dt) = disk_tail {
+                let due = st
+                    .last_tail_flush
+                    .map(|last| last.elapsed() >= Duration::from_secs(TAIL_FLUSH_INTERVAL_SECS))
+                    .unwrap_or(true);
+                if due && st.workspace.is_dir() {
+                    st.last_tail_flush = Some(Instant::now());
+                    flush_to_disk = Some((st.workspace.clone(), dt));
+                }
+            }
             if let Some(line) = status_line {
                 st.current_activity = Some(line.clone());
                 st.push_event(unix_now(), "status", line, true);
             }
+        }
+        if let Some((ws, tail_text)) = flush_to_disk {
+            let jid = job_id.to_string();
+            tokio::task::spawn_blocking(move || {
+                let _ = write_job_tail_file(&ws, &jid, &tail_text);
+            });
         }
     }
 
@@ -2111,6 +3070,10 @@ impl JobManager {
         if !is_non_terminal_job_status(&row.status) {
             return row;
         }
+        // Remote peer jobs run on another hub; do not mark them locally interrupted.
+        if row.remote_peer.is_some() && row.remote_job_id.is_some() {
+            return row;
+        }
         if self.active_jobs.lock().await.contains_key(&row.job_id) {
             return row;
         }
@@ -2169,6 +3132,24 @@ impl JobManager {
                 continue;
             }
             seen_ids.insert(row.job_id.clone());
+
+            // Non-terminal remote peer jobs run on a remote hub; resume polling instead of
+            // marking them locally interrupted.
+            if row.remote_peer.is_some() && row.remote_job_id.is_some() {
+                info!(
+                    job_id = %row.job_id,
+                    peer = ?row.remote_peer,
+                    remote_job_id = ?row.remote_job_id,
+                    "re-attaching remote peer job poller on startup"
+                );
+                reconciled.push(ReconciledJob {
+                    row,
+                    outcome: ReconcileOutcome::ResumePeerPoll,
+                    forensics: None,
+                });
+                continue;
+            }
+
             let result_file = resolve_job_result_path(&row);
             if let Some(parsed) = parse_job_result_file(&result_file) {
                 let rp = result_file.display().to_string();
@@ -2207,6 +3188,7 @@ impl JobManager {
                         body: parsed.body,
                         elapsed_secs,
                     },
+                    forensics: None,
                 });
             } else {
                 let now = unix_now();
@@ -2228,14 +3210,25 @@ impl JobManager {
                 row.result_preview = Some(preview);
                 row.injected_to_context = false;
                 row.finished_at = Some(now);
+                let ws_for = PathBuf::from(&row.workspace);
+                let jid_for = row.job_id.clone();
+                let last_tool_for = row.last_tool.clone();
+                let forensics = tokio::task::spawn_blocking(move || {
+                    capture_workspace_forensics(&ws_for, &jid_for, last_tool_for.as_deref())
+                })
+                .await
+                .unwrap_or_default();
                 warn!(
                     job_id = %row.job_id,
                     profile = %row.profile_name,
+                    tool_calls = row.tool_calls_count,
+                    has_vendor_session = row.vendor_session_id.is_some(),
                     "marked stale background job interrupted on startup (no terminal result file)"
                 );
                 reconciled.push(ReconciledJob {
                     row,
                     outcome: ReconcileOutcome::Interrupted,
+                    forensics: Some(forensics),
                 });
             }
         }
@@ -2260,6 +3253,14 @@ impl JobManager {
             row.injected_to_context = false;
 
             if row.status == "interrupted" {
+                let ws_for = PathBuf::from(&row.workspace);
+                let jid_for = row.job_id.clone();
+                let last_tool_for = row.last_tool.clone();
+                let forensics = tokio::task::spawn_blocking(move || {
+                    capture_workspace_forensics(&ws_for, &jid_for, last_tool_for.as_deref())
+                })
+                .await
+                .unwrap_or_default();
                 info!(
                     job_id = %row.job_id,
                     profile = %row.profile_name,
@@ -2268,6 +3269,7 @@ impl JobManager {
                 reconciled.push(ReconciledJob {
                     row,
                     outcome: ReconcileOutcome::Interrupted,
+                    forensics: Some(forensics),
                 });
                 continue;
             }
@@ -2301,16 +3303,29 @@ impl JobManager {
                     body,
                     elapsed_secs,
                 },
+                forensics: None,
             });
         }
 
         Ok(reconciled)
     }
 
-    /// Phase 2 of startup reconciliation: deliver missed completion or interruption notifications
-    /// through the same orchestrator-or-direct path used by live job completions.
+    /// Phase 2 of startup reconciliation:
+    /// - Re-attach background pollers for active cross-hub peer jobs (`ResumePeerPoll`).
+    /// - Safely auto-resume interrupted jobs ONLY when they have a resumable `vendor_session_id`
+    ///   (warm ACP `session/resume`) OR `tool_calls_count == 0` (capped at `MAX_AUTO_RESUME_ATTEMPTS`),
+    ///   persisting `auto_resume_attempts` in SQLite BEFORE spawn.
+    /// - Never blind cold-replay a worker with `tool_calls_count > 0`; instead wake the orchestrator
+    ///   with `.tail` excerpt + git forensics.
     pub async fn deliver_reconciled_jobs(self: &Arc<Self>, reconciled: &[ReconciledJob]) {
         for rec in reconciled {
+            if matches!(rec.outcome, ReconcileOutcome::ResumePeerPoll) {
+                if let Ok(runner) = self.resolve_runner(&rec.row.profile_name) {
+                    self.spawn_peer_job_poller(Arc::clone(&runner.config), rec.row.clone())
+                        .await;
+                }
+                continue;
+            }
             if !rec.row.notify || rec.row.chat_id == 0 {
                 continue;
             }
@@ -2326,6 +3341,158 @@ impl JobManager {
                 .profile_cfg
                 .persistence
                 .effective_max_orchestrator_retries();
+
+            if matches!(rec.outcome, ReconcileOutcome::Interrupted) {
+                let empty_forensics = JobForensics::default();
+                let forensics = rec.forensics.as_ref().unwrap_or(&empty_forensics);
+                match evaluate_boot_auto_resume(&rec.row, forensics.output_tail.as_deref(), unix_now())
+                {
+                    BootAutoResumeDecision::WarmSessionResume { vendor_session_id } => {
+                        let next_attempts = match self
+                            .db
+                            .increment_background_job_auto_resume(rec.row.job_id.clone())
+                            .await
+                        {
+                            Ok(n) => n,
+                            Err(err) => {
+                                warn!(job_id = %rec.row.job_id, error = %err, "failed incrementing auto_resume_attempts; escalating with forensics");
+                                MAX_AUTO_RESUME_ATTEMPTS
+                            }
+                        };
+                        if next_attempts <= MAX_AUTO_RESUME_ATTEMPTS {
+                            let ws = PathBuf::from(&rec.row.workspace);
+                            let resume_prompt = "Daemon restarted mid-task; review current workspace state and continue from where you left off.".to_string();
+                            match self
+                                .submit(DelegateRequest {
+                                    profile_name: rec.row.profile_name.clone(),
+                                    prompt: resume_prompt,
+                                    attachments: Vec::new(),
+                                    chat_id: rec.row.chat_id,
+                                    thread_id: rec.row.thread_id,
+                                    workspace: if ws.is_dir() { Some(ws) } else { None },
+                                    backend_override: Some(rec.row.backend_id.clone()),
+                                    notify: rec.row.notify,
+                                    origin: "delegate".to_string(),
+                                    verify_cmd: None,
+                                    done_when: None,
+                                    max_nudges: None,
+                                    retry_of: Some(rec.row.job_id.clone()),
+                                    cohort_id: rec.row.cohort_id.clone(),
+                                    card_id: rec.row.card_id.clone(),
+                                    resume_vendor_session_id: Some(vendor_session_id.clone()),
+                                    auto_resume_attempts: next_attempts,
+                                    resume_deadline: rec.row.resume_deadline,
+                                })
+                                .await
+                            {
+                                Ok(accepted) => {
+                                    info!(
+                                        orig_job_id = %rec.row.job_id,
+                                        resumed_job_id = %accepted.job_id,
+                                        vendor_session_id = %vendor_session_id,
+                                        attempt = next_attempts,
+                                        "safe boot auto-resume launched on warm vendor_session_id"
+                                    );
+                                    let _ = self
+                                        .db
+                                        .update_background_job_delivery(
+                                            rec.row.job_id.clone(),
+                                            true,
+                                            true,
+                                        )
+                                        .await;
+                                    continue;
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        job_id = %rec.row.job_id,
+                                        error = %err,
+                                        "warm boot auto-resume failed to spawn; falling back to forensic wake-up"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    BootAutoResumeDecision::ColdReplayZeroTools => {
+                        let next_attempts = match self
+                            .db
+                            .increment_background_job_auto_resume(rec.row.job_id.clone())
+                            .await
+                        {
+                            Ok(n) => n,
+                            Err(err) => {
+                                warn!(job_id = %rec.row.job_id, error = %err, "failed incrementing auto_resume_attempts; escalating with forensics");
+                                MAX_AUTO_RESUME_ATTEMPTS
+                            }
+                        };
+                        if next_attempts <= MAX_AUTO_RESUME_ATTEMPTS {
+                            let ws = PathBuf::from(&rec.row.workspace);
+                            let replay_prompt = rec
+                                .row
+                                .prompt_full
+                                .clone()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| rec.row.prompt_preview.clone());
+                            match self
+                                .submit(DelegateRequest {
+                                    profile_name: rec.row.profile_name.clone(),
+                                    prompt: replay_prompt,
+                                    attachments: Vec::new(),
+                                    chat_id: rec.row.chat_id,
+                                    thread_id: rec.row.thread_id,
+                                    workspace: if ws.is_dir() { Some(ws) } else { None },
+                                    backend_override: Some(rec.row.backend_id.clone()),
+                                    notify: rec.row.notify,
+                                    origin: "delegate".to_string(),
+                                    verify_cmd: None,
+                                    done_when: None,
+                                    max_nudges: None,
+                                    retry_of: Some(rec.row.job_id.clone()),
+                                    cohort_id: rec.row.cohort_id.clone(),
+                                    card_id: rec.row.card_id.clone(),
+                                    resume_vendor_session_id: None,
+                                    auto_resume_attempts: next_attempts,
+                                    resume_deadline: rec.row.resume_deadline,
+                                })
+                                .await
+                            {
+                                Ok(accepted) => {
+                                    info!(
+                                        orig_job_id = %rec.row.job_id,
+                                        resumed_job_id = %accepted.job_id,
+                                        attempt = next_attempts,
+                                        "safe boot auto-resume re-launched zero-tool-call job"
+                                    );
+                                    let _ = self
+                                        .db
+                                        .update_background_job_delivery(
+                                            rec.row.job_id.clone(),
+                                            true,
+                                            true,
+                                        )
+                                        .await;
+                                    continue;
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        job_id = %rec.row.job_id,
+                                        error = %err,
+                                        "zero-tool boot auto-resume failed to spawn; falling back to forensic wake-up"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    BootAutoResumeDecision::EscalateWithForensics { ref reason } => {
+                        info!(
+                            job_id = %rec.row.job_id,
+                            reason = %reason,
+                            "skipping boot auto-resume; waking orchestrator with forensics"
+                        );
+                    }
+                }
+            }
+
             let (synthetic_prompt, direct_msg) = match &rec.outcome {
                 ReconcileOutcome::RecoveredFromFile {
                     status,
@@ -2377,16 +3544,19 @@ impl JobManager {
                         body,
                     ),
                 ),
-                ReconcileOutcome::Interrupted => (
-                    format_job_interrupted_injection_with_meta(
-                        &rec.row.profile_name,
-                        &rec.row.job_id,
-                        &rec.row.prompt_preview,
-                        rec.row.attempt,
-                        max_orch_retries,
-                    ),
-                    format_job_interrupted_telegram(&rec.row.job_id, &rec.row.prompt_preview),
-                ),
+                ReconcileOutcome::Interrupted => {
+                    let empty_forensics = JobForensics::default();
+                    let forensics = rec.forensics.as_ref().unwrap_or(&empty_forensics);
+                    (
+                        format_job_interrupted_with_forensics(
+                            &rec.row,
+                            forensics,
+                            max_orch_retries,
+                        ),
+                        format_job_interrupted_telegram_with_forensics(&rec.row, forensics),
+                    )
+                }
+                ReconcileOutcome::ResumePeerPoll => continue,
             };
             deliver_job_completion(
                 &runner,
@@ -2451,6 +3621,432 @@ async fn deliver_job_completion(
             let _ = rx.await;
         }
     }
+}
+
+async fn deliver_cohort_completion(
+    runner: &Arc<ProfileRunner>,
+    db: &Db,
+    job_ids: &[String],
+    chat_id: i64,
+    thread_id: Option<i64>,
+    synthetic_prompt: String,
+    direct_msg: String,
+) {
+    match runner.profile_cfg.job_completion {
+        JobCompletionMode::Direct => {
+            let mut delivered = false;
+            if let Some(ref tg) = runner.tg {
+                let req = crate::outbox::OutboxEnqueueRequest::immediate(
+                    runner.profile_name.clone(),
+                    chat_id,
+                    thread_id,
+                    "job_direct",
+                    direct_msg.clone(),
+                );
+                if let Ok(outcome) = crate::outbox::deliver_or_enqueue(db, Some(tg), req).await {
+                    delivered = outcome.is_delivered_or_queued();
+                }
+            }
+            for jid in job_ids {
+                let _ = db
+                    .update_background_job_delivery(jid.clone(), delivered, false)
+                    .await;
+            }
+        }
+        JobCompletionMode::Orchestrator => {
+            let rx = runner
+                .inject_cohort_completion_turn(
+                    job_ids.to_vec(),
+                    chat_id,
+                    thread_id,
+                    synthetic_prompt,
+                    direct_msg,
+                )
+                .await;
+            let _ = rx.await;
+        }
+    }
+}
+
+fn resolve_board_db_path_for_config(config: &ResolvedConfig) -> PathBuf {
+    config
+        .raw
+        .kanban
+        .as_ref()
+        .and_then(|k| k.board_db.as_deref())
+        .and_then(|p| expand_tilde_str(p).ok())
+        .unwrap_or_else(|| config.state_db_path.with_file_name("board.sqlite"))
+}
+
+/// Path to the periodic bounded output tail file `.tau-jobs/<job_id>.tail`.
+pub fn job_tail_path(workspace: &Path, job_id: &str) -> PathBuf {
+    workspace.join(".tau-jobs").join(format!("{job_id}.tail"))
+}
+
+/// Persist a bounded tail excerpt (at most `MAX_JOB_TAIL_BYTES` UTF-8 bytes) to `.tau-jobs/<job_id>.tail`.
+pub fn write_job_tail_file(workspace: &Path, job_id: &str, tail_text: &str) -> Result<PathBuf> {
+    let dir = workspace.join(".tau-jobs");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{job_id}.tail"));
+    let trimmed = tail_text.trim();
+    let bounded = if trimmed.len() <= MAX_JOB_TAIL_BYTES {
+        trimmed.to_string()
+    } else {
+        let start = trimmed.len().saturating_sub(MAX_JOB_TAIL_BYTES);
+        let mut char_start = start;
+        while char_start < trimmed.len() && !trimmed.is_char_boundary(char_start) {
+            char_start += 1;
+        }
+        trimmed[char_start..].to_string()
+    };
+    std::fs::write(&path, bounded)?;
+    Ok(path)
+}
+
+/// Read `.tau-jobs/<job_id>.tail` if present and non-empty.
+pub fn read_job_tail_file(workspace: &Path, job_id: &str) -> Option<String> {
+    let path = job_tail_path(workspace, job_id);
+    let content = std::fs::read_to_string(path).ok()?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Capture short `git rev-parse --short HEAD` if `workspace` is a git repository.
+pub fn capture_git_short_head(workspace: &Path) -> Option<String> {
+    if !workspace.is_dir() {
+        return None;
+    }
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .current_dir(workspace)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+/// Capture lightweight workspace/git forensics (`branch`, `head_sha`, `git status --short`,
+/// `last_tool`, and `.tau-jobs/<job_id>.tail`) when a background worker is interrupted.
+pub fn capture_workspace_forensics(
+    workspace: &Path,
+    job_id: &str,
+    last_tool: Option<&str>,
+) -> JobForensics {
+    let mut forensics = JobForensics {
+        last_tool: last_tool
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        output_tail: read_job_tail_file(workspace, job_id),
+        ..Default::default()
+    };
+    if !workspace.is_dir() {
+        return forensics;
+    }
+    if let Ok(out) = std::process::Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(workspace)
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        if out.status.success() {
+            let b = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !b.is_empty() {
+                forensics.branch = Some(b);
+            }
+        }
+    }
+    forensics.head_sha = capture_git_short_head(workspace);
+    if let Ok(out) = std::process::Command::new("git")
+        .args(["status", "--short"])
+        .current_dir(workspace)
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        if out.status.success() {
+            let raw = String::from_utf8_lossy(&out.stdout);
+            forensics.dirty_files = raw
+                .lines()
+                .map(str::trim_end)
+                .filter(|l| !l.trim().is_empty())
+                .take(20)
+                .map(ToString::to_string)
+                .collect();
+        }
+    }
+    forensics
+}
+
+/// Format a compact, strictly factual forensic summary block for an interrupted worker.
+pub fn format_forensics_block(forensics: &JobForensics) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    match (&forensics.branch, &forensics.head_sha) {
+        (Some(b), Some(sha)) => parts.push(format!("Git: {b} @ {sha}")),
+        (Some(b), None) => parts.push(format!("Git: {b}")),
+        (None, Some(sha)) => parts.push(format!("Git: @ {sha}")),
+        (None, None) => {}
+    }
+    if !forensics.dirty_files.is_empty() {
+        parts.push(format!(
+            "Uncommitted ({}): {}",
+            forensics.dirty_files.len(),
+            forensics.dirty_files.join(", ")
+        ));
+    }
+    if let Some(ref tool) = forensics.last_tool {
+        parts.push(format!("Last tool: {tool}"));
+    }
+    if let Some(ref tail) = forensics.output_tail {
+        let excerpt = extract_output_tail(tail, 10, 800).unwrap_or_else(|| tail.clone());
+        parts.push(format!("Output tail:\n{excerpt}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
+/// Evaluate whether an interrupted job may be safely auto-resumed on daemon startup.
+///
+/// Safety invariants:
+/// - Never auto-resume past `MAX_AUTO_RESUME_ATTEMPTS` (2) or past `resume_deadline`.
+/// - Never auto-resume if a worker stop tag (`[NEEDS_HUMAN]`, `[ESCALATE_SOLVEIT]`, `[EXHAUSTED]`)
+///   appeared in `.tau-jobs/<id>.tail`.
+/// - Auto-resume ONLY when either:
+///   1. `vendor_session_id` is present (safe warm ACP `session/resume`), OR
+///   2. `tool_calls_count == 0` AND `prompt_full` is present (guaranteed zero side effects).
+/// - NEVER blind cold-replay a worker with `tool_calls_count > 0` without a resumable session!
+pub fn evaluate_boot_auto_resume(
+    row: &BackgroundJobRow,
+    tail_excerpt: Option<&str>,
+    now: i64,
+) -> BootAutoResumeDecision {
+    if row.remote_peer.is_some() {
+        return BootAutoResumeDecision::EscalateWithForensics {
+            reason: "remote peer job is tracked via peer poller".to_string(),
+        };
+    }
+    if row.auto_resume_attempts >= MAX_AUTO_RESUME_ATTEMPTS {
+        return BootAutoResumeDecision::EscalateWithForensics {
+            reason: format!(
+                "auto-resume cap reached ({}/{MAX_AUTO_RESUME_ATTEMPTS})",
+                row.auto_resume_attempts
+            ),
+        };
+    }
+    if let Some(deadline) = row.resume_deadline {
+        if now >= deadline {
+            return BootAutoResumeDecision::EscalateWithForensics {
+                reason: "auto-resume deadline expired".to_string(),
+            };
+        }
+    }
+    if let Some(tail) = tail_excerpt {
+        if parse_worker_stop_tag(tail).is_some() {
+            return BootAutoResumeDecision::EscalateWithForensics {
+                reason: "worker stop tag detected in output tail".to_string(),
+            };
+        }
+    }
+    if let Some(vs_id) = row
+        .vendor_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return BootAutoResumeDecision::WarmSessionResume {
+            vendor_session_id: vs_id.to_string(),
+        };
+    }
+    if row.tool_calls_count == 0
+        && row
+            .prompt_full
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+    {
+        return BootAutoResumeDecision::ColdReplayZeroTools;
+    }
+    BootAutoResumeDecision::EscalateWithForensics {
+        reason: if row.tool_calls_count > 0 {
+            format!(
+                "worker ran {} tool call(s) without a resumable vendor_session_id; refusing blind cold replay",
+                row.tool_calls_count
+            )
+        } else {
+            "missing full prompt and resumable vendor_session_id".to_string()
+        },
+    }
+}
+
+/// Format an interrupted-job synthetic turn enriched with git/workspace forensics and `.tail` excerpt.
+pub fn format_job_interrupted_with_forensics(
+    row: &BackgroundJobRow,
+    forensics: &JobForensics,
+    max_orchestrator_retries: u8,
+) -> String {
+    let mut out = format_job_interrupted_injection_with_meta(
+        &row.profile_name,
+        &row.job_id,
+        &row.prompt_preview,
+        row.attempt,
+        max_orchestrator_retries,
+    );
+    if row.tool_calls_count > 0 {
+        out.push_str(&format!(
+            "\nNote: {} tool call(s) ran before interruption (skipped blind cold replay).",
+            row.tool_calls_count
+        ));
+    }
+    if let Some(block) = format_forensics_block(forensics) {
+        out.push('\n');
+        out.push_str(&block);
+    }
+    if row.vendor_session_id.is_some() {
+        out.push_str(&format!(
+            "\nWarm session available: `tau job continue {} --prompt '...'`",
+            row.job_id
+        ));
+    }
+    out
+}
+
+/// Format a direct Telegram notice for an interrupted job enriched with any available forensics.
+pub fn format_job_interrupted_telegram_with_forensics(
+    row: &BackgroundJobRow,
+    forensics: &JobForensics,
+) -> String {
+    let mut out = format_job_interrupted_telegram(&row.job_id, &row.prompt_preview);
+    if let Some(block) = format_forensics_block(forensics) {
+        out.push('\n');
+        out.push_str(&block);
+    }
+    out
+}
+
+/// Format ONE combined synthetic orchestrator wake-up for a settled parallel cohort.
+#[allow(clippy::too_many_arguments)]
+pub fn format_cohort_completion_injection(
+    cohort_id: &str,
+    profile_name: &str,
+    settled: &[BackgroundJobRow],
+    still_running: &[BackgroundJobRow],
+    bodies: &HashMap<String, String>,
+    max_orchestrator_retries: u8,
+    early_blocker: bool,
+    barrier_timed_out: bool,
+) -> String {
+    let total = settled.len() + still_running.len();
+    let reason_tag = if early_blocker {
+        "early wake-up: blocker/timeout"
+    } else if barrier_timed_out {
+        "barrier timeout"
+    } else {
+        "all settled"
+    };
+    let mut out = format!(
+        "[Cohort {cohort_id} ({}/{} settled; {reason_tag})]",
+        settled.len(),
+        total
+    );
+    let per_job_excerpt_cap = (MAX_INJECTED_REPORT_EXCERPT_CHARS / settled.len().max(1)).max(400);
+    for row in settled {
+        let elapsed = (row.finished_at.unwrap_or(row.created_at)
+            - row.started_at.unwrap_or(row.created_at))
+        .max(0);
+        let body = bodies
+            .get(&row.job_id)
+            .map(String::as_str)
+            .or(row.result_preview.as_deref())
+            .unwrap_or("(no output)");
+        let excerpt = truncate_report_excerpt(body, per_job_excerpt_cap);
+        let peer_tag = match (&row.remote_peer, &row.remote_job_id) {
+            (Some(p), Some(rj)) => format!(" [peer:{p}/{rj}]"),
+            _ => String::new(),
+        };
+        let report_path = row.result_path.as_deref().unwrap_or("(no file)");
+        out.push_str(&format!(
+            "\n\n- [Background job {} {} in {}s]{peer_tag} {}\n  Report: {report_path}\n  {excerpt}",
+            row.job_id, row.status, elapsed, row.prompt_preview
+        ));
+    }
+    if !still_running.is_empty() {
+        out.push_str("\n\nStill running in cohort:");
+        for r in still_running {
+            out.push_str(&format!(
+                "\n- {} ({}) — {}",
+                r.job_id, r.status, r.prompt_preview
+            ));
+        }
+    }
+    let failed_ids: Vec<&str> = settled
+        .iter()
+        .filter(|r| matches!(r.status.as_str(), "failed" | "timed_out" | "interrupted"))
+        .map(|r| r.job_id.as_str())
+        .collect();
+    if !failed_ids.is_empty() {
+        let profile_flag = if profile_name.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" --profile {profile_name}")
+        };
+        out.push_str(&format!(
+            "\n\n[Action: cohort '{cohort_id}' has failed/timed-out job(s): {} (max retries: {max_orchestrator_retries}). Diagnose failures and re-delegate failed items via `tau delegate{profile_flag} --retry-of <job_id> --prompt '...'` unless a hard-stop boundary was hit.]",
+            failed_ids.join(", ")
+        ));
+    }
+    out
+}
+
+/// Format ONE combined direct Telegram report for a settled parallel cohort.
+pub fn format_cohort_completion_telegram(
+    cohort_id: &str,
+    settled: &[BackgroundJobRow],
+    still_running: &[BackgroundJobRow],
+    bodies: &HashMap<String, String>,
+    early_blocker: bool,
+    barrier_timed_out: bool,
+) -> String {
+    let header_icon = if early_blocker || barrier_timed_out {
+        "⚠️"
+    } else if settled.iter().all(|r| r.status == "completed") {
+        "✅"
+    } else {
+        "⚠️"
+    };
+    let mut lines = vec![format!(
+        "{header_icon} **Cohort `{cohort_id}`** ({}/{} settled)",
+        settled.len(),
+        settled.len() + still_running.len()
+    )];
+    for row in settled {
+        let icon = job_status_icon(&row.status);
+        let peer_tag = match (&row.remote_peer, &row.remote_job_id) {
+            (Some(p), Some(rj)) => format!(" [peer:{p}/{rj}]"),
+            _ => String::new(),
+        };
+        let snippet = bodies
+            .get(&row.job_id)
+            .map(|b| make_prompt_preview(b, 200))
+            .or_else(|| row.result_preview.as_deref().map(|p| make_prompt_preview(p, 200)))
+            .unwrap_or_else(|| "(no output)".to_string());
+        lines.push(format!(
+            "• {icon} `{}` ({}){peer_tag} — {}\n  {snippet}",
+            row.job_id, row.status, row.prompt_preview
+        ));
+    }
+    if !still_running.is_empty() {
+        lines.push(format!("⏳ Still running: {} job(s)", still_running.len()));
+    }
+    lines.join("\n")
 }
 
 /// Resolve the expected `.tau-jobs/<job_id>.md` path for a job row.
@@ -2850,8 +4446,17 @@ pub fn format_jobs_telegram(jobs: &[BackgroundJobRow], now: i64) -> String {
         for j in active {
             let icon = if j.status == "running" { "🔄" } else { "⏳" };
             let elapsed = (now - j.started_at.unwrap_or(j.created_at)).max(0);
+            let peer_tag = match (&j.remote_peer, &j.remote_job_id) {
+                (Some(p), Some(rj)) => format!(" [peer:{p}/{rj}]"),
+                _ => String::new(),
+            };
+            let cohort_tag = j
+                .cohort_id
+                .as_deref()
+                .map(|c| format!(" [cohort:{c}]"))
+                .unwrap_or_default();
             lines.push(format!(
-                "• {icon} `{}` ({}, {}s) — {}",
+                "• {icon} `{}` ({}, {}s){peer_tag}{cohort_tag} — {}",
                 j.job_id, j.status, elapsed, j.prompt_preview
             ));
         }
@@ -3086,8 +4691,17 @@ pub fn render_jobs_card_telegram(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| default_activity_for_status(&j.status));
             let activity = make_prompt_preview(&scrub_secrets(raw_activity, known_secrets), 52);
+            let peer_suffix = match (&j.remote_peer, &j.remote_job_id) {
+                (Some(p), Some(rj)) => format!(" · peer:{}/{}", escape_html(p), escape_html(rj)),
+                _ => String::new(),
+            };
+            let cohort_suffix = j
+                .cohort_id
+                .as_deref()
+                .map(|c| format!(" · cohort:{}", escape_html(c)))
+                .unwrap_or_default();
             lines.push(format!(
-                "{icon} <code>{}</code> · {elapsed} · {}",
+                "{icon} <code>{}</code> · {elapsed}{peer_suffix}{cohort_suffix} · {}",
                 escape_html(&j.job_id),
                 escape_html(&activity)
             ));
@@ -3127,8 +4741,12 @@ pub fn render_jobs_card_telegram(
             };
             let elapsed = format_elapsed_compact(elapsed_secs);
             let preview = make_prompt_preview(&scrub_secrets(&j.prompt_preview, known_secrets), 48);
+            let peer_suffix = match (&j.remote_peer, &j.remote_job_id) {
+                (Some(p), Some(rj)) => format!(" · peer:{}/{}", escape_html(p), escape_html(rj)),
+                _ => String::new(),
+            };
             lines.push(format!(
-                "{icon} <code>{}</code> · {elapsed} · {}",
+                "{icon} <code>{}</code> · {elapsed}{peer_suffix} · {}",
                 escape_html(&j.job_id),
                 escape_html(&preview)
             ));
@@ -3326,6 +4944,7 @@ mod tests {
             notify: true,
             parent_job_id: None,
             attempt: 1,
+            ..Default::default()
         }];
         let rendered = format_context_bridge_lines(&jobs);
         assert_eq!(
@@ -3355,6 +4974,7 @@ mod tests {
             notify: true,
             parent_job_id: None,
             attempt: 1,
+            ..Default::default()
         }];
         for i in 0..7 {
             jobs.push(BackgroundJobRow {
@@ -3376,6 +4996,7 @@ mod tests {
                 notify: true,
                 parent_job_id: None,
                 attempt: 1,
+                ..Default::default()
             });
         }
         let formatted = format_jobs_telegram(&jobs, 1020);
@@ -3580,6 +5201,9 @@ mod tests {
             current_activity: Some("thinking".into()),
             recent_events: VecDeque::new(),
             output_tail: None,
+            workspace: PathBuf::from("/tmp/ws"),
+            last_tail_flush: None,
+            last_tool: None,
         };
 
         // Push 16 distinct tool events -> strictly bounded at MAX_JOB_PROGRESS_EVENTS (12).
@@ -3651,6 +5275,7 @@ mod tests {
                 notify: true,
                 parent_job_id: None,
                 attempt: 1,
+                ..Default::default()
             },
             BackgroundJobRow {
                 job_id: "job-q9w8e7r6".into(),
@@ -3671,6 +5296,7 @@ mod tests {
                 notify: true,
                 parent_job_id: None,
                 attempt: 1,
+                ..Default::default()
             },
         ];
         for i in 0..7 {
@@ -3693,6 +5319,7 @@ mod tests {
                 notify: true,
                 parent_job_id: None,
                 attempt: 1,
+                ..Default::default()
             });
         }
 
@@ -3780,6 +5407,7 @@ mod tests {
             notify: true,
             parent_job_id: None,
             attempt: 1,
+            ..Default::default()
         };
         let events: Vec<JobProgressEvent> = (0..10)
             .map(|i| JobProgressEvent {

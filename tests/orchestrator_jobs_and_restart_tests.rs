@@ -368,6 +368,7 @@ async fn orchestrator_job_completion_wakes_main_chat_in_same_topic_sets_tau_job_
             done_when: None,
             max_nudges: None,
             retry_of: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -437,6 +438,7 @@ async fn orchestrator_job_completion_wakes_main_chat_in_same_topic_sets_tau_job_
             done_when: None,
             max_nudges: None,
             retry_of: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -512,6 +514,7 @@ async fn orchestrator_synthetic_turn_queues_behind_in_flight_user_turn_without_i
             done_when: None,
             max_nudges: None,
             retry_of: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -573,6 +576,7 @@ async fn orchestrator_falls_back_to_direct_post_when_main_session_unavailable() 
             done_when: None,
             max_nudges: None,
             retry_of: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -688,6 +692,7 @@ async fn startup_reconciliation_delivers_finished_file_and_notifies_interrupted_
         notify: true,
         parent_job_id: None,
         attempt: 1,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -712,6 +717,7 @@ async fn startup_reconciliation_delivers_finished_file_and_notifies_interrupted_
         notify: true,
         parent_job_id: None,
         attempt: 1,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -736,6 +742,7 @@ async fn startup_reconciliation_delivers_finished_file_and_notifies_interrupted_
         notify: true,
         parent_job_id: None,
         attempt: 1,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -817,6 +824,7 @@ async fn stale_running_jobs_reconciled_by_http_jobs_list_get_and_steer() {
         notify: true,
         parent_job_id: None,
         attempt: 1,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -851,6 +859,7 @@ async fn stale_running_jobs_reconciled_by_http_jobs_list_get_and_steer() {
         notify: true,
         parent_job_id: None,
         attempt: 1,
+        ..Default::default()
     })
     .await
     .unwrap();

@@ -22,11 +22,96 @@ use tokio::process::Command;
 use tokio::sync::{watch, Semaphore};
 use tracing::{error, info, warn};
 
-use crate::board::BoardStore;
+use crate::board::{BoardStore, TaskEventRow, TaskSubscriptionRow};
 use crate::config::{expand_tilde_str, KanbanConfig, KanbanMode};
 use crate::db::Db;
 use crate::http::quiet_hours_defer_until;
 use crate::session::{ProfileRunner, TriggerRequest};
+
+/// `board_meta` key storing the last processed `task_events.id` for transition notifications.
+pub const KANBAN_NOTIFIER_CURSOR_KEY: &str = "transition_notifier_cursor";
+
+/// Noteworthy Kanban state transitions emitted by the cursor-based transition notifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KanbanTransitionKind {
+    Blocked,
+    NeedsApproval,
+    Review,
+    WorkerFailure,
+    Completed,
+}
+
+/// Classify a `task_events` row into a noteworthy transition kind, or `None` for routine noise.
+pub fn classify_task_event(ev: &TaskEventRow) -> Option<KanbanTransitionKind> {
+    let et = ev.event_type.trim().to_ascii_lowercase();
+    let detail_lower = ev.detail.trim().to_ascii_lowercase();
+    match et.as_str() {
+        "quarantined" | "needs_approval" | "needs-approval" => {
+            Some(KanbanTransitionKind::NeedsApproval)
+        }
+        "label_added"
+            if matches!(
+                detail_lower.as_str(),
+                "needs-approval" | "needs_approval" | "needs-human" | "needs_human"
+            ) =>
+        {
+            Some(KanbanTransitionKind::NeedsApproval)
+        }
+        "blocked" | "failure_blocked" | "reaped_blocked" | "escalated_triage" => {
+            Some(KanbanTransitionKind::Blocked)
+        }
+        "review" => Some(KanbanTransitionKind::Review),
+        "failure_requeued" | "reaped" | "worker_crashed" => {
+            Some(KanbanTransitionKind::WorkerFailure)
+        }
+        "status_changed" => {
+            if detail_lower.contains("status=review") {
+                Some(KanbanTransitionKind::Review)
+            } else if detail_lower.contains("status=blocked") {
+                Some(KanbanTransitionKind::Blocked)
+            } else {
+                None
+            }
+        }
+        "completed" => Some(KanbanTransitionKind::Completed),
+        _ => None,
+    }
+}
+
+/// Format a concise, mobile-first Kanban transition notification suitable for `src/outbox.rs`.
+pub fn format_kanban_transition_notification(
+    kind: KanbanTransitionKind,
+    card: &BoardCard,
+    ev: &TaskEventRow,
+) -> String {
+    let detail = ev.detail.trim();
+    let detail_line = if detail.is_empty() {
+        String::new()
+    } else {
+        format!("\nDetail: {detail}")
+    };
+    match kind {
+        KanbanTransitionKind::Blocked => format!(
+            "⛔ Card `{}` blocked: {}{detail_line}\n[Action: inspect and unblock or answer via `tau board answer {} \"...\"`]",
+            card.id, card.title, card.id
+        ),
+        KanbanTransitionKind::NeedsApproval => format!(
+            "🛑 Card `{}` needs approval: {}{detail_line}\n[Action: review and approve via `tau board unblock {}` or `tau board answer {} \"...\"`]",
+            card.id, card.title, card.id, card.id
+        ),
+        KanbanTransitionKind::Review => format!(
+            "🔎 Card `{}` ready for review: {}{detail_line}",
+            card.id, card.title
+        ),
+        KanbanTransitionKind::WorkerFailure => format!(
+            "⚠️ Worker failure on card `{}`: {}{detail_line}",
+            card.id, card.title
+        ),
+        KanbanTransitionKind::Completed => {
+            format!("✅ Completed card `{}`: {}", card.id, card.title)
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BoardCard {
@@ -56,6 +141,8 @@ pub struct BoardCard {
     pub parent_ids: Vec<String>,
     #[serde(default)]
     pub child_ids: Vec<String>,
+    #[serde(default)]
+    pub verify_cmd: Option<String>,
 }
 
 impl BoardCard {
@@ -179,6 +266,15 @@ pub fn build_card_prompt(card: &BoardCard) -> String {
             } else {
                 body.push_str(&format!("- {}\n", c.trim()));
             }
+        }
+    }
+
+    if let Some(ref vc) = card.verify_cmd {
+        let trimmed = vc.trim();
+        if !trimmed.is_empty() {
+            body.push_str(&format!(
+                "\n[Verification command (run automatically after completion): `{trimmed}`]\n"
+            ));
         }
     }
 
@@ -456,6 +552,117 @@ impl BoardBackend {
                 .unwrap_or(false)),
         }
     }
+
+    async fn record_verify_proof(
+        &self,
+        card_id: &str,
+        cmd: &str,
+        exit_code: Option<i32>,
+        output: &str,
+        git_head: Option<String>,
+        actor: &str,
+    ) -> Result<()> {
+        match self {
+            Self::Native { store, .. } => {
+                let store = Arc::clone(store);
+                let id = card_id.to_string();
+                let cmd_owned = cmd.to_string();
+                let out_owned = output.to_string();
+                let actor_owned = actor.to_string();
+                tokio::task::spawn_blocking(move || {
+                    store
+                        .record_verify_proof(
+                            &id,
+                            &cmd_owned,
+                            exit_code,
+                            &out_owned,
+                            git_head.as_deref(),
+                            &actor_owned,
+                        )
+                        .map(|_| ())
+                })
+                .await
+                .context("board record_verify_proof task panicked")?
+            }
+            Self::Cli(_) => Ok(()),
+        }
+    }
+
+    async fn subscribe_task(
+        &self,
+        card_id: &str,
+        profile_name: &str,
+        chat_id: i64,
+        thread_id: Option<i64>,
+    ) -> Result<()> {
+        match self {
+            Self::Native { store, .. } => {
+                let store = Arc::clone(store);
+                let id = card_id.to_string();
+                let prof = profile_name.to_string();
+                tokio::task::spawn_blocking(move || {
+                    store.subscribe_task(&id, &prof, chat_id, thread_id)
+                })
+                .await
+                .context("board subscribe_task task panicked")?
+            }
+            Self::Cli(_) => Ok(()),
+        }
+    }
+
+    async fn list_task_subscriptions(&self, card_id: &str) -> Result<Vec<TaskSubscriptionRow>> {
+        match self {
+            Self::Native { store, .. } => {
+                let store = Arc::clone(store);
+                let id = card_id.to_string();
+                tokio::task::spawn_blocking(move || store.list_task_subscriptions(&id))
+                    .await
+                    .context("board list_task_subscriptions task panicked")?
+            }
+            Self::Cli(_) => Ok(Vec::new()),
+        }
+    }
+
+    async fn get_notifier_cursor(&self) -> Result<Option<i64>> {
+        match self {
+            Self::Native { store, .. } => {
+                let store = Arc::clone(store);
+                let cur = tokio::task::spawn_blocking(move || {
+                    store.get_notifier_cursor(KANBAN_NOTIFIER_CURSOR_KEY)
+                })
+                .await
+                .context("board get_notifier_cursor task panicked")??;
+                Ok(Some(cur))
+            }
+            Self::Cli(_) => Ok(None),
+        }
+    }
+
+    async fn set_notifier_cursor(&self, event_id: i64) -> Result<()> {
+        match self {
+            Self::Native { store, .. } => {
+                let store = Arc::clone(store);
+                tokio::task::spawn_blocking(move || {
+                    store.set_notifier_cursor(KANBAN_NOTIFIER_CURSOR_KEY, event_id)
+                })
+                .await
+                .context("board set_notifier_cursor task panicked")?
+            }
+            Self::Cli(_) => Ok(()),
+        }
+    }
+
+    async fn list_events_after(&self, after_id: i64, limit: usize) -> Result<Vec<TaskEventRow>> {
+        match self {
+            Self::Native { store, .. } => {
+                let store = Arc::clone(store);
+                tokio::task::spawn_blocking(move || store.list_events_after(after_id, limit))
+                    .await
+                    .context("board list_events_after task panicked")?
+            }
+            Self::Cli(_) => Ok(Vec::new()),
+        }
+    }
 }
 
 pub struct KanbanDispatcher {
@@ -707,6 +914,17 @@ impl KanbanDispatcher {
                 drop(permit);
                 continue;
             }
+            if let Some(default_cid) = runner
+                .profile_cfg
+                .telegram
+                .as_ref()
+                .and_then(|t| t.default_chat_id)
+            {
+                let _ = self
+                    .board
+                    .subscribe_task(&card.id, &target_profile, default_cid, None)
+                    .await;
+            }
 
             summary.dispatched += 1;
             let prompt = build_card_prompt(&card);
@@ -779,9 +997,55 @@ impl KanbanDispatcher {
                     }
                 };
 
+                // If the card defines an objective `--verify` command, execute it in the isolated
+                // verify environment (`env_clear()` + `run_as_user`) and record the result into `task_proofs`.
+                let mut verify_fail_reason: Option<String> = None;
+                if exec_err.is_none() {
+                    if let Some(ref vc) = card_clone
+                        .verify_cmd
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if let Ok(ws) = expand_tilde_str(&runner.profile_cfg.workspace) {
+                            let (exit_code, verify_out) = crate::jobs::run_verify_command(
+                                &ws,
+                                vc,
+                                120,
+                                runner.profile_cfg.run_as_user.as_deref(),
+                            )
+                            .await;
+                            let ws_head = ws.clone();
+                            let git_head = tokio::task::spawn_blocking(move || {
+                                crate::jobs::capture_git_short_head(&ws_head)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            let _ = board
+                                .record_verify_proof(
+                                    &card_clone.id,
+                                    vc,
+                                    exit_code,
+                                    &verify_out,
+                                    git_head,
+                                    "kanban:verify",
+                                )
+                                .await;
+                            if exit_code != Some(0) {
+                                verify_fail_reason = Some(format!(
+                                    "verification command `{vc}` failed (exit {:?}): {verify_out}",
+                                    exit_code
+                                ));
+                            }
+                        }
+                    }
+                }
+
                 // Post-run DB check only (G2): tau never acts on parsed model text
                 if let Ok(after) = board.get_card(&card_clone.id).await {
-                    if let Some(reason) = exec_err {
+                    let failure_reason = exec_err.or(verify_fail_reason);
+                    if let Some(reason) = failure_reason {
                         if after.status == "running" {
                             let _ = board.record_failure(&card_clone.id, &reason).await;
                         }
@@ -809,7 +1073,130 @@ impl KanbanDispatcher {
             });
         }
 
+        if self.cfg.mode == KanbanMode::Live {
+            match self.process_transition_notifications().await {
+                Ok(n) => summary.notifications_sent = n,
+                Err(err) => warn!(error = %err, "kanban transition notifier error"),
+            }
+        }
+
         Ok(summary)
+    }
+
+    /// Consume unprocessed `task_events` strictly after the durable `board_meta` cursor and emit
+    /// deduplicated transition notifications (`blocked`, `needs-approval`, `review`, worker crash/failure,
+    /// and subscribed `done`) through `src/outbox.rs`.
+    pub async fn process_transition_notifications(&self) -> Result<usize> {
+        let Some(cursor) = self.board.get_notifier_cursor().await? else {
+            return Ok(0);
+        };
+        let events = self.board.list_events_after(cursor, 100).await?;
+        if events.is_empty() {
+            return Ok(0);
+        }
+
+        let now_utc = chrono::Utc::now();
+        let mut sent_count = 0usize;
+
+        for ev in events {
+            if let Some(kind) = classify_task_event(&ev) {
+                if let Ok(card) = self.board.get_card(&ev.task_id).await {
+                    // Resolve subscribers from `task_subscriptions`, falling back to target profile's default chat.
+                    let subs = self
+                        .board
+                        .list_task_subscriptions(&ev.task_id)
+                        .await
+                        .unwrap_or_default();
+
+                    let mut targets: Vec<(String, i64, Option<i64>)> = Vec::new();
+                    if !subs.is_empty() {
+                        for s in subs {
+                            // Avoid double-notifying owner-labeled `completed` cards already sent via `notify_card_completed`.
+                            if kind == KanbanTransitionKind::Completed
+                                && self.cfg.notify_on_complete
+                                && card.is_from_owner(&self.cfg.owner_label)
+                            {
+                                continue;
+                            }
+                            targets.push((s.profile_name, s.chat_id, s.thread_id));
+                        }
+                    } else if kind != KanbanTransitionKind::Completed {
+                        if let Some(prof) = self.resolve_target_profile(&card) {
+                            if let Some(runner) = self.runners.get(&prof) {
+                                if let Some(cid) = runner
+                                    .profile_cfg
+                                    .telegram
+                                    .as_ref()
+                                    .and_then(|t| t.default_chat_id)
+                                {
+                                    targets.push((prof, cid, None));
+                                }
+                            }
+                        }
+                    }
+
+                    if !targets.is_empty() {
+                        let text = format_kanban_transition_notification(kind, &card, &ev);
+                        let is_deferrable = matches!(
+                            kind,
+                            KanbanTransitionKind::Review | KanbanTransitionKind::Completed
+                        );
+                        for (prof, chat_id, thread_id) in targets {
+                            let Some(runner) = self.runners.get(&prof) else {
+                                continue;
+                            };
+                            let req = if is_deferrable {
+                                if let Some(deliver_after) = quiet_hours_defer_until(
+                                    &runner.config.raw.hub.timezone,
+                                    &runner.config.raw.hub.quiet_hours_start,
+                                    &runner.config.raw.hub.quiet_hours_end,
+                                    now_utc,
+                                ) {
+                                    crate::outbox::OutboxEnqueueRequest::deferred(
+                                        prof.clone(),
+                                        chat_id,
+                                        thread_id,
+                                        text.clone(),
+                                        deliver_after,
+                                    )
+                                } else {
+                                    crate::outbox::OutboxEnqueueRequest::immediate(
+                                        prof.clone(),
+                                        chat_id,
+                                        thread_id,
+                                        "kanban_transition",
+                                        text.clone(),
+                                    )
+                                }
+                            } else {
+                                crate::outbox::OutboxEnqueueRequest::immediate(
+                                    prof.clone(),
+                                    chat_id,
+                                    thread_id,
+                                    "kanban_transition",
+                                    text.clone(),
+                                )
+                            };
+                            if let Ok(outcome) = crate::outbox::deliver_or_enqueue(
+                                &self.db,
+                                runner.tg.as_deref(),
+                                req,
+                            )
+                            .await
+                            {
+                                if outcome.is_delivered_or_queued() {
+                                    sent_count += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Advance durable cursor after processing each event so it is strictly deduplicated.
+            self.board.set_notifier_cursor(ev.id).await?;
+        }
+
+        Ok(sent_count)
     }
 
     pub async fn run_loop(self: Arc<Self>, mut shutdown_rx: watch::Receiver<bool>) {
@@ -846,6 +1233,7 @@ pub struct TickSummary {
     pub skipped_cooldown: usize,
     pub dry_run_candidates: usize,
     pub dispatched: usize,
+    pub notifications_sent: usize,
 }
 
 #[cfg(test)]

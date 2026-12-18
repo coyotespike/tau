@@ -416,6 +416,7 @@ default_chat_id = 123456789
         notify: true,
         parent_job_id: None,
         attempt: 1,
+        ..Default::default()
     })
     .await
     .unwrap();
