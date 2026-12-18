@@ -292,7 +292,7 @@ pub fn render_managed_block_for_version(
                 "- **Persistence & auto-recovery:** When a delegated job fails, times out, returns empty, hits a loop, or stalls on a soft obstacle, do NOT ask the user whether to retry — diagnose from the excerpt/logs and immediately re-delegate with a distinct approach, tighter scope, `--verify`, or alternate `--backend` (only if not user-pinned) using `--retry-of <job_id>` (up to {max_orch_retries} retries). If a worker reports a CAPTCHA/anti-bot/browser gate or `[ESCALATE_SOLVEIT: ...]`, immediately re-delegate via `tau solveit --profile {profile_name} --task \"...\" --retry-of <job_id>` (Sonnet + CDP browser) instead of stopping or asking the user. {CHANGE_BOUNDARY_HARD_STOPS}"
             ));
             lines.push(
-                "- **Allowlisted `tau` commands:** `delegate`, `job`, `status`, `search`, `memory`, `board`, `usage`, `peer`, `kv`, `intent`, `schedule`, `insights`, `review`, `doctor`, `send`, `send-media`, `skills`, `solveit`. If a terminal sandbox blocks `~/.config/tau` or localhost HTTP, run allowlisted `tau` commands with `BypassSandbox=true` (auto-approved in orchestrator mode)."
+                "- **Allowlisted `tau` commands:** `delegate`, `job`, `status`, `search`, `memory`, `board`, `usage`, `peer`, `report`, `kv`, `intent`, `schedule`, `insights`, `review`, `doctor`, `send`, `send-media`, `skills`, `solveit`. If a terminal sandbox blocks `~/.config/tau` or localhost HTTP, run allowlisted `tau` commands with `BypassSandbox=true` (auto-approved in orchestrator mode)."
                     .to_string(),
             );
         }
@@ -1310,6 +1310,7 @@ mode = "locked"
         assert!(orch_block.contains("tau job list|steer|continue|cancel"));
         assert!(orch_block.contains("tau job continue <id>"));
         assert!(orch_block.contains("`intent`, `schedule`"));
+        assert!(orch_block.contains("`report`"));
         assert!(orch_block.contains("tau intent add|list|remove"));
         assert!(orch_block.contains("tau schedule add|list|enable|disable|remove|run-now"));
         assert!(orch_block.contains("--kind photo|document|video"));

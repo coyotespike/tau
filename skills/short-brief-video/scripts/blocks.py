@@ -23,6 +23,7 @@ from .schema import (
     Storyboard,
 )
 from .themes import (
+    DARK_ACCENT_CYCLE,
     RGB,
     Scaler,
     StylePresetSpec,
@@ -36,6 +37,7 @@ from .themes import (
     fit_wrapped_text,
     get_font,
     get_style_preset,
+    make_glow_orb,
     make_icon,
     render_headline_lines,
     render_pill,
@@ -80,18 +82,27 @@ def _draw_card_box(
     rad = sc.sz(radius)
     bw = max(1, sc.sz(2))
     fill = theme.surface_strong if strong else theme.surface
-    outline = (*accent, 130 if theme.is_dark else 160) if strong else (
-        (*accent, 105) if theme.is_dark else theme.border_subtle
+    outline = (*accent, 175 if theme.is_dark else 160) if strong else (
+        (*accent, 128) if theme.is_dark else theme.border_subtle
     )
     d.rounded_rectangle([bw, bw, w - bw - 1, h - bw - 1], radius=rad, fill=fill, outline=outline, width=bw)
     if theme.is_dark:
-        d.line([(rad, bw + 1), (w - rad, bw + 1)], fill=(*accent, 155), width=bw)
+        # Crisp dual-layer top specular rim highlight (vibrant accent rim + subtle white glass sheen)
+        d.line([(rad, bw + 1), (w - rad, bw + 1)], fill=(*accent, 210 if strong else 185), width=bw)
+        d.line([(rad + sc.sz(8), bw + 1 + bw), (w - rad - sc.sz(8), bw + 1 + bw)], fill=(255, 255, 255, 58), width=max(1, sc.sz(1)))
     if accent_bar:
         bx0 = sc.sz(14)
         bx1 = sc.sz(22)
-        by0 = sc.sz(24)
-        by1 = max(by0 + sc.sz(12), h - sc.sz(24))
-        d.rounded_rectangle([bx0, by0, bx1, by1], radius=max(2, sc.sz(4)), fill=(*accent, 235))
+        by0 = sc.sz(26)
+        by1 = max(by0 + sc.sz(12), h - sc.sz(26))
+        if theme.is_dark:
+            # Subtle vertical glow halo around the left accent bar
+            d.rounded_rectangle(
+                [bx0 - sc.sz(3), by0 - sc.sz(3), bx1 + sc.sz(4), by1 + sc.sz(3)],
+                radius=max(3, sc.sz(6)),
+                fill=(*accent, 42),
+            )
+        d.rounded_rectangle([bx0, by0, bx1, by1], radius=max(2, sc.sz(4)), fill=(*accent, 240))
 
 
 def _render_feature_card(
@@ -104,38 +115,46 @@ def _render_feature_card(
     icon_kind: str,
     accent: RGB,
     badge: str | None = None,
+    badge_accent: RGB | None = None,
 ) -> Image.Image:
     w, h = sc.sz(width_u), sc.sz(height_u)
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    _draw_card_box(d, sc, theme, w, h, accent, radius=28, strong=False, accent_bar=True)
+    _draw_card_box(d, sc, theme, w, h, accent, radius=30, strong=False, accent_bar=True)
 
-    # Icon tile
-    tile_sz = min(sc.sz(96), h - sc.sz(42))
-    tile_x = sc.sz(44)
+    # Icon tile (larger, luminous glass tile matching prototype craft)
+    tile_sz = min(sc.sz(104), h - sc.sz(44))
+    tile_x = sc.sz(46)
     tile_y = (h - tile_sz) // 2
+    tile_rad = sc.sz(24)
     d.rounded_rectangle(
         [tile_x, tile_y, tile_x + tile_sz, tile_y + tile_sz],
-        radius=sc.sz(22),
-        fill=(*accent, 30 if theme.is_dark else 24),
-        outline=(*accent, 105),
+        radius=tile_rad,
+        fill=(*accent, 34 if theme.is_dark else 24),
+        outline=(*accent, 118 if theme.is_dark else 105),
         width=max(1, sc.sz(2)),
     )
-    icon = make_icon(icon_kind, int(tile_sz * 0.66), accent)
+    if theme.is_dark:
+        d.line(
+            [(tile_x + tile_rad // 2, tile_y + max(1, sc.sz(2))), (tile_x + tile_sz - tile_rad // 2, tile_y + max(1, sc.sz(2)))],
+            fill=(255, 255, 255, 55),
+            width=1,
+        )
+    icon = make_icon(icon_kind, int(tile_sz * 0.68), accent)
     img.alpha_composite(icon, (tile_x + (tile_sz - icon.width) // 2, tile_y + (tile_sz - icon.height) // 2))
 
-    text_x = tile_x + tile_sz + sc.sz(28)
+    text_x = tile_x + tile_sz + sc.sz(30)
     right_reserve = sc.sz(34)
     badge_font = None
     badge_w = 0
     if badge:
-        badge_font = fit_font("mono", sc.font_px(19), "Bold", badge, sc.sz(200), min_size=sc.font_px(13))
+        badge_font = fit_font("mono", sc.font_px(20), "Bold", badge, sc.sz(210), min_size=sc.font_px(13))
         badge_w, _ = text_size(badge_font, badge)
-        right_reserve = badge_w + sc.sz(62)
+        right_reserve = badge_w + sc.sz(66)
 
     max_tw = max(sc.sz(120), w - text_x - right_reserve)
-    title_max_sz = sc.font_px(37 if height_u >= 190 else 33)
-    sub_max_sz = sc.font_px(25 if height_u >= 190 else 23)
+    title_max_sz = sc.font_px(40 if height_u >= 182 else 36)
+    sub_max_sz = sc.font_px(27 if height_u >= 182 else 24)
 
     tf = fit_font("sans", title_max_sz, "Bold", title, max_tw, min_size=sc.font_px(20))
     if subtitle.strip():
@@ -146,24 +165,70 @@ def _render_feature_card(
         d.text((text_x, ty), title, font=tf, fill=(*theme.text_primary, 255), anchor="lm")
         sy = ty + tf.size // 2 + sc.sz(10) + sub_lh // 2
         for ln in sub_lines:
-            d.text((text_x, sy), ln, font=sf, fill=(*theme.text_secondary, 245), anchor="lm")
+            d.text((text_x, sy), ln, font=sf, fill=(*theme.text_secondary, 240), anchor="lm")
             sy += sub_lh
     else:
         d.text((text_x, h // 2), title, font=tf, fill=(*theme.text_primary, 255), anchor="lm")
 
     if badge and badge_font is not None:
-        bpw = badge_w + sc.sz(26)
-        bph = sc.sz(36)
+        bc = badge_accent or accent
+        bpw = badge_w + sc.sz(28)
+        bph = sc.sz(38)
         bx = w - bpw - sc.sz(24)
         by = (h - bph) // 2
         d.rounded_rectangle(
             [bx, by, bx + bpw, by + bph],
             radius=bph // 2,
-            fill=(*accent, 34 if theme.is_dark else 26),
-            outline=(*accent, 145),
+            fill=(*bc, 38 if theme.is_dark else 26),
+            outline=(*bc, 160),
             width=max(1, sc.sz(2)),
         )
-        d.text((bx + bpw // 2, by + bph // 2), badge, font=badge_font, fill=(*accent, 255), anchor="mm")
+        d.text((bx + bpw // 2, by + bph // 2), badge, font=badge_font, fill=(*bc, 255), anchor="mm")
+
+    return img
+
+
+def _render_grid_tile(
+    sc: Scaler,
+    theme: ThemePalette,
+    width_u: int,
+    height_u: int,
+    title: str,
+    subtitle: str,
+    icon_kind: str,
+    accent: RGB,
+) -> Image.Image:
+    """2x2 glassmorphic showcase tile for Hook scenes (matches prototype visual polish)."""
+    w, h = sc.sz(width_u), sc.sz(height_u)
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    _draw_card_box(d, sc, theme, w, h, accent, radius=32, strong=False, accent_bar=False)
+
+    # Top-left icon tile
+    tile_sz = sc.sz(84)
+    tx, ty = sc.sz(30), sc.sz(28)
+    d.rounded_rectangle(
+        [tx, ty, tx + tile_sz, ty + tile_sz],
+        radius=sc.sz(22),
+        fill=(*accent, 34 if theme.is_dark else 24),
+        outline=(*accent, 120),
+        width=max(1, sc.sz(2)),
+    )
+    icon = make_icon(icon_kind, int(tile_sz * 0.68), accent)
+    img.alpha_composite(icon, (tx + (tile_sz - icon.width) // 2, ty + (tile_sz - icon.height) // 2))
+
+    # Vibrant accent dot top-right
+    dr = max(4, sc.sz(8))
+    dx, dy = w - sc.sz(36), sc.sz(42)
+    d.ellipse([dx - dr, dy - dr, dx + dr, dy + dr], fill=(*accent, 240))
+
+    # Crisp Heavy title + mono accent subtitle
+    max_tw = w - sc.sz(60)
+    nf = fit_font("sans", sc.font_px(42), "Heavy", title, max_tw, min_size=sc.font_px(22))
+    d.text((tx, sc.sz(148)), title, font=nf, fill=(*theme.text_primary, 255), anchor="lm")
+    if subtitle.strip():
+        tf = fit_font("mono", sc.font_px(22), "Bold", subtitle.strip(), max_tw, min_size=sc.font_px(14))
+        d.text((tx, sc.sz(196)), subtitle.strip(), font=tf, fill=(*accent, 255), anchor="lm")
 
     return img
 
@@ -233,62 +298,139 @@ def build_scene_assets(
         # ---- BLOCK 1: HOOK ----
         if scene.block == "hook":
             assert isinstance(data, HookData)
-            if data.hero_stat:
-                # Monumental hero stat tile
-                hw, hh = sc.sz(936), sc.sz(220)
-                hero = Image.new("RGBA", (hw, hh), (0, 0, 0, 0))
-                hd = ImageDraw.Draw(hero)
-                _draw_card_box(hd, sc, theme, hw, hh, accent, radius=34, strong=True, accent_bar=False)
-                hf = fit_font(
-                    "mono" if any(c.isdigit() for c in data.hero_stat) else (headline_fam or theme.headline_family),
-                    sc.font_px(122),
-                    "Black",
-                    data.hero_stat,
-                    hw - sc.sz(80),
-                    min_size=sc.font_px(48),
+            if data.tiles:
+                # Prototype-grade 2-line hero headline + colorful 2x2 glassmorphic showcase grid
+                entry["headline"] = render_headline_lines(
+                    sc, theme, data.headline, accent,
+                    max_width=940,
+                    max_size=76,
+                    max_lines=2,
+                    highlight_last_line=True,
+                    family_override=headline_fam,
                 )
-                hd.text((hw // 2, hh // 2), data.hero_stat, font=hf, fill=(*accent, 255), anchor="mm")
-                entry["hero_stat"] = hero
-            elif data.icon:
-                entry["icon_badge"] = _render_icon_medallion(sc, theme, data.icon, accent, 146)
+                tiles_built = []
+                for i, tile in enumerate(data.tiles[:4]):
+                    t_acc_name = tile.accent or (DARK_ACCENT_CYCLE[i % len(DARK_ACCENT_CYCLE)] if theme.is_dark else None)
+                    t_acc = resolve_accent(theme, t_acc_name)[0] if t_acc_name else accent
+                    tile_img = _render_grid_tile(sc, theme, 452, 242, tile.title, tile.subtitle, tile.icon, t_acc)
+                    col = i % 2
+                    row = i // 2
+                    tx_u = 72 if col == 0 else 556
+                    ty_u = 492 + row * 270
+                    tiles_built.append((tile_img, sc.px(tx_u), sc.px(ty_u), 0.16 + i * 0.22, t_acc))
+                entry["tiles"] = tiles_built
+                if data.cta_pill:
+                    entry["cta_pill"] = render_pill(sc, theme, data.cta_pill, accent, font_size=24, height=62, dot=False, max_width=900)
+                elif data.subhead:
+                    sw = sc.sz(880)
+                    sf, slines = fit_wrapped_text("sans", sc.font_px(32), "Medium", data.subhead, sw, max_lines=2, min_size=sc.font_px(20))
+                    lh = int(sf.size * 1.28)
+                    simg = Image.new("RGBA", (sw, lh * len(slines) + sc.sz(12)), (0, 0, 0, 0))
+                    sd = ImageDraw.Draw(simg)
+                    yy = sc.sz(6) + lh // 2
+                    for ln in slines:
+                        sd.text((sw // 2, yy), ln, font=sf, fill=(*theme.text_secondary, 255), anchor="mm")
+                        yy += lh
+                    entry["subhead"] = simg
+            else:
+                if data.hero_stat:
+                    # Monumental hero stat tile (with optional icon integrated cleanly)
+                    hw, hh = sc.sz(936), sc.sz(220)
+                    hero = Image.new("RGBA", (hw, hh), (0, 0, 0, 0))
+                    hd = ImageDraw.Draw(hero)
+                    _draw_card_box(hd, sc, theme, hw, hh, accent, radius=34, strong=True, accent_bar=False)
+                    if data.icon:
+                        it_sz = sc.sz(116)
+                        it_x = sc.sz(48)
+                        it_y = (hh - it_sz) // 2
+                        hd.rounded_rectangle(
+                            [it_x, it_y, it_x + it_sz, it_y + it_sz],
+                            radius=sc.sz(26),
+                            fill=(*accent, 34 if theme.is_dark else 24),
+                            outline=(*accent, 130),
+                            width=max(1, sc.sz(2)),
+                        )
+                        ic = make_icon(data.icon, int(it_sz * 0.68), accent)
+                        hero.alpha_composite(ic, (it_x + (it_sz - ic.width) // 2, it_y + (it_sz - ic.height) // 2))
+                        tx0 = it_x + it_sz + sc.sz(36)
+                        hf = fit_font(
+                            "mono" if any(c.isdigit() for c in data.hero_stat) else (headline_fam or theme.headline_family),
+                            sc.font_px(108),
+                            "Black",
+                            data.hero_stat,
+                            hw - tx0 - sc.sz(44),
+                            min_size=sc.font_px(44),
+                        )
+                        hd.text((tx0, hh // 2), data.hero_stat, font=hf, fill=(*accent, 255), anchor="lm")
+                    else:
+                        hf = fit_font(
+                            "mono" if any(c.isdigit() for c in data.hero_stat) else (headline_fam or theme.headline_family),
+                            sc.font_px(122),
+                            "Black",
+                            data.hero_stat,
+                            hw - sc.sz(80),
+                            min_size=sc.font_px(48),
+                        )
+                        hd.text((hw // 2, hh // 2), data.hero_stat, font=hf, fill=(*accent, 255), anchor="mm")
+                    entry["hero_stat"] = hero
+                elif data.icon:
+                    entry["icon_badge"] = _render_icon_medallion(sc, theme, data.icon, accent, 146)
 
-            entry["headline"] = render_headline_lines(
-                sc, theme, data.headline, accent,
-                max_width=936,
-                max_size=76 if not data.hero_stat else 68,
-                max_lines=3,
-                highlight_last_line=True,
-                family_override=headline_fam,
-            )
+                entry["headline"] = render_headline_lines(
+                    sc, theme, data.headline, accent,
+                    max_width=936,
+                    max_size=78 if not data.hero_stat else 72,
+                    max_lines=3,
+                    highlight_last_line=True,
+                    family_override=headline_fam,
+                )
 
-            if data.subhead:
-                sw = sc.sz(880)
-                sf, slines = fit_wrapped_text("sans", sc.font_px(36), "Medium", data.subhead, sw, max_lines=3, min_size=sc.font_px(22))
-                lh = int(sf.size * 1.28)
-                simg = Image.new("RGBA", (sw, lh * len(slines) + sc.sz(16)), (0, 0, 0, 0))
-                sd = ImageDraw.Draw(simg)
-                yy = sc.sz(8) + lh // 2
-                for ln in slines:
-                    sd.text((sw // 2, yy), ln, font=sf, fill=(*theme.text_secondary, 255), anchor="mm")
-                    yy += lh
-                entry["subhead"] = simg
+                if data.subhead:
+                    sw = sc.sz(880)
+                    sf, slines = fit_wrapped_text("sans", sc.font_px(36), "Medium", data.subhead, sw, max_lines=3, min_size=sc.font_px(22))
+                    lh = int(sf.size * 1.28)
+                    simg = Image.new("RGBA", (sw, lh * len(slines) + sc.sz(16)), (0, 0, 0, 0))
+                    sd = ImageDraw.Draw(simg)
+                    yy = sc.sz(8) + lh // 2
+                    for ln in slines:
+                        sd.text((sw // 2, yy), ln, font=sf, fill=(*theme.text_secondary, 255), anchor="mm")
+                        yy += lh
+                    entry["subhead"] = simg
 
-            if data.chips:
-                chips_imgs = [render_pill(sc, theme, ch, accent, font_size=22, height=48, dot=True, max_width=440) for ch in data.chips[:4]]
-                entry["chips"] = chips_imgs
+                if data.chips:
+                    chips_imgs = []
+                    for ci, ch in enumerate(data.chips[:4]):
+                        ch_acc = resolve_accent(theme, DARK_ACCENT_CYCLE[ci % len(DARK_ACCENT_CYCLE)])[0] if theme.is_dark else accent
+                        chips_imgs.append(render_pill(sc, theme, ch, ch_acc, font_size=23, height=52, dot=True, max_width=440))
+                    entry["chips"] = chips_imgs
 
         # ---- BLOCK 2: CARD STACK ----
         elif scene.block == "card_stack":
             assert isinstance(data, CardStackData)
             if data.headline:
                 entry["headline"] = render_headline_lines(
-                    sc, theme, data.headline, accent, max_width=936, max_size=64, max_lines=2, highlight_last_line=True, family_override=headline_fam
+                    sc, theme, data.headline, accent,
+                    max_width=936,
+                    max_size=70 if theme.is_dark else 64,
+                    max_lines=2,
+                    highlight_last_line=True,
+                    family_override=headline_fam,
                 )
+            hl_h_u = int(round(entry["headline"].height / sc.scale)) if "headline" in entry else 0
+            top_u = (248 + hl_h_u + 26) if data.headline else 270
+            if data.subhead:
+                sw = sc.sz(880)
+                sf, slines = fit_wrapped_text("sans", sc.font_px(28), "Medium", data.subhead, sw, max_lines=1, min_size=sc.font_px(19))
+                simg = Image.new("RGBA", (sw, int(sf.size * 1.35)), (0, 0, 0, 0))
+                ImageDraw.Draw(simg).text((sw // 2, simg.height // 2), slines[0], font=sf, fill=(*theme.text_muted, 240), anchor="mm")
+                entry["subhead"] = simg
+                entry["subhead_y"] = sc.px(top_u - 12)
+                top_u += int(round(simg.height / sc.scale)) + 16
+            top_u = max(top_u, 444 if data.headline else 270)
             n_cards = len(data.cards)
-            top_u = 432 if data.headline else 270
-            avail_u = 1300 - top_u
+            avail_u = 1310 - top_u
             gap_u = 24
-            card_h_u = min(226, max(144, (avail_u - gap_u * max(0, n_cards - 1)) // max(1, n_cards)))
+            card_h_u = min(220, max(144, (avail_u - gap_u * max(0, n_cards - 1)) // max(1, n_cards)))
             speech_d = max(1.2, float(tl_sc.get("speech_dur", 3.0)))
             pad_b = float(tl_sc.get("speech_start", 0.0) - tl_sc.get("start", 0.0))
 
@@ -296,14 +438,18 @@ def build_scene_assets(
             for i, c in enumerate(data.cards):
                 default_t = pad_b + (i * (speech_d * 0.72) / max(1, n_cards))
                 trig = find_word_time(tl_sc, c.trigger_word, default_t)
-                card_accent = accent
-                if preset.polarity_flip and not scene.accent and n_cards >= 2:
+                if c.accent:
+                    card_accent = resolve_accent(theme, c.accent)[0]
+                elif preset.polarity_flip and not scene.accent and n_cards >= 2:
                     card_accent = resolve_accent(theme, preset.friction_accent if i == 0 else preset.resolve_accent)[0]
+                else:
+                    card_accent = accent
+                badge_acc = resolve_accent(theme, c.badge_accent)[0] if c.badge_accent else card_accent
                 card_img = _render_feature_card(
-                    sc, theme, 936, card_h_u, c.title, c.subtitle, c.icon, card_accent, badge=c.badge
+                    sc, theme, 936, card_h_u, c.title, c.subtitle, c.icon, card_accent, badge=c.badge, badge_accent=badge_acc
                 )
                 cy_u = top_u + i * (card_h_u + gap_u)
-                cards_built.append((card_img, sc.px(cy_u), trig))
+                cards_built.append((card_img, sc.px(cy_u), trig, card_accent))
             entry["cards"] = cards_built
 
         # ---- BLOCK 3: PHOTO FOCUS (single photo OR before/after wipe) ----
@@ -367,16 +513,23 @@ def build_scene_assets(
         # ---- BLOCK 5: ACTION CLOSE ----
         elif scene.block == "action_close":
             assert isinstance(data, ActionCloseData)
-            entry["medallion"] = _render_icon_medallion(sc, theme, data.icon, accent, 152)
+            entry["medallion"] = _render_icon_medallion(sc, theme, data.icon, accent, 168 if theme.is_dark else 152)
+            if theme.is_dark:
+                entry["medallion_glow"] = make_glow_orb(sc.sz(380), accent, 0.34)
             if data.stat_badge:
-                entry["stat_pill"] = render_pill(sc, theme, data.stat_badge, accent, font_size=26, height=56, dot=True)
+                entry["stat_pill"] = render_pill(sc, theme, data.stat_badge, accent, font_size=26, height=58, dot=True)
             entry["headline"] = render_headline_lines(
-                sc, theme, data.headline, accent, max_width=936, max_size=74, max_lines=2, highlight_last_line=True, family_override=headline_fam
+                sc, theme, data.headline, accent,
+                max_width=940,
+                max_size=90 if theme.is_dark else 74,
+                max_lines=2,
+                highlight_last_line=True,
+                family_override=headline_fam,
             )
             entry["cta_card"] = _render_cta_card(sc, theme, 860, data.cta_text, accent)
             if data.subtext:
-                sw = sc.sz(840)
-                sf, slines = fit_wrapped_text("sans", sc.font_px(30), "Medium", data.subtext, sw, max_lines=2, min_size=sc.font_px(19))
+                sw = sc.sz(860)
+                sf, slines = fit_wrapped_text("sans", sc.font_px(28), "Medium", data.subtext, sw, max_lines=2, min_size=sc.font_px(19))
                 lh = int(sf.size * 1.28)
                 simg = Image.new("RGBA", (sw, lh * len(slines) + sc.sz(12)), (0, 0, 0, 0))
                 sd = ImageDraw.Draw(simg)
@@ -637,7 +790,33 @@ def _render_cta_card(
     accent: RGB,
 ) -> Image.Image:
     w = sc.sz(width_u)
-    pad_x = sc.sz(46)
+    pad_x = sc.sz(48)
+    if theme.is_dark:
+        # Sleek luminous obsidian glass CTA pill with glowing accent rim & emerald live dot
+        dot_reserve = sc.sz(38)
+        tf, lines = fit_wrapped_text("sans", sc.font_px(36), "Heavy", cta_text, w - pad_x * 2 - dot_reserve, max_lines=2, min_size=sc.font_px(21))
+        lh = int(tf.size * 1.24)
+        h = max(sc.sz(104), lh * len(lines) + sc.sz(44))
+        img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        rad = h // 2 if len(lines) == 1 else sc.sz(34)
+        bw = max(2, sc.sz(3))
+        d.rounded_rectangle([bw, bw, w - bw - 1, h - bw - 1], radius=rad, fill=(14, 24, 40, 242), outline=(*accent, 215), width=bw)
+        d.line([(rad, bw + 1), (w - rad, bw + 1)], fill=(255, 255, 255, 85), width=max(1, sc.sz(1)))
+        # Emerald live dot on left
+        dr = max(5, sc.sz(10))
+        dx = sc.sz(46)
+        dy = h // 2
+        emerald = (16, 185, 129)
+        d.ellipse([dx - dr - sc.sz(4), dy - dr - sc.sz(4), dx + dr + sc.sz(4), dy + dr + sc.sz(4)], fill=(*emerald, 68))
+        d.ellipse([dx - dr, dy - dr, dx + dr, dy + dr], fill=(*emerald, 255))
+        tx_center = (w + sc.sz(22)) // 2
+        y = (h - lh * len(lines)) // 2 + lh // 2
+        for ln in lines:
+            d.text((tx_center, y), ln, font=tf, fill=(248, 250, 252, 255), anchor="mm")
+            y += lh
+        return img
+
     tf, lines = fit_wrapped_text("sans", sc.font_px(40), "Heavy", cta_text, w - pad_x * 2, max_lines=2, min_size=sc.font_px(22))
     lh = int(tf.size * 1.24)
     h = max(sc.sz(116), lh * len(lines) + sc.sz(52))
@@ -672,90 +851,152 @@ def draw_scene_content(
     t_eff = lt + (0.20 if a.get("is_first") else 0.0)
 
     if block == "hook":
-        y_cur = sc.px(184)
-        if "pill" in a:
-            p = a["pill"]
-            composite_animated(canvas, p, (sc.w - p.width) // 2, y_cur, t_eff / 0.28, slide_y=sc.sz(18))
-            y_cur += p.height + sc.sz(38)
-
-        if "hero_stat" in a:
-            hs = a["hero_stat"]
-            pulse_sec = float(a.get("beat_pulse_sec", 0.0))
-            if pulse_sec > 0.0 and t_eff > 0.40:
-                beat = (t_eff % pulse_sec) / pulse_sec
-                ps = 1.0 + 0.028 * (math.sin(beat * math.pi) ** 2)
-                pw = max(1, int(round(hs.width * ps)))
-                ph = max(1, int(round(hs.height * ps)))
-                hs_draw = hs.resize((pw, ph), Image.Resampling.BILINEAR)
+        if "tiles" in a:
+            # Prototype-grade Hook layout: Pill -> 2-line Hero Headline -> 2x2 Color Showcase Grid -> CTA pill
+            if "pill" in a:
+                p = a["pill"]
+                composite_animated(canvas, p, (sc.w - p.width) // 2, sc.px(184), t_eff / 0.28, slide_y=sc.sz(20))
+            hl = a["headline"]
+            composite_animated(canvas, hl, (sc.w - hl.width) // 2, sc.px(258), (t_eff - 0.05) / 0.34, slide_y=sc.sz(32))
+            for tile_img, tx, ty, start_t, t_acc in a["tiles"]:
                 composite_animated(
                     canvas,
-                    hs_draw,
-                    (sc.w - pw) // 2,
-                    y_cur + (hs.height - ph) // 2,
-                    (t_eff - 0.04) / 0.34,
-                    slide_y=sc.sz(26),
+                    tile_img,
+                    tx,
+                    ty,
+                    (t_eff - start_t) / 0.36,
+                    slide_y=sc.sz(38),
                     scale_from=0.92,
+                    overshoot=theme.is_dark,
+                    bloom_color=t_acc if theme.is_dark else None,
                 )
-            else:
-                composite_animated(canvas, hs, (sc.w - hs.width) // 2, y_cur, (t_eff - 0.04) / 0.34, slide_y=sc.sz(26), scale_from=0.92)
-            y_cur += hs.height + sc.sz(40)
-        elif "icon_badge" in a:
-            ib = a["icon_badge"]
-            composite_animated(canvas, ib, (sc.w - ib.width) // 2, y_cur + sc.sz(16), (t_eff - 0.04) / 0.34, slide_y=sc.sz(22), scale_from=0.90)
-            y_cur += ib.height + sc.sz(48)
+            n_rows = (len(a["tiles"]) + 1) // 2
+            below_y = sc.px(492 + n_rows * 270 + 26)
+            if "cta_pill" in a and below_y + a["cta_pill"].height <= sc.px(1310):
+                cp = a["cta_pill"]
+                composite_animated(
+                    canvas,
+                    cp,
+                    (sc.w - cp.width) // 2,
+                    below_y,
+                    (t_eff - 0.95) / 0.34,
+                    slide_y=sc.sz(24),
+                    scale_from=0.94,
+                    overshoot=theme.is_dark,
+                )
+            elif "subhead" in a and below_y + a["subhead"].height <= sc.px(1310):
+                sh = a["subhead"]
+                composite_animated(canvas, sh, (sc.w - sh.width) // 2, below_y, (t_eff - 0.75) / 0.34, slide_y=sc.sz(20))
         else:
-            y_cur += sc.sz(90)
+            y_cur = sc.px(184)
+            if "pill" in a:
+                p = a["pill"]
+                composite_animated(canvas, p, (sc.w - p.width) // 2, y_cur, t_eff / 0.28, slide_y=sc.sz(18))
+                y_cur += p.height + sc.sz(38)
 
-        hl = a["headline"]
-        composite_animated(canvas, hl, (sc.w - hl.width) // 2, y_cur, (t_eff - 0.06) / 0.34, slide_y=sc.sz(28))
-        y_cur += hl.height + sc.sz(28)
-
-        if "subhead" in a:
-            sh = a["subhead"]
-            composite_animated(canvas, sh, (sc.w - sh.width) // 2, y_cur, (t_eff - 0.18) / 0.36, slide_y=sc.sz(22))
-            y_cur += sh.height + sc.sz(36)
-
-        if "chips" in a:
-            chips = a["chips"]
-            # Arrange chips in centered rows, clamping cleanly above caption zone
-            rows: list[list[Image.Image]] = []
-            cur_row: list[Image.Image] = []
-            cur_w = 0
-            gap = sc.sz(16)
-            max_row_w = sc.sz(936)
-            for ch in chips:
-                add_w = ch.width + (gap if cur_row else 0)
-                if cur_row and cur_w + add_w > max_row_w:
-                    rows.append(cur_row)
-                    cur_row = [ch]
-                    cur_w = ch.width
+            if "hero_stat" in a:
+                hs = a["hero_stat"]
+                pulse_sec = float(a.get("beat_pulse_sec", 0.0))
+                if pulse_sec > 0.0 and t_eff > 0.40:
+                    beat = (t_eff % pulse_sec) / pulse_sec
+                    ps = 1.0 + 0.028 * (math.sin(beat * math.pi) ** 2)
+                    pw = max(1, int(round(hs.width * ps)))
+                    ph = max(1, int(round(hs.height * ps)))
+                    hs_draw = hs.resize((pw, ph), Image.Resampling.BILINEAR)
+                    composite_animated(
+                        canvas,
+                        hs_draw,
+                        (sc.w - pw) // 2,
+                        y_cur + (hs.height - ph) // 2,
+                        (t_eff - 0.04) / 0.34,
+                        slide_y=sc.sz(28),
+                        scale_from=0.92,
+                        overshoot=theme.is_dark,
+                        bloom_color=accent if theme.is_dark else None,
+                    )
                 else:
-                    cur_row.append(ch)
-                    cur_w += add_w
-            if cur_row:
-                rows.append(cur_row)
+                    composite_animated(
+                        canvas,
+                        hs,
+                        (sc.w - hs.width) // 2,
+                        y_cur,
+                        (t_eff - 0.04) / 0.34,
+                        slide_y=sc.sz(28),
+                        scale_from=0.92,
+                        overshoot=theme.is_dark,
+                        bloom_color=accent if theme.is_dark else None,
+                    )
+                y_cur += hs.height + sc.sz(40)
+            elif "icon_badge" in a:
+                ib = a["icon_badge"]
+                composite_animated(canvas, ib, (sc.w - ib.width) // 2, y_cur + sc.sz(16), (t_eff - 0.04) / 0.34, slide_y=sc.sz(22), scale_from=0.90)
+                y_cur += ib.height + sc.sz(48)
+            else:
+                y_cur += sc.sz(90)
 
-            chip_idx = 0
-            for row in rows:
-                rw = sum(c.width for c in row) + gap * (len(row) - 1)
-                cx = (sc.w - rw) // 2
-                if y_cur + row[0].height > sc.px(1310):
-                    break
-                for ch in row:
-                    composite_animated(canvas, ch, cx, y_cur, (t_eff - 0.28 - chip_idx * 0.08) / 0.30, slide_y=sc.sz(18), scale_from=0.92)
-                    cx += ch.width + gap
-                    chip_idx += 1
-                y_cur += row[0].height + sc.sz(14)
+            hl = a["headline"]
+            composite_animated(canvas, hl, (sc.w - hl.width) // 2, y_cur, (t_eff - 0.06) / 0.34, slide_y=sc.sz(28))
+            y_cur += hl.height + sc.sz(28)
+
+            if "subhead" in a:
+                sh = a["subhead"]
+                composite_animated(canvas, sh, (sc.w - sh.width) // 2, y_cur, (t_eff - 0.18) / 0.36, slide_y=sc.sz(22))
+                y_cur += sh.height + sc.sz(36)
+
+            if "chips" in a:
+                chips = a["chips"]
+                # Arrange chips in centered rows, clamping cleanly above caption zone
+                rows: list[list[Image.Image]] = []
+                cur_row: list[Image.Image] = []
+                cur_w = 0
+                gap = sc.sz(16)
+                max_row_w = sc.sz(936)
+                for ch in chips:
+                    add_w = ch.width + (gap if cur_row else 0)
+                    if cur_row and cur_w + add_w > max_row_w:
+                        rows.append(cur_row)
+                        cur_row = [ch]
+                        cur_w = ch.width
+                    else:
+                        cur_row.append(ch)
+                        cur_w += add_w
+                if cur_row:
+                    rows.append(cur_row)
+
+                chip_idx = 0
+                for row in rows:
+                    rw = sum(c.width for c in row) + gap * (len(row) - 1)
+                    cx = (sc.w - rw) // 2
+                    if y_cur + row[0].height > sc.px(1310):
+                        break
+                    for ch in row:
+                        composite_animated(canvas, ch, cx, y_cur, (t_eff - 0.28 - chip_idx * 0.08) / 0.30, slide_y=sc.sz(18), scale_from=0.92, overshoot=theme.is_dark)
+                        cx += ch.width + gap
+                        chip_idx += 1
+                    y_cur += row[0].height + sc.sz(14)
 
     elif block == "card_stack":
         if "pill" in a:
             p = a["pill"]
-            composite_animated(canvas, p, (sc.w - p.width) // 2, sc.px(178), t_eff / 0.28, slide_y=sc.sz(16))
+            composite_animated(canvas, p, (sc.w - p.width) // 2, sc.px(178), t_eff / 0.28, slide_y=sc.sz(18))
         if "headline" in a:
             hl = a["headline"]
-            composite_animated(canvas, hl, (sc.w - hl.width) // 2, sc.px(248), (t_eff - 0.05) / 0.34, slide_y=sc.sz(24))
-        for card_img, cy, trig in a["cards"]:
-            composite_animated(canvas, card_img, sc.px(72), cy, (lt - trig) / 0.34, slide_y=sc.sz(30), scale_from=0.95)
+            composite_animated(canvas, hl, (sc.w - hl.width) // 2, sc.px(248), (t_eff - 0.05) / 0.34, slide_y=sc.sz(28))
+        if "subhead" in a:
+            sh = a["subhead"]
+            composite_animated(canvas, sh, (sc.w - sh.width) // 2, a["subhead_y"], (t_eff - 0.12) / 0.32, slide_y=sc.sz(18))
+        for card_img, cy, trig, card_accent in a["cards"]:
+            composite_animated(
+                canvas,
+                card_img,
+                sc.px(72),
+                cy,
+                (lt - trig) / 0.36,
+                slide_y=sc.sz(40 if theme.is_dark else 30),
+                scale_from=0.94 if theme.is_dark else 0.95,
+                overshoot=theme.is_dark,
+                bloom_color=card_accent if theme.is_dark else None,
+            )
 
     elif block == "photo_focus":
         if "pill" in a:
@@ -873,34 +1114,71 @@ def draw_scene_content(
             composite_animated(canvas, sp, sc.px(72), y_cur, (lt - a["steps_t"]) / 0.36, slide_y=sc.sz(22), scale_from=0.96)
 
     elif block == "action_close":
-        y_cur = sc.px(192)
+        y_cur = sc.px(188)
         if "pill" in a:
             p = a["pill"]
-            composite_animated(canvas, p, (sc.w - p.width) // 2, y_cur, t_eff / 0.28, slide_y=sc.sz(16))
-            y_cur += p.height + sc.sz(48)
+            composite_animated(canvas, p, (sc.w - p.width) // 2, y_cur, t_eff / 0.28, slide_y=sc.sz(18))
+            y_cur += p.height + sc.sz(46)
 
         med = a["medallion"]
-        pulse = 1.0 + 0.025 * math.sin(lt * 4.0)
+        if "medallion_glow" in a:
+            mg = a["medallion_glow"]
+            composite_animated(
+                canvas,
+                mg,
+                (sc.w - mg.width) // 2,
+                y_cur + (med.height - mg.height) // 2,
+                t_eff / 0.42,
+                slide_y=0,
+                scale_from=0.85,
+            )
+        pulse = 1.0 + 0.025 * math.sin(lt * 4.2)
         mw = max(1, int(round(med.width * pulse)))
         mh = max(1, int(round(med.height * pulse)))
         med_s = med.resize((mw, mh), Image.Resampling.BILINEAR)
-        composite_animated(canvas, med_s, (sc.w - mw) // 2, y_cur + (med.height - mh) // 2, t_eff / 0.36, slide_y=sc.sz(20), scale_from=0.88)
-        y_cur += med.height + sc.sz(38)
+        composite_animated(canvas, med_s, (sc.w - mw) // 2, y_cur + (med.height - mh) // 2, t_eff / 0.36, slide_y=sc.sz(22), scale_from=0.86, overshoot=theme.is_dark)
+        y_cur += med.height + sc.sz(36)
 
         if "stat_pill" in a:
             sp = a["stat_pill"]
-            composite_animated(canvas, sp, (sc.w - sp.width) // 2, y_cur, (t_eff - 0.10) / 0.32, slide_y=sc.sz(18), scale_from=0.92)
-            y_cur += sp.height + sc.sz(30)
+            composite_animated(canvas, sp, (sc.w - sp.width) // 2, y_cur, (t_eff - 0.08) / 0.32, slide_y=sc.sz(18), scale_from=0.92, overshoot=theme.is_dark)
+            y_cur += sp.height + sc.sz(28)
 
         hl = a["headline"]
-        composite_animated(canvas, hl, (sc.w - hl.width) // 2, y_cur, (t_eff - 0.14) / 0.34, slide_y=sc.sz(24))
-        y_cur += hl.height + sc.sz(44)
+        composite_animated(canvas, hl, (sc.w - hl.width) // 2, y_cur, (t_eff - 0.12) / 0.34, slide_y=sc.sz(28))
+        y_cur += hl.height + sc.sz(40)
 
         cta = a["cta_card"]
-        composite_animated(canvas, cta, (sc.w - cta.width) // 2, y_cur, (t_eff - 0.24) / 0.36, slide_y=sc.sz(26), scale_from=0.92)
-        y_cur += cta.height + sc.sz(30)
+        composite_animated(
+            canvas,
+            cta,
+            (sc.w - cta.width) // 2,
+            y_cur,
+            (t_eff - 0.22) / 0.36,
+            slide_y=sc.sz(28),
+            scale_from=0.92,
+            overshoot=theme.is_dark,
+            bloom_color=accent if theme.is_dark else None,
+        )
+        y_cur += cta.height + sc.sz(34)
 
-        if "subtext" in a and y_cur + a["subtext"].height <= sc.px(1315):
+        # Signature 4-color accent dots strip above subtext in dark_glass
+        if theme.is_dark and y_cur + sc.sz(26) <= sc.px(1290):
+            dp = ease_out_cubic((t_eff - 0.30) / 0.32)
+            if dp > 0.02:
+                dot_ov = Image.new("RGBA", (sc.w, sc.h), (0, 0, 0, 0))
+                dd = ImageDraw.Draw(dot_ov)
+                dots = [resolve_accent(theme, name)[0] for name in DARK_ACCENT_CYCLE]
+                sp_d = sc.sz(42)
+                dr = max(4, sc.sz(8))
+                dx0 = sc.w // 2 - int((len(dots) - 1) * sp_d / 2)
+                for di, dcol in enumerate(dots):
+                    dx = dx0 + di * sp_d
+                    dd.ellipse([dx - dr, y_cur - dr, dx + dr, y_cur + dr], fill=(*dcol, int(242 * dp)))
+                canvas.alpha_composite(dot_ov)
+                y_cur += sc.sz(30)
+
+        if "subtext" in a and y_cur + a["subtext"].height <= sc.px(1320):
             st = a["subtext"]
             composite_animated(canvas, st, (sc.w - st.width) // 2, y_cur, (t_eff - 0.34) / 0.34, slide_y=sc.sz(18))
 
@@ -1013,10 +1291,10 @@ def draw_captions(
         return
 
     words = active_chunk["words"]
-    font_sz = sc.font_px(56 if kinetic else 50)
-    min_sz = sc.font_px(28)
-    space_w = sc.sz(22 if kinetic else 16)
-    max_text_w = sc.sz(840)
+    font_sz = sc.font_px(58 if kinetic else (54 if theme.is_dark else 50))
+    min_sz = sc.font_px(30)
+    space_w = sc.sz(22 if kinetic else 18)
+    max_text_w = sc.sz(850)
 
     font = get_font("sans", font_sz, "Heavy")
     while True:
@@ -1026,23 +1304,26 @@ def draw_captions(
             break
         font = get_font("sans", font.size - 2, "Heavy")
 
-    cap_cy = sc.px(1460)
-    pad_x = sc.sz(38)
+    cap_cy = sc.px(1455)
+    pad_x = sc.sz(42)
     pad_y = sc.sz(28 if kinetic else 26)
-    box_w = min(sc.w - sc.sz(80), total_w + pad_x * 2)
-    box_h = font.size + pad_y * 2 + sc.sz(10)
+    box_w = min(sc.w - sc.sz(76), total_w + pad_x * 2)
+    box_h = font.size + pad_y * 2 + sc.sz(12)
     bx0 = (sc.w - box_w) // 2
     by0 = cap_cy - box_h // 2
 
     overlay = Image.new("RGBA", (sc.w, sc.h), (0, 0, 0, 0))
     od = ImageDraw.Draw(overlay)
+    cap_rad = sc.sz(30)
     od.rounded_rectangle(
         [bx0, by0, bx0 + box_w, by0 + box_h],
-        radius=sc.sz(28),
+        radius=cap_rad,
         fill=theme.caption_bg,
-        outline=(*accent, 145 if kinetic else 110),
-        width=max(1, sc.sz(3 if kinetic else 2)),
+        outline=(*accent, 155 if kinetic else 118),
+        width=max(1, sc.sz(2)),
     )
+    if theme.is_dark:
+        od.line([(bx0 + cap_rad, by0 + max(1, sc.sz(2))), (bx0 + box_w - cap_rad, by0 + max(1, sc.sz(2)))], fill=(255, 255, 255, 62), width=1)
 
     active_idx = len(words) - 1
     for i, w in enumerate(words):

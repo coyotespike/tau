@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 # Canonical virtual resolution (exact 9:16). Scaled cleanly for 720p (2/3) or 1080p (1.0).
 BASE_W = 1080
@@ -22,16 +23,18 @@ RGB = tuple[int, int, int]
 RGBA = tuple[int, int, int, int]
 
 ACCENTS_DARK: dict[str, tuple[RGB, RGB]] = {
-    "cyan": ((34, 211, 238), (59, 130, 246)),
+    "cyan": ((34, 211, 238), (116, 92, 246)),
     "amber": ((245, 158, 11), (234, 88, 12)),
     "violet": ((168, 85, 247), (236, 72, 153)),
     "emerald": ((16, 185, 129), (20, 184, 166)),
     "coral": ((251, 113, 133), (244, 63, 94)),
-    "indigo": ((99, 102, 241), (59, 130, 246)),
+    "indigo": ((99, 102, 241), (34, 211, 238)),
     "terracotta": ((234, 118, 76), (245, 158, 11)),
     "sage": ((52, 211, 153), (20, 184, 166)),
     "slate": ((100, 148, 206), (79, 128, 192)),
 }
+
+DARK_ACCENT_CYCLE: tuple[str, ...] = ("cyan", "amber", "violet", "emerald")
 
 ACCENTS_WARM: dict[str, tuple[RGB, RGB]] = {
     "terracotta": ((196, 77, 45), (217, 119, 6)),
@@ -209,23 +212,23 @@ class ThemePalette:
 DARK_GLASS = ThemePalette(
     name="dark_glass",
     is_dark=True,
-    bg=(7, 10, 18),
-    surface=(17, 23, 38, 234),
-    surface_strong=(24, 32, 52, 244),
-    border_subtle=(255, 255, 255, 30),
+    bg=(7, 9, 15),
+    surface=(17, 22, 36, 232),
+    surface_strong=(22, 30, 48, 242),
+    border_subtle=(255, 255, 255, 32),
     text_primary=(248, 250, 252),
     text_secondary=(203, 213, 225),
     text_muted=(148, 163, 184),
     headline_family="sans",
-    caption_bg=(8, 12, 22, 228),
+    caption_bg=(8, 12, 22, 230),
     caption_text=(248, 250, 252),
     caption_muted=(190, 204, 222),
     bar_track=(255, 255, 255, 42),
     bar_done=(248, 250, 252, 220),
-    grid_line=(255, 255, 255, 11),
-    grid_dot=(255, 255, 255, 26),
-    glow_alpha_1=0.22,
-    glow_alpha_2=0.17,
+    grid_line=(255, 255, 255, 12),
+    grid_dot=(255, 255, 255, 28),
+    glow_alpha_1=0.27,
+    glow_alpha_2=0.21,
 )
 
 WARM_PAPER = ThemePalette(
@@ -421,6 +424,12 @@ def ease_out_cubic(t: float) -> float:
     return 1.0 - (1.0 - t) ** 3
 
 
+def ease_out_back(t: float, s: float = 0.85) -> float:
+    t = clamp(t)
+    t1 = t - 1.0
+    return 1.0 + (s + 1.0) * (t1 ** 3) + s * (t1 ** 2)
+
+
 def ease_in_out(t: float) -> float:
     t = clamp(t)
     return t * t * (3.0 - 2.0 * t)
@@ -444,25 +453,68 @@ def safe_composite(canvas: Image.Image, src: Image.Image, x: int, y: int) -> Non
         canvas.alpha_composite(crop, (dx0, dy0))
 
 
+_BLOOM_CACHE: dict[tuple[int, int, RGB], Image.Image] = {}
+
+
+def _get_card_bloom(width: int, height: int, color: RGB) -> Image.Image:
+    """Pre-computed soft rectangular radial glow bloom behind revealing glass cards."""
+    key = (width, height, color)
+    cached = _BLOOM_CACHE.get(key)
+    if cached is not None:
+        return cached
+    pad = max(18, min(width, height) // 4)
+    bw, bh = width + pad * 2, height + pad * 2
+    yy, xx = np.mgrid[0:bh, 0:bw].astype(np.float32)
+    nx = (xx - bw / 2.0) / max(1.0, bw / 2.0)
+    ny = (yy - bh / 2.0) / max(1.0, bh / 2.0)
+    dist2 = nx * nx + ny * ny
+    falloff = np.exp(-dist2 * 2.4) * np.clip(1.0 - dist2, 0.0, 1.0)
+    rgba = np.zeros((bh, bw, 4), dtype=np.uint8)
+    rgba[..., 0] = color[0]
+    rgba[..., 1] = color[1]
+    rgba[..., 2] = color[2]
+    rgba[..., 3] = np.clip(falloff * 78.0, 0, 255).astype(np.uint8)
+    out = Image.fromarray(rgba, "RGBA")
+    if len(_BLOOM_CACHE) > 48:
+        _BLOOM_CACHE.clear()
+    _BLOOM_CACHE[key] = out
+    return out
+
+
 def composite_animated(
     canvas: Image.Image,
     layer: Image.Image,
     dest_x: int,
     dest_y: int,
     prog: float,
-    slide_y: int = 24,
-    scale_from: float = 0.96,
+    slide_y: int = 28,
+    scale_from: float = 0.95,
+    overshoot: bool = False,
+    bloom_color: RGB | None = None,
 ) -> None:
-    if prog <= 0.0:
+    if prog <= 0.001:
         return
     if prog >= 1.0:
         safe_composite(canvas, layer, dest_x, dest_y)
         return
     e = ease_out_cubic(prog)
-    alpha = clamp(e * 1.15)
+    alpha = clamp(prog * 1.45) if overshoot else clamp(e * 1.18)
     dy = int(round(dest_y + (1.0 - e) * slide_y))
-    sc = scale_from + (1.0 - scale_from) * e
-    if sc < 0.995:
+    sc_e = ease_out_back(prog, s=0.8) if overshoot else e
+    sc = scale_from + (1.0 - scale_from) * sc_e
+
+    # Subtle accent glow bloom peaking smoothly mid-reveal and fading as card settles
+    if bloom_color is not None and 0.04 < prog < 0.98:
+        bloom_strength = math.sin(prog * math.pi) ** 1.2
+        if bloom_strength > 0.05:
+            bloom = _get_card_bloom(layer.width, layer.height, bloom_color)
+            barr = np.array(bloom, copy=True)
+            barr[..., 3] = (barr[..., 3].astype(np.float32) * bloom_strength).astype(np.uint8)
+            bx = dest_x - (bloom.width - layer.width) // 2
+            by = dy - (bloom.height - layer.height) // 2
+            safe_composite(canvas, Image.fromarray(barr, "RGBA"), bx, by)
+
+    if abs(sc - 1.0) > 0.004:
         nw = max(1, int(round(layer.width * sc)))
         nh = max(1, int(round(layer.height * sc)))
         img = layer.resize((nw, nh), Image.Resampling.BILINEAR)
@@ -596,8 +648,8 @@ def make_icon(kind: str, size: int, color: RGB) -> Image.Image:
     img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     c = (*color, 255)
-    c_soft = (*color, 58)
-    sw = max(4, s // 14)
+    c_soft = (*color, 72)
+    sw = max(5, s // 14)
     cx, cy = s // 2, s // 2
     r = int(s * 0.36)
     k = (kind or "spark").lower()
@@ -612,7 +664,7 @@ def make_icon(kind: str, size: int, color: RGB) -> Image.Image:
         )
     elif k in ("clock", "timer"):
         d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=c_soft, outline=c, width=sw)
-        d.line([(cx, cy - int(r * 0.52)), (cx, cy), (cx + int(r * 0.42), cy + int(r * 0.22))], fill=c, width=sw, joint="curve")
+        d.line([(cx, cy - int(r * 0.52)), (cx, cy), (cx + int(r * 0.42), cy + int(r * 0.22))], fill=c, width=sw + 1, joint="curve")
         d.ellipse([cx - sw // 2, cy - sw // 2, cx + sw // 2, cy + sw // 2], fill=c)
     elif k in ("bolt", "fast", "energy"):
         pts = [
@@ -625,7 +677,7 @@ def make_icon(kind: str, size: int, color: RGB) -> Image.Image:
         ]
         d.polygon(pts, fill=c_soft)
         d.line(pts + [pts[0]], fill=c, width=sw, joint="curve")
-    elif k in ("shield", "safe", "vault"):
+    elif k in ("shield", "safe"):
         pts = [
             (cx, cy - r - 4),
             (cx + r, cy - int(r * 0.55)),
@@ -637,11 +689,104 @@ def make_icon(kind: str, size: int, color: RGB) -> Image.Image:
         d.polygon(pts, fill=c_soft)
         d.line(pts + [pts[0]], fill=c, width=sw, joint="curve")
         d.line(
-            [(cx - int(r * 0.32), cy + 2), (cx - int(r * 0.06), cy + int(r * 0.28)), (cx + int(r * 0.38), cy - int(r * 0.24))],
+            [(cx - int(r * 0.34), cy + 2), (cx - int(r * 0.06), cy + int(r * 0.30)), (cx + int(r * 0.40), cy - int(r * 0.24))],
             fill=c,
-            width=sw,
+            width=sw + 1,
             joint="curve",
         )
+    elif k in ("vault", "lock"):
+        # Padlock / Secret-Safe Vault
+        d.arc([cx - int(r * 0.46), cy - r, cx + int(r * 0.46), cy - int(r * 0.05)], 180, 360, fill=c, width=sw + 1)
+        d.line([(cx - int(r * 0.46), cy - int(r * 0.52)), (cx - int(r * 0.46), cy - int(r * 0.10))], fill=c, width=sw + 1)
+        d.line([(cx + int(r * 0.46), cy - int(r * 0.52)), (cx + int(r * 0.46), cy - int(r * 0.10))], fill=c, width=sw + 1)
+        d.rounded_rectangle(
+            [cx - int(r * 0.78), cy - int(r * 0.15), cx + int(r * 0.78), cy + int(r * 0.88)],
+            radius=max(10, int(r * 0.26)),
+            fill=c_soft,
+            outline=c,
+            width=sw,
+        )
+        kr = max(5, int(r * 0.16))
+        d.ellipse([cx - kr, cy + int(r * 0.28) - kr, cx + kr, cy + int(r * 0.28) + kr], fill=c)
+        d.line([(cx, cy + int(r * 0.34)), (cx, cy + int(r * 0.62))], fill=c, width=sw)
+    elif k in ("chip", "cpu", "core"):
+        # Minimalist CPU / Tiny Core icon with pins
+        box = [cx - int(r * 0.80), cy - int(r * 0.80), cx + int(r * 0.80), cy + int(r * 0.80)]
+        d.rounded_rectangle(box, radius=max(8, int(r * 0.24)), fill=c_soft, outline=c, width=sw)
+        ir = int(r * 0.34)
+        d.rounded_rectangle([cx - ir, cy - ir, cx + ir, cy + ir], radius=max(4, int(r * 0.10)), fill=c)
+        for off in (-int(r * 0.48), 0, int(r * 0.48)):
+            d.line([cx + off, cy - int(r * 1.08), cx + off, cy - int(r * 0.80)], fill=c, width=sw)
+            d.line([cx + off, cy + int(r * 0.80), cx + off, cy + int(r * 1.08)], fill=c, width=sw)
+            d.line([cx - int(r * 1.08), cy + off, cx - int(r * 0.80), cy + off], fill=c, width=sw)
+            d.line([cx + int(r * 0.80), cy + off, cx + int(r * 1.08), cy + off], fill=c, width=sw)
+    elif k in ("chat_stack", "chat", "bundle"):
+        # Two stacked message bubbles coalescing
+        rad_b = max(10, int(r * 0.28))
+        b1 = [cx - r, cy - int(r * 0.85), cx + int(r * 0.55), cy + int(r * 0.05)]
+        b2 = [cx - int(r * 0.45), cy - int(r * 0.15), cx + r, cy + int(r * 0.80)]
+        d.rounded_rectangle(b1, radius=rad_b, fill=c_soft, outline=c, width=sw)
+        d.rounded_rectangle(b2, radius=rad_b, fill=(17, 22, 36, 245), outline=c, width=sw)
+        mid_b2 = (b2[1] + b2[3]) // 2
+        pad_l = max(10, int(r * 0.30))
+        d.line([(b2[0] + pad_l, mid_b2 - int(r * 0.14)), (b2[2] - pad_l, mid_b2 - int(r * 0.14))], fill=c, width=max(3, sw - 1))
+        d.line([(b2[0] + pad_l, mid_b2 + int(r * 0.16)), (b2[2] - int(pad_l * 1.8), mid_b2 + int(r * 0.16))], fill=c, width=max(3, sw - 1))
+    elif k in ("steer", "compass"):
+        # Compass steering diamond inside ring
+        d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=c_soft, outline=c, width=sw)
+        pts = [
+            (cx + int(r * 0.48), cy - int(r * 0.48)),
+            (cx + int(r * 0.14), cy + int(r * 0.18)),
+            (cx - int(r * 0.48), cy + int(r * 0.48)),
+            (cx - int(r * 0.14), cy - int(r * 0.18)),
+        ]
+        d.polygon(pts, fill=c)
+    elif k in ("ping", "bell"):
+        # Clean notification bell
+        d.arc([cx - int(r * 0.64), cy - int(r * 0.82), cx + int(r * 0.64), cy + int(r * 0.44)], 180, 360, fill=c, width=sw)
+        d.polygon(
+            [
+                (cx - int(r * 0.64), cy - int(r * 0.18)),
+                (cx + int(r * 0.64), cy - int(r * 0.18)),
+                (cx + int(r * 0.82), cy + int(r * 0.52)),
+                (cx - int(r * 0.82), cy + int(r * 0.52)),
+            ],
+            fill=c_soft,
+            outline=c,
+        )
+        d.line([(cx - int(r * 0.88), cy + int(r * 0.52)), (cx + int(r * 0.88), cy + int(r * 0.52))], fill=c, width=sw)
+        d.ellipse([cx - int(r * 0.20), cy + int(r * 0.58), cx + int(r * 0.20), cy + int(r * 0.88)], fill=c)
+    elif k in ("reel", "video", "play"):
+        # Rounded vertical/widescreen media frame + play triangle
+        d.rounded_rectangle(
+            [cx - int(r * 0.92), cy - int(r * 0.72), cx + int(r * 0.92), cy + int(r * 0.72)],
+            radius=max(10, int(r * 0.28)),
+            fill=c_soft,
+            outline=c,
+            width=sw,
+        )
+        tri = [
+            (cx - int(r * 0.24), cy - int(r * 0.34)),
+            (cx + int(r * 0.42), cy),
+            (cx - int(r * 0.24), cy + int(r * 0.34)),
+        ]
+        d.polygon(tri, fill=c)
+    elif k in ("schedule", "calendar"):
+        # Crisp calendar with top rings + dot grid
+        d.rounded_rectangle(
+            [cx - int(r * 0.84), cy - int(r * 0.66), cx + int(r * 0.84), cy + int(r * 0.84)],
+            radius=max(8, int(r * 0.24)),
+            fill=c_soft,
+            outline=c,
+            width=sw,
+        )
+        d.line([(cx - int(r * 0.84), cy - int(r * 0.22)), (cx + int(r * 0.84), cy - int(r * 0.22))], fill=c, width=sw)
+        d.line([(cx - int(r * 0.42), cy - int(r * 0.92)), (cx - int(r * 0.42), cy - int(r * 0.50))], fill=c, width=sw)
+        d.line([(cx + int(r * 0.42), cy - int(r * 0.92)), (cx + int(r * 0.42), cy - int(r * 0.50))], fill=c, width=sw)
+        dot_r = max(3, int(r * 0.10))
+        for dx in (-int(r * 0.38), 0, int(r * 0.38)):
+            for dy in (int(r * 0.12), int(r * 0.48)):
+                d.ellipse([cx + dx - dot_r, cy + dy - dot_r, cx + dx + dot_r, cy + dy + dot_r], fill=c)
     elif k in ("wrench", "tool", "tools", "fix"):
         # Clean geometric wrench / screwdriver silhouette
         d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=c_soft, outline=c, width=sw)
@@ -665,14 +810,16 @@ def make_icon(kind: str, size: int, color: RGB) -> Image.Image:
         d.rounded_rectangle([cx - r, cy - int(r * 0.62), cx + r, cy + int(r * 0.72)], radius=18, fill=c_soft, outline=c, width=sw)
         d.ellipse([cx - int(r * 0.36), cy - int(r * 0.28), cx + int(r * 0.36), cy + int(r * 0.44)], outline=c, width=sw)
         d.rounded_rectangle([cx - int(r * 0.42), cy - int(r * 0.85), cx + int(r * 0.16), cy - int(r * 0.58)], radius=8, fill=c)
-    elif k in ("tau", "chip"):
+    elif k in ("tau", "tau_emblem"):
+        # Stylized Tau emblem with crisp white crossbar + vibrant accent stem (prototype signature)
         d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=c_soft, outline=c, width=sw)
         bar_y = cy - int(r * 0.34)
-        d.line([(cx - int(r * 0.50), bar_y), (cx + int(r * 0.50), bar_y)], fill=c, width=sw + 6)
-        d.line([(cx, bar_y), (cx, cy + int(r * 0.50))], fill=c, width=sw + 6)
+        bar_col = (248, 250, 252, 255) if (0.299 * color[0] + 0.587 * color[1] + 0.114 * color[2]) > 95 else c
+        d.line([(cx - int(r * 0.52), bar_y), (cx + int(r * 0.52), bar_y)], fill=bar_col, width=sw + 8)
+        d.line([(cx, bar_y), (cx, cy + int(r * 0.52))], fill=c, width=sw + 8)
     elif k in ("alert", "warn"):
         d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=c_soft, outline=c, width=sw)
-        d.line([(cx, cy - int(r * 0.46)), (cx, cy + int(r * 0.14))], fill=c, width=sw + 2)
+        d.line([(cx, cy - int(r * 0.46)), (cx, cy + int(r * 0.14))], fill=c, width=sw + 3)
         dr = max(4, sw // 2 + 2)
         d.ellipse([cx - dr, cy + int(r * 0.36) - dr, cx + dr, cy + int(r * 0.36) + dr], fill=c)
     else:
@@ -715,9 +862,12 @@ def render_pill(
     img = Image.new("RGBA", (pw + 8, ph + 8), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     x0, y0, x1, y1 = 4, 4, pw + 4, ph + 4
-    fill_a = 34 if theme.is_dark else 26
-    out_a = 155 if theme.is_dark else 165
-    d.rounded_rectangle([x0, y0, x1, y1], radius=ph // 2, fill=(*accent, fill_a), outline=(*accent, out_a), width=max(1, sc.sz(2)))
+    fill_a = 38 if theme.is_dark else 26
+    out_a = 175 if theme.is_dark else 165
+    bw = max(1, sc.sz(2))
+    d.rounded_rectangle([x0, y0, x1, y1], radius=ph // 2, fill=(*accent, fill_a), outline=(*accent, out_a), width=bw)
+    if theme.is_dark and pw > ph:
+        d.line([(x0 + ph // 2, y0 + 1), (x1 - ph // 2, y0 + 1)], fill=(255, 255, 255, 72), width=1)
     tx = x0 + pad_x
     if dot:
         r = max(3, sc.sz(6))
@@ -753,31 +903,67 @@ def render_headline_lines(
     align: str = "center",
     family_override: str | None = None,
 ) -> Image.Image:
-    """Auto-wrapped, auto-shrunk headline image guaranteed never to clip."""
+    """Auto-wrapped, auto-shrunk headline image guaranteed never to clip (supports explicit \\n breaks)."""
     mw = sc.sz(max_width)
     fam = family_override or theme.headline_family
     safe_text = sanitize_for_family(fam, text)
-    font, lines = fit_wrapped_text(
-        fam,
-        sc.font_px(max_size),
-        "Black" if fam == "sans" else "Bold",
-        safe_text,
-        mw,
-        max_lines=max_lines,
-        min_size=sc.font_px(28),
-    )
-    line_h = int(font.size * 1.18)
-    pad_y = sc.sz(10)
-    total_h = line_h * len(lines) + pad_y * 2
+    min_sz = sc.font_px(28)
+
+    explicit_lines = [ln.strip() for ln in safe_text.splitlines() if ln.strip()]
+    line_fonts: list[ImageFont.FreeTypeFont] = []
+    if len(explicit_lines) >= 2:
+        lines = explicit_lines[:max_lines]
+        for i, ln in enumerate(lines):
+            is_accent_ln = highlight_last_line and i == len(lines) - 1
+            if theme.is_dark and fam == "sans":
+                target_sz = sc.font_px(int(max_size * (1.10 if is_accent_ln else 0.94)))
+                weight = "Black" if is_accent_ln else "Heavy"
+            else:
+                target_sz = sc.font_px(max_size)
+                weight = "Black" if fam == "sans" else "Bold"
+            line_fonts.append(fit_font(fam, target_sz, weight, ln, mw, min_size=min_sz))
+    else:
+        base_weight = "Heavy" if (theme.is_dark and fam == "sans") else ("Black" if fam == "sans" else "Bold")
+        font, lines = fit_wrapped_text(
+            fam,
+            sc.font_px(max_size),
+            base_weight,
+            safe_text,
+            mw,
+            max_lines=max_lines,
+            min_size=min_sz,
+        )
+        for i, ln in enumerate(lines):
+            is_accent_ln = highlight_last_line and len(lines) > 1 and i == len(lines) - 1
+            if theme.is_dark and fam == "sans" and is_accent_ln:
+                line_fonts.append(fit_font(fam, int(font.size * 1.08), "Black", ln, mw, min_size=min_sz))
+            else:
+                line_fonts.append(font)
+
+    line_heights = [int(f.size * 1.18) for f in line_fonts]
+    pad_y = sc.sz(12)
+    total_h = sum(line_heights) + pad_y * 2
     img = Image.new("RGBA", (mw, max(1, total_h)), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    y = pad_y + line_h // 2
-    for i, ln in enumerate(lines):
+
+    # Subtle ambient text glow behind dark_glass accent line so hero headlines pop off obsidian
+    glow_layer = Image.new("RGBA", (mw, max(1, total_h)), (0, 0, 0, 0)) if theme.is_dark else None
+    gd = ImageDraw.Draw(glow_layer) if glow_layer is not None else None
+
+    y = pad_y
+    for i, (ln, fnt, lh) in enumerate(zip(lines, line_fonts, line_heights)):
+        cy = y + lh // 2
         use_accent = highlight_last_line and len(lines) > 1 and i == len(lines) - 1
         col = (*accent, 255) if use_accent else (*theme.text_primary, 255)
-        if align == "left":
-            d.text((0, y), ln, font=font, fill=col, anchor="lm")
-        else:
-            d.text((mw // 2, y), ln, font=font, fill=col, anchor="mm")
-        y += line_h
+        tx = 0 if align == "left" else mw // 2
+        anc = "lm" if align == "left" else "mm"
+        if use_accent and gd is not None:
+            gd.text((tx, cy), ln, font=fnt, fill=(*accent, 115), anchor=anc)
+        d.text((tx, cy), ln, font=fnt, fill=col, anchor=anc)
+        y += lh
+
+    if glow_layer is not None:
+        blurred = glow_layer.filter(ImageFilter.GaussianBlur(radius=max(3, sc.sz(10))))
+        blurred.alpha_composite(img)
+        return blurred
     return img

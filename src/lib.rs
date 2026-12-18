@@ -14,6 +14,7 @@ pub mod markdown;
 pub mod memory;
 pub mod outbox;
 pub mod peer;
+pub mod report;
 pub mod retry;
 pub mod schedules;
 pub mod self_review;

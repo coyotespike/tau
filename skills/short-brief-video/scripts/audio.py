@@ -1,6 +1,6 @@
 """
-Parallel neural TTS (`en-US-AndrewNeural`) with SHA-256 scene cache,
-automatic macOS `say` offline fallback, optional ambient music bed,
+Parallel neural TTS (`en-US-AvaMultilingualNeural` default, configurable via `style.voice`)
+with SHA-256 scene cache, automatic macOS `say` offline fallback, optional ambient music bed,
 deliberate CTA breathing room, and -14 LUFS loudness mastering.
 """
 
@@ -21,10 +21,17 @@ from typing import Any
 import edge_tts
 import numpy as np
 
-from .schema import ReplacementRule, SceneSpec, Storyboard
+from .clone_tts import (
+    MAX_WHISPER_RETRIES,
+    compute_ref_fingerprint,
+    is_clone_voice,
+    resolve_clone_python,
+    resolve_clone_voice,
+)
+from .schema import DEFAULT_VOICE, ReplacementRule, SceneSpec, Storyboard
 from .themes import StylePresetSpec, get_style_preset
 
-VOICE = "en-US-AndrewNeural"
+VOICE = DEFAULT_VOICE
 SAMPLE_RATE = 48000
 
 PACE_TO_EDGE_RATE = {
@@ -273,7 +280,7 @@ def _synth_macos_say(text: str, pace: str, wav_path: Path) -> tuple[list[dict[st
             cmd = ["say", "-r", str(wpm), "-o", str(aiff_path)]
             if voice_cand:
                 cmd.extend(["-v", voice_cand])
-            cmd.append(text)
+            cmd.extend(["--", text])
             res = subprocess.run(cmd, capture_output=True, text=True)
             if res.returncode == 0 and aiff_path.exists() and aiff_path.stat().st_size > 100:
                 used_voice = voice_cand or "default"
@@ -297,11 +304,17 @@ def _synth_macos_say(text: str, pace: str, wav_path: Path) -> tuple[list[dict[st
     return words, raw_dur, f"macos_say:{used_voice}"
 
 
-async def _synth_edge_tts(text: str, rate: str, wav_path: Path, timeout_s: float = 20.0) -> tuple[list[dict[str, Any]], float]:
-    """Primary online neural voice via edge-tts (`en-US-AndrewNeural`)."""
+async def _synth_edge_tts(
+    text: str,
+    rate: str,
+    wav_path: Path,
+    voice: str = VOICE,
+    timeout_s: float = 20.0,
+) -> tuple[list[dict[str, Any]], float]:
+    """Primary online neural voice via edge-tts (default: `en-US-AvaMultilingualNeural`)."""
     comm = edge_tts.Communicate(
         text,
-        VOICE,
+        voice,
         rate=rate,
         boundary="WordBoundary",
     )
@@ -344,12 +357,82 @@ async def _synth_edge_tts(text: str, rate: str, wav_path: Path, timeout_s: float
     return words, speech_dur
 
 
+def _run_clone_tts_batch(
+    ref_wav: Path,
+    ref_text: str | None,
+    items: list[dict[str, Any]],
+    sample_rate: int = SAMPLE_RATE,
+    max_retries: int = MAX_WHISPER_RETRIES,
+    clone_python: str | None = None,
+) -> list[dict[str, Any]]:
+    """Invoke `scripts/clone_tts.py --batch` in the configured MLX Python runtime."""
+    python_exe = resolve_clone_python(explicit=clone_python)
+    helper_script = Path(__file__).resolve().with_name("clone_tts.py")
+    with tempfile.TemporaryDirectory(prefix="tau_clone_batch_") as td:
+        manifest_path = Path(td) / "manifest.json"
+        manifest_path.write_text(
+            json.dumps({
+                "ref_wav": str(ref_wav),
+                "ref_text": ref_text,
+                "sample_rate": sample_rate,
+                "max_retries": max(0, min(int(max_retries), MAX_WHISPER_RETRIES)),
+                "items": items,
+            }),
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [python_exe, str(helper_script), "--batch", str(manifest_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err_tail = (proc.stderr or proc.stdout or "").strip()
+            raise RuntimeError(
+                f"Zero-shot clone TTS helper exited with status {proc.returncode} "
+                f"(python={python_exe}):\n{err_tail}"
+            )
+        stdout = proc.stdout.strip()
+        last_json = next((ln for ln in reversed(stdout.splitlines()) if ln.strip().startswith("{")), "")
+        if not last_json:
+            raise RuntimeError(f"Zero-shot clone TTS helper produced no JSON result: {stdout[-400:]}")
+        payload = json.loads(last_json)
+        return list(payload.get("items") or [])
+
+
+def _synth_clone_tts(
+    text: str,
+    pace: str,
+    wav_path: Path,
+    voice: str,
+    ref_wav: Path | None = None,
+    ref_text: str | None = None,
+    clone_python: str | None = None,
+) -> tuple[list[dict[str, Any]], float, dict[str, Any]]:
+    """Synthesize a single scene via the optional MLX `clone:` backend."""
+    if ref_wav is None:
+        _label, ref_wav, ref_text = resolve_clone_voice(voice)
+    results = _run_clone_tts_batch(
+        ref_wav=ref_wav,
+        ref_text=ref_text,
+        items=[{"id": "scene", "text": text, "out_wav": str(wav_path)}],
+        sample_rate=SAMPLE_RATE,
+        max_retries=MAX_WHISPER_RETRIES,
+        clone_python=clone_python,
+    )
+    if not results:
+        raise RuntimeError(f"Zero-shot clone TTS returned empty result for voice {voice!r}")
+    item = results[0]
+    return list(item["words"]), float(item["speech_dur"]), item
+
+
 async def synth_scene_cached(
     idx: int,
     scene: SceneSpec,
     pace: str,
     cache_dir: Path,
     offline_tts: bool = False,
+    voice: str = VOICE,
 ) -> dict[str, Any]:
     tts_text = scene.tts.strip()
     if not tts_text:
@@ -365,10 +448,68 @@ async def synth_scene_cached(
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     rate = PACE_TO_EDGE_RATE.get(pace, "+12%")
+    resolved_voice = (voice or VOICE).strip() or VOICE
+
+    # Optional portable zero-shot `clone:<voice>` backend (local Apple Silicon MLX)
+    if not offline_tts and is_clone_voice(resolved_voice):
+        label, ref_wav, ref_text = resolve_clone_voice(resolved_voice)
+        ref_fp = compute_ref_fingerprint(ref_wav, ref_text)
+        clone_key = _cache_key("clone_tts", f"{label}:{ref_fp}", pace, tts_text)
+        wav_cl = cache_dir / f"{clone_key}.wav"
+        meta_cl = cache_dir / f"{clone_key}.json"
+        if wav_cl.exists() and meta_cl.exists():
+            meta = json.loads(meta_cl.read_text(encoding="utf-8"))
+            words = apply_replacements(meta["words"], scene.replacements)
+            return {
+                "index": idx,
+                "id": scene.id,
+                "wav_path": str(wav_cl),
+                "speech_dur": float(meta["speech_dur"]),
+                "words": words,
+                "engine": meta.get("engine", f"clone_tts:{label}"),
+                "cache_hit": True,
+            }
+
+        raw_words, speech_dur, extra = await asyncio.to_thread(
+            _synth_clone_tts,
+            tts_text,
+            pace,
+            wav_cl,
+            resolved_voice,
+            ref_wav,
+            ref_text,
+        )
+        engine_tag = f"clone_tts:{label}"
+        sanitized_voice = f"clone:{label}"
+        meta_cl.write_text(
+            json.dumps({
+                "engine": engine_tag,
+                "voice": sanitized_voice,
+                "voice_label": label,
+                "ref_fingerprint": ref_fp,
+                "pace": pace,
+                "speech_dur": round(speech_dur, 4),
+                "words": raw_words,
+                "asr_text": extra.get("asr_text", ""),
+                "similarity": extra.get("similarity"),
+                "attempts": extra.get("attempts"),
+            }),
+            encoding="utf-8",
+        )
+        words = apply_replacements(raw_words, scene.replacements)
+        return {
+            "index": idx,
+            "id": scene.id,
+            "wav_path": str(wav_cl),
+            "speech_dur": round(speech_dur, 4),
+            "words": words,
+            "engine": engine_tag,
+            "cache_hit": False,
+        }
 
     # Check primary edge-tts cache first unless offline_tts forced
     if not offline_tts:
-        key = _cache_key("edge_tts", VOICE, rate, tts_text)
+        key = _cache_key("edge_tts", resolved_voice, rate, tts_text)
         wav_c = cache_dir / f"{key}.wav"
         meta_c = cache_dir / f"{key}.json"
         if wav_c.exists() and meta_c.exists():
@@ -380,15 +521,16 @@ async def synth_scene_cached(
                 "wav_path": str(wav_c),
                 "speech_dur": float(meta["speech_dur"]),
                 "words": words,
-                "engine": meta.get("engine", f"edge_tts:{VOICE}"),
+                "engine": meta.get("engine", f"edge_tts:{resolved_voice}"),
                 "cache_hit": True,
             }
 
         try:
-            raw_words, speech_dur = await _synth_edge_tts(tts_text, rate, wav_c)
+            raw_words, speech_dur = await _synth_edge_tts(tts_text, rate, wav_c, voice=resolved_voice)
             meta_c.write_text(
                 json.dumps({
-                    "engine": f"edge_tts:{VOICE}",
+                    "engine": f"edge_tts:{resolved_voice}",
+                    "voice": resolved_voice,
                     "rate": rate,
                     "speech_dur": round(speech_dur, 4),
                     "words": raw_words,
@@ -402,7 +544,7 @@ async def synth_scene_cached(
                 "wav_path": str(wav_c),
                 "speech_dur": round(speech_dur, 4),
                 "words": words,
-                "engine": f"edge_tts:{VOICE}",
+                "engine": f"edge_tts:{resolved_voice}",
                 "cache_hit": False,
             }
         except Exception as exc:
@@ -470,28 +612,40 @@ def synth_ambient_bed(
         # Warm, uplifting major-9th celebration chord bed for victory_wipe
         freqs = [130.81, 196.00, 246.94, 293.66, 329.63, 392.00]
         amps = [0.20, 0.17, 0.14, 0.11, 0.09, 0.06]
-        gain = 0.068 * gain_scale
+        gain = 0.074 * gain_scale
     elif theme_name == "warm_paper":
         # Gentle warm Cmaj9 / Fmaj7 Rhodes-like harmonic pad
         freqs = [130.81, 164.81, 196.00, 246.94, 293.66]
         amps = [0.20, 0.15, 0.13, 0.09, 0.06]
-        gain = 0.062 * gain_scale
+        gain = 0.064 * gain_scale
     else:
-        # Sleek minor-9th dark ambient pad
-        freqs = [73.42, 110.0, 146.83, 220.0, 261.63, 329.63]
-        amps = [0.22, 0.16, 0.14, 0.10, 0.07, 0.05]
-        gain = 0.072 * gain_scale
+        # Rich dark-synth minor-9th obsidian ambient pad (D2, A2, D3, A3, C4, E4, G4 shimmer)
+        freqs = [73.42, 110.0, 146.83, 220.0, 261.63, 329.63, 392.00]
+        amps = [0.23, 0.17, 0.14, 0.10, 0.075, 0.055, 0.032]
+        gain = 0.088 * gain_scale
 
     left = np.zeros(n_samples, dtype=np.float64)
     right = np.zeros(n_samples, dtype=np.float64)
     for i, (f, a) in enumerate(zip(freqs, amps)):
-        detune = 0.0022 * (1 if i % 2 == 0 else -1)
-        lfo = 0.74 + 0.26 * np.sin(2 * np.pi * (0.14 + 0.03 * i) * t + i * 1.1)
+        detune = 0.0025 * (1 if i % 2 == 0 else -1)
+        lfo = 0.72 + 0.28 * np.sin(2 * np.pi * (0.14 + 0.03 * i) * t + i * 1.1)
         left += a * lfo * np.sin(2 * np.pi * f * (1.0 + detune) * t + i * 0.7)
         right += a * lfo * np.sin(2 * np.pi * f * (1.0 - detune) * t + i * 0.9)
 
+    # Signature soft rhythmic sub-pulse for dark_glass (105 BPM) & upbeat victory_wipe (112 BPM)
+    if theme_name != "warm_paper" or upbeat:
+        quarter_s = 0.5357 if upbeat else 0.5714
+        beat_env = np.exp(-((t % quarter_s) * 7.5)) * (0.11 if upbeat else 0.13)
+        sub_freq = 72.0 if upbeat else 64.0
+        sub_kick = beat_env * np.sin(2 * np.pi * sub_freq * t)
+        # Gentle stereo off-beat airy pulse for modern synth depth
+        half_env = np.exp(-(((t + quarter_s * 0.5) % quarter_s) * 14.0)) * 0.025
+        shimmer_f = 587.33 if upbeat else 440.0
+        left += sub_kick + half_env * np.sin(2 * np.pi * shimmer_f * t)
+        right += sub_kick + half_env * np.sin(2 * np.pi * (shimmer_f * 1.003) * t)
+
     fade_in = np.minimum(1.0, t / (0.35 if upbeat else 0.7))
-    fade_out_s = 0.14 if abrupt else 1.0
+    fade_out_s = 0.14 if abrupt else 1.2
     fade_out = np.minimum(1.0, np.maximum(0.0, (total_dur - t) / fade_out_s))
     env = fade_in * fade_out
 
@@ -512,11 +666,13 @@ def synth_tactile_sfx(
     preset: StylePresetSpec,
     duck_after: float | None = None,
     victory_wipe_mid: float | None = None,
+    reveal_times: list[tuple[float, int]] | None = None,
     sr: int = SAMPLE_RATE,
 ) -> np.ndarray:
     """
     Selective low-intensity tactile SFX (-18 to -21 dBFS) tailored to style preset:
-    subtle UI pop / click / pen-check tick / low chime / soft whoosh / victory riser+chime.
+    rich transition shimmer+whoosh / click / pen-check tick / low chime / victory riser+chime,
+    plus delicate ascending crystalline card-reveal chimes synchronized to card appearances.
     """
     n_samples = int(math.ceil(total_dur * sr))
     left = np.zeros(n_samples, dtype=np.float64)
@@ -529,15 +685,22 @@ def synth_tactile_sfx(
             continue
         s0 = int(ts * sr)
         if style == "pop":
-            dur_s = int(0.065 * sr)
+            # Prototype-grade upward shimmer chime + soft filtered stereo air whoosh
+            dur_s = int(0.24 * sr)
             if s0 + dur_s >= n_samples:
                 continue
             lt = np.arange(dur_s, dtype=np.float64) / sr
-            freq = 420.0 + 360.0 * np.exp(-lt * 45.0)
-            env = np.exp(-lt * 52.0) * np.minimum(1.0, lt / 0.004)
-            sig = 0.048 * env * np.sin(2 * np.pi * freq * lt)
-            left[s0: s0 + dur_s] += sig
-            right[s0: s0 + dur_s] += sig
+            chime_env = np.exp(-lt * 16.5) * np.minimum(1.0, lt / 0.012)
+            chime = 0.054 * chime_env * (
+                np.sin(2 * np.pi * (380.0 + 440.0 * lt) * lt)
+                + 0.35 * np.sin(2 * np.pi * 760.0 * lt)
+            )
+            noise = rng.normal(0.0, 1.0, dur_s)
+            soft_noise = np.convolve(noise, np.ones(48) / 48.0, mode="same")
+            whoosh_env = np.sin(np.pi * lt / 0.24) ** 2
+            whoosh = 0.042 * whoosh_env * soft_noise
+            left[s0: s0 + dur_s] += chime + whoosh * 0.9
+            right[s0: s0 + dur_s] += chime * 0.95 + whoosh * 1.1
         elif style in ("click", "tick"):
             dur_s = int(0.045 * sr)
             if s0 + dur_s >= n_samples:
@@ -554,22 +717,47 @@ def synth_tactile_sfx(
                 continue
             lt = np.arange(dur_s, dtype=np.float64) / sr
             env = np.exp(-lt * 13.0) * np.minimum(1.0, lt / 0.008)
-            sig = 0.032 * env * (np.sin(2 * np.pi * 392.0 * lt) + 0.4 * np.sin(2 * np.pi * 587.33 * lt))
+            sig = 0.036 * env * (np.sin(2 * np.pi * 392.0 * lt) + 0.45 * np.sin(2 * np.pi * 587.33 * lt))
             left[s0: s0 + dur_s] += sig * 0.95
             right[s0: s0 + dur_s] += sig * 1.05
         else:
-            # Soft breath / whoosh on transitions (contrast_flip / subtle default)
-            dur_s = int(0.18 * sr)
+            # Crisp stereo air whoosh + harmonic glint on transitions (contrast_flip / subtle default)
+            dur_s = int(0.22 * sr)
             if s0 + dur_s >= n_samples:
                 continue
             lt = np.arange(dur_s, dtype=np.float64) / sr
             noise = rng.normal(0.0, 1.0, dur_s)
-            soft_noise = np.convolve(noise, np.ones(64) / 64.0, mode="same")
-            whoosh_env = np.sin(np.pi * lt / 0.18) ** 2
-            amp = 0.040 if style == "whoosh" else 0.026
+            soft_noise = np.convolve(noise, np.ones(56) / 56.0, mode="same")
+            whoosh_env = np.sin(np.pi * lt / 0.22) ** 2
+            amp = 0.044 if style == "whoosh" else 0.034
             whoosh = amp * whoosh_env * soft_noise
-            left[s0: s0 + dur_s] += whoosh * 0.9
-            right[s0: s0 + dur_s] += whoosh * 1.1
+            glint_env = np.exp(-lt * 18.0) * np.minimum(1.0, lt / 0.010)
+            glint = (0.038 if style == "whoosh" else 0.030) * glint_env * np.sin(2 * np.pi * (420.0 + 380.0 * lt) * lt)
+            left[s0: s0 + dur_s] += whoosh * 0.9 + glint
+            right[s0: s0 + dur_s] += whoosh * 1.1 + glint * 0.95
+
+    # Delicate ascending crystalline reveal chimes synchronized to card & tile entrances
+    if reveal_times:
+        scale_notes = (587.33, 659.25, 783.99, 880.00)  # D5, E5, G5, A5 (clean minor-9th harmony)
+        for ts, card_idx in reveal_times:
+            if ts < 0.08:
+                continue
+            if duck_after is not None and ts >= duck_after - 0.08:
+                continue
+            s0 = int(ts * sr)
+            dur_s = int(0.14 * sr)
+            if s0 < 0 or s0 + dur_s >= n_samples:
+                continue
+            lt = np.arange(dur_s, dtype=np.float64) / sr
+            base_f = scale_notes[card_idx % len(scale_notes)]
+            c_env = np.exp(-lt * 24.0) * np.minimum(1.0, lt / 0.006)
+            chime = 0.026 * c_env * (
+                np.sin(2 * np.pi * base_f * lt)
+                + 0.30 * np.sin(2 * np.pi * (base_f * 2.0) * lt)
+            )
+            pan = 0.92 if (card_idx % 2 == 0) else 1.08
+            left[s0: s0 + dur_s] += chime * pan
+            right[s0: s0 + dur_s] += chime * (2.0 - pan)
 
     # Victory wipe: 400ms soft riser into warm chime right at wipe midpoint
     if style == "victory" and victory_wipe_mid is not None:
@@ -610,14 +798,78 @@ async def build_master_audio(
     """Synthesize all scenes concurrently, trim dead air, master to -14 LUFS, and return timeline dict."""
     work_dir.mkdir(parents=True, exist_ok=True)
     pace = sb.style.pace
+    voice = sb.style.voice or VOICE
     preset = get_style_preset(sb.style_preset)
 
-    scene_results = await asyncio.gather(
-        *(
-            synth_scene_cached(i, sc, pace, cache_dir, offline_tts=offline_tts)
-            for i, sc in enumerate(sb.scenes, start=1)
+    reported_voice = voice
+    if not offline_tts and is_clone_voice(voice):
+        # Pre-warm any uncached clone scenes in ONE MLX helper process so models load only once
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        label, ref_wav, ref_text = resolve_clone_voice(voice)
+        reported_voice = f"clone:{label}"
+        ref_fp = compute_ref_fingerprint(ref_wav, ref_text)
+        pending: list[tuple[SceneSpec, Path, Path, str]] = []
+        seen_keys: set[str] = set()
+        for sc in sb.scenes:
+            tts_text = sc.tts.strip()
+            if not tts_text:
+                continue
+            ck = _cache_key("clone_tts", f"{label}:{ref_fp}", pace, tts_text)
+            wav_cl = cache_dir / f"{ck}.wav"
+            meta_cl = cache_dir / f"{ck}.json"
+            if wav_cl.exists() and meta_cl.exists():
+                continue
+            if ck not in seen_keys:
+                seen_keys.add(ck)
+                pending.append((sc, wav_cl, meta_cl, tts_text))
+
+        if pending:
+            batch_items = [
+                {"id": sc.id, "text": txt, "out_wav": str(wav_cl)}
+                for sc, wav_cl, _meta_cl, txt in pending
+            ]
+            batch_results = await asyncio.to_thread(
+                _run_clone_tts_batch,
+                ref_wav,
+                ref_text,
+                batch_items,
+                SAMPLE_RATE,
+                MAX_WHISPER_RETRIES,
+            )
+            engine_tag = f"clone_tts:{label}"
+            for (_sc, _wav_cl, meta_cl, _txt), item in zip(pending, batch_results):
+                meta_cl.write_text(
+                    json.dumps({
+                        "engine": engine_tag,
+                        "voice": reported_voice,
+                        "voice_label": label,
+                        "ref_fingerprint": ref_fp,
+                        "pace": pace,
+                        "speech_dur": round(float(item["speech_dur"]), 4),
+                        "words": list(item["words"]),
+                        "asr_text": item.get("asr_text", ""),
+                        "similarity": item.get("similarity"),
+                        "attempts": item.get("attempts"),
+                    }),
+                    encoding="utf-8",
+                )
+
+        # All voiced scenes are now populated in the SHA-256 cache; resolve them cleanly
+        scene_results = []
+        for i, sc in enumerate(sb.scenes, start=1):
+            res = await synth_scene_cached(i, sc, pace, cache_dir, offline_tts=False, voice=voice)
+            if sc.tts.strip():
+                ck = _cache_key("clone_tts", f"{label}:{ref_fp}", pace, sc.tts.strip())
+                if ck in seen_keys:
+                    res["cache_hit"] = False
+            scene_results.append(res)
+    else:
+        scene_results = await asyncio.gather(
+            *(
+                synth_scene_cached(i, sc, pace, cache_dir, offline_tts=offline_tts, voice=voice)
+                for i, sc in enumerate(sb.scenes, start=1)
+            )
         )
-    )
 
     cursor = 0.0
     timeline_scenes: list[dict[str, Any]] = []
@@ -743,12 +995,39 @@ async def build_master_audio(
     else:
         voice_st = np.zeros((n_total, 2), dtype=np.float32)
 
+    reveal_times: list[tuple[float, int]] = []
+    for sc, sc_t in zip(sb.scenes, timeline_scenes):
+        sc_start = float(sc_t["start"])
+        if sc.block == "card_stack":
+            cdata = sc.parsed()
+            cards = getattr(cdata, "cards", [])
+            n_cards = len(cards)
+            sp_d = max(1.2, float(sc_t.get("speech_dur", 3.0)))
+            pb = float(sc_t.get("speech_start", 0.0) - sc_start)
+            for ci, card in enumerate(cards):
+                default_t = pb + (ci * (sp_d * 0.72) / max(1, n_cards))
+                trig = default_t
+                kw = normalize_token(card.trigger_word or "")
+                if kw:
+                    for w in sc_t.get("words", []):
+                        wn = normalize_token(w["text"])
+                        if kw in wn or (wn in kw and len(wn) >= 3):
+                            trig = max(0.08, float(w["rel_start"]) - 0.12)
+                            break
+                reveal_times.append((sc_start + trig, ci))
+        elif sc.block == "hook":
+            hdata = sc.parsed()
+            tiles = getattr(hdata, "tiles", [])
+            for ti in range(len(tiles)):
+                reveal_times.append((sc_start + 0.16 + ti * 0.22, ti))
+
     sfx_st = synth_tactile_sfx(
         total_dur,
         transition_times,
         preset=preset,
         duck_after=cta_duck_time,
         victory_wipe_mid=victory_wipe_mid,
+        reveal_times=reveal_times,
         sr=SAMPLE_RATE,
     )
 
@@ -786,7 +1065,7 @@ async def build_master_audio(
     engines = sorted({s["engine"] for s in timeline_scenes if s["engine"] != "silent"})
 
     return {
-        "voice": VOICE,
+        "voice": reported_voice,
         "pace": pace,
         "style_preset": sb.style_preset,
         "music": sb.style.music,

@@ -40,6 +40,10 @@ use tau::peer::{
     format_peer_card_status, format_peer_delegate, format_peer_list, format_peer_ping, list_peers,
     PeerCardRequest, PeerClient, PeerDelegateRequest,
 };
+use tau::report::{
+    collect_current_os_usernames, execute_report, format_report_human, read_observed_file,
+    ReportRequest, DEFAULT_REPORT_REPO,
+};
 use tau::schedules::{compute_next_run_unix, resolve_schedule_tz, run_scheduler_loop};
 use tau::self_review::{rollback_review_snapshot, state_dir_from_db_path};
 use tau::session::ProfileRunner;
@@ -504,6 +508,42 @@ enum Commands {
     Peer {
         #[command(subcommand)]
         action: PeerAction,
+    },
+    /// Draft, zero-PII scrub, and file bug reports privately to a peer board or publicly to GitHub
+    Report {
+        /// Short single-line bug report title
+        #[arg(long)]
+        title: String,
+        /// Observed behavior & concrete proof (inline text; mutually exclusive with --observed-file)
+        #[arg(long)]
+        observed: Option<String>,
+        /// Read observed behavior & proof from a file
+        #[arg(long)]
+        observed_file: Option<PathBuf>,
+        /// Optional minimal reproduction steps
+        #[arg(long)]
+        repro: Option<String>,
+        /// Optional security or invariant impact summary
+        #[arg(long)]
+        impact: Option<String>,
+        /// Optional unverified fix hypothesis (labeled for skeptical triage)
+        #[arg(long)]
+        hypothesis: Option<String>,
+        /// Target GitHub repository (OWNER/REPO) for --github mode
+        #[arg(long, default_value = DEFAULT_REPORT_REPO)]
+        repo: String,
+        /// Private fleet mode: file scrubbed report as an idempotent board card on a configured peer
+        #[arg(long)]
+        peer: Option<String>,
+        /// Public OSS mode: check open issues, print scrubbed draft + pre-filled new-issue URL (requires --confirm to create)
+        #[arg(long, default_value_t = false)]
+        github: bool,
+        /// Confirm public GitHub issue creation via `gh issue create` (only valid with --github; blocked in orchestrator mode)
+        #[arg(long, default_value_t = false)]
+        confirm: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Pause background dispatch in tau.sqlite
     Pause,
@@ -1243,6 +1283,39 @@ async fn main() -> Result<()> {
     // Handle `tau skills` before strict config loading so `--dir <PATH>` works standalone.
     if let Commands::Skills { action } = cli.command {
         return run_skills_command(&cli.config, action);
+    }
+
+    // Handle `tau report` before strict config loading so draft / `--github` modes work standalone
+    // (only `--peer <name>` requires loading config.toml to resolve peer URL + token).
+    if let Commands::Report {
+        title,
+        observed,
+        observed_file,
+        repro,
+        impact,
+        hypothesis,
+        repo,
+        peer,
+        github,
+        confirm,
+        json: as_json,
+    } = cli.command
+    {
+        return run_report_command(
+            &cli.config,
+            title,
+            observed,
+            observed_file,
+            repro,
+            impact,
+            hypothesis,
+            repo,
+            peer,
+            github,
+            confirm,
+            as_json,
+        )
+        .await;
     }
 
     // Handle `tau doctor` with best-effort config load so broken configs produce a clean FAIL audit.
@@ -2359,6 +2432,7 @@ async fn main() -> Result<()> {
         | Commands::Intent { .. }
         | Commands::Schedule { .. }
         | Commands::Skills { .. }
+        | Commands::Report { .. }
         | Commands::Browser { .. }
         | Commands::Memory { .. }
         | Commands::Search { .. }
@@ -2628,6 +2702,62 @@ async fn run_peer_command(cfg: &ResolvedConfig, action: PeerAction) -> Result<()
             Ok(())
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_report_command(
+    config_path: &Path,
+    title: String,
+    observed: Option<String>,
+    observed_file: Option<PathBuf>,
+    repro: Option<String>,
+    impact: Option<String>,
+    hypothesis: Option<String>,
+    repo: String,
+    peer: Option<String>,
+    github: bool,
+    confirm: bool,
+    as_json: bool,
+) -> Result<()> {
+    let observed_text = match (observed, observed_file) {
+        (Some(_), Some(_)) => {
+            bail!("pass either --observed or --observed-file, not both");
+        }
+        (Some(text), None) => text,
+        (None, Some(path)) => read_observed_file(&path)?,
+        (None, None) => {
+            bail!("one of --observed <TEXT> or --observed-file <PATH> is required");
+        }
+    };
+
+    let peer_client = if let Some(ref peer_name) = peer {
+        let cfg_path = expand_tilde(config_path)?;
+        let cfg = ResolvedConfig::load(&cfg_path)?;
+        Some(PeerClient::from_config(&cfg, peer_name)?)
+    } else {
+        None
+    };
+
+    let req = ReportRequest {
+        title,
+        observed: observed_text,
+        repro,
+        impact,
+        hypothesis,
+        repo,
+        peer,
+        github,
+        confirm,
+    };
+
+    let os_usernames = collect_current_os_usernames();
+    let res = execute_report(&req, peer_client.as_ref(), Path::new("gh"), &os_usernames).await?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+    } else {
+        println!("{}", format_report_human(&res));
+    }
+    Ok(())
 }
 
 fn resolve_scoped_token(
@@ -5256,6 +5386,98 @@ mod tests {
             }
             other => panic!("expected Solveit, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cli_parses_report_subcommand_flags() {
+        let cli = Cli::try_parse_from([
+            "tau",
+            "report",
+            "--title",
+            "Daemon reload drops active stream",
+            "--observed",
+            "Exited 1 during stream flush",
+            "--repro",
+            "1. Trigger reload",
+            "--impact",
+            "Operational only",
+            "--hypothesis",
+            "Check outbox flush order",
+            "--repo",
+            "coyotespike/tau",
+            "--peer",
+            "alpha",
+            "--github",
+            "--confirm",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Report {
+                title,
+                observed,
+                observed_file,
+                repro,
+                impact,
+                hypothesis,
+                repo,
+                peer,
+                github,
+                confirm,
+                json,
+            } => {
+                assert_eq!(title, "Daemon reload drops active stream");
+                assert_eq!(observed.as_deref(), Some("Exited 1 during stream flush"));
+                assert!(observed_file.is_none());
+                assert_eq!(repro.as_deref(), Some("1. Trigger reload"));
+                assert_eq!(impact.as_deref(), Some("Operational only"));
+                assert_eq!(hypothesis.as_deref(), Some("Check outbox flush order"));
+                assert_eq!(repo, "coyotespike/tau");
+                assert_eq!(peer.as_deref(), Some("alpha"));
+                assert!(github);
+                assert!(confirm);
+                assert!(json);
+            }
+            other => panic!("expected Report, got {other:?}"),
+        }
+
+        // Default repo is coyotespike/tau and --confirm defaults to false
+        let defaults = Cli::try_parse_from([
+            "tau",
+            "report",
+            "--title",
+            "Short title",
+            "--observed-file",
+            "/tmp/proof.txt",
+        ])
+        .unwrap();
+        match defaults.command {
+            Commands::Report {
+                repo,
+                github,
+                confirm,
+                observed_file,
+                ..
+            } => {
+                assert_eq!(repo, "coyotespike/tau");
+                assert!(!github);
+                assert!(!confirm);
+                assert_eq!(observed_file, Some(PathBuf::from("/tmp/proof.txt")));
+            }
+            other => panic!("expected Report, got {other:?}"),
+        }
+        // Prefix abbreviation (`--con`) must fail to parse (never infer `--confirm`)
+        assert!(Cli::try_parse_from([
+            "tau",
+            "report",
+            "--title",
+            "Short title",
+            "--observed",
+            "Proof",
+            "--github",
+            "--con",
+        ])
+        .is_err());
     }
 
     #[test]

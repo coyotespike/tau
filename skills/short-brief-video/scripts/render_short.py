@@ -136,8 +136,8 @@ def render_short(
             sid = s["id"]
             c1, c2 = assets[sid]["accent"], assets[sid]["accent2"]
             glow_orbs[sid] = (
-                make_glow_orb(sc.sz(1040), c1, theme.glow_alpha_1),
-                make_glow_orb(sc.sz(880), c2, theme.glow_alpha_2),
+                make_glow_orb(sc.sz(1080), c1, theme.glow_alpha_1),
+                make_glow_orb(sc.sz(920), c2, theme.glow_alpha_2),
             )
 
         # Pick cover frame index & QA sample frame indices (1 per scene at peak reveal)
@@ -146,7 +146,8 @@ def render_short(
             cover_t = s0["start"] + s0["duration"] * 0.52
         else:
             s0 = scenes[0]
-            cover_t = min(s0["start"] + 0.65, s0["end"] - 0.1)
+            cover_offset = 1.45 if assets[s0["id"]].get("tiles") else 0.65
+            cover_t = min(s0["start"] + cover_offset, s0["end"] - 0.12)
         cover_fi = max(0, min(n_frames - 1, int(round(cover_t * FPS))))
 
         qa_targets: dict[int, str] = {}
@@ -205,12 +206,12 @@ def render_short(
 
             canvas = Image.new("RGBA", (w, h), base_bg_rgba)
 
-            # Drifting radial glow orbs
+            # Drifting radial glow orbs (smooth multi-color atmospheric depth)
             orb1, orb2 = glow_orbs[sid]
-            ox1 = sc.px(-140 + 100 * math.sin(t * 0.52 + active_idx))
-            oy1 = sc.px(-160 + 80 * math.cos(t * 0.40 + active_idx))
-            ox2 = sc.px(280 + 90 * math.cos(t * 0.46 + active_idx * 1.3))
-            oy2 = sc.px(1020 + 85 * math.sin(t * 0.48 + active_idx))
+            ox1 = sc.px(-140 + 110 * math.sin(t * 0.55 + active_idx))
+            oy1 = sc.px(-160 + 85 * math.cos(t * 0.42 + active_idx))
+            ox2 = sc.px(280 + 100 * math.cos(t * 0.48 + active_idx * 1.3))
+            oy2 = sc.px(1020 + 95 * math.sin(t * 0.51 + active_idx))
             safe_composite(canvas, orb1, ox1, oy1)
             safe_composite(canvas, orb2, ox2, oy2)
 
@@ -278,6 +279,8 @@ def render_short(
     caption_text = build_capped_caption(sb, max_chars=TELEGRAM_CAPTION_MAX_CHARS)
     caption_txt.write_text(caption_text + "\n", encoding="utf-8")
 
+    style_meta = sb.style.model_dump()
+    style_meta["voice"] = timeline["voice"]
     companion = {
         "schema_version": sb.schema_version,
         "short_id": sb.short_id,
@@ -286,7 +289,7 @@ def render_short(
         "category": sb.category,
         "title": sb.title,
         "style_preset": sb.style_preset,
-        "style": sb.style.model_dump(),
+        "style": style_meta,
         "action": sb.action.model_dump(),
         "dossier_path": sb.caption.dossier_path,
         "sources": [s.model_dump() for s in sb.caption.sources],
@@ -325,6 +328,7 @@ def render_short(
         "size_mb": round(size_bytes / (1024 * 1024), 2),
         "caption_chars": len(caption_text),
         "caption_max_chars": TELEGRAM_CAPTION_MAX_CHARS,
+        "tts_voice": timeline["voice"],
         "tts_engines": timeline["engines"],
         "tts_cache_hits": timeline["cache_hits"],
         "tts_total_voiced": timeline["total_voiced_scenes"],

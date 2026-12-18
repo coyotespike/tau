@@ -5,7 +5,7 @@ description: Generate vertical 9:16 Tau Shorts (Project Spark, 10s Victory Clip,
 
 # Tau Shorts Studio (`short-brief-video`)
 
-Optional zero-cost vertical 9:16 MP4 Shorts renderer (`720x1280` default, `1080x1920` keeper). Install into `<workspace>/.agents/skills/short-brief-video/` and run `uv sync` once (optional deps: `python3 >= 3.11`, `uv`, `ffmpeg`; `tau doctor` does not require them). Never write video/audio Python from scratch—emit one ~600-token `schema_version: 1` `storyboard.json` with `style_preset` and call `scripts/render_short.py`.
+Optional zero-cost 9:16 MP4 Shorts renderer (`720x1280` default, `1080x1920` keeper; default voice `en-US-AvaMultilingualNeural`, or optional MLX `style.voice: "clone:<name>"` / `"clone:/path/to/ref.wav"` via `TAU_SHORTS_VOICES_DIR` + `TAU_SHORTS_CLONE_PYTHON`). Install into `<workspace>/.agents/skills/short-brief-video/` and run `uv sync` once (optional: `python3>=3.11`, `uv`, `ffmpeg`). Never write video/audio Python from scratch—emit one ~600-token `schema_version: 1` `storyboard.json` with `style_preset` and call `scripts/render_short.py`.
 
 ## 1. Routing Guard & Category Safety
 - **Explicit opt-in only:** Render a Reel **only** when the calling skill, schedule, or user explicitly asks for one; never choose video autonomously or offer one unprompted.
@@ -23,19 +23,19 @@ Optional zero-cost vertical 9:16 MP4 Shorts renderer (`720x1280` default, `1080x
 
 ## 3. Six Zero-Token Style Presets (`style_preset`)
 Pick via `shorts_state.py suggest` (omitted preserves legacy v1):
-- **`kinetic_word_pop`** (`dark_glass` · brisk): 1–3 word pop captions, pop SFX, 280ms drop (habits/digests).
+- **`kinetic_word_pop`** (`dark_glass` · brisk · `music: true`): Obsidian glow orbs + specular glass cards, 1–3 word pop captions, shimmer+whoosh & reveal chimes, 280ms drop (default for `release` and flagship `report_digest`).
 - **`before_shock_doc`** (`warm_paper` · normal): Ken Burns + focus halo, time/cost pill, click SFX, 340ms drop (photo fixes).
 - **`blueprint_checklist`** (`warm_paper` · slate · brisk): Drafting grid, `Step 1 ✓` bar, pre-checked tools, tick SFX (DIY/setups).
-- **`editorial_brief`** (`warm_paper` · calm): Serif headlines, horizontal wipe cuts, quiet-first, low chime SFX (digests/releases).
-- **`contrast_flip`** (`dark_glass` · brisk): Coral friction -> emerald shortcut flip, snap cut, whoosh SFX (swaps/leaks).
-- **`victory_wipe`** (`dark_glass` · brisk): Upbeat bed, 400ms riser + chime at wipe midpoint, abrupt cut (10s `victory_clip`).
+- **`editorial_brief`** (`warm_paper` · calm): Serif headlines, horizontal wipe cuts, quiet-first, low chime SFX (alternate calm digest).
+- **`contrast_flip`** (`dark_glass` · brisk · `music: true`): High-contrast dark_glass coral friction -> emerald shortcut flip, snap cut, whoosh+chime SFX (swaps/releases/digests).
+- **`victory_wipe`** (`dark_glass` · brisk · `music: true`): Upbeat bed, 400ms riser + chime at wipe midpoint, abrupt cut (10s `victory_clip`).
 
 ## 4. Hook & Pacing Recipes
 - **Before-Shock (`before_shock_doc`):** `photo_focus` (`"[N]m · $0"`) -> `quick_steps` -> `action_close` (*"Reply `go` for a [N]-min timer, then snap the after photo."*).
 - **Endowed Blueprint (`blueprint_checklist`):** `hook` (`"1 of 3 ✓"`) -> `quick_steps` -> `action_close` (*"After [routine], reply `go`."*).
 - **Hard-Way Swap (`contrast_flip`):** `hook` (`"Skip [default]"`) -> `card_stack` -> `quick_steps` -> `action_close`.
 - **60s Habit (`kinetic_word_pop`):** `hook` (`"45 sec"`) -> `card_stack` -> `quick_steps` -> `action_close`.
-- **Digest / Release (`editorial_brief`):** `hook` (`"[metric]"`) -> `card_stack` -> `action_close` (*"Details in dossier. Reply a number to go deeper."*).
+- **Release / Flagship Digest (`kinetic_word_pop` / `contrast_flip` · `dark_glass`):** `hook` (2-line headline + optional 2x2 color `tiles` or `hero_stat`) -> color-coded `card_stack` -> `action_close` (*"Details in dossier. Reply a number to go deeper."*).
 - **10s Victory (`victory_wipe`):** `photo_focus` (`before_after`, `min_duration: 9.5`, `"Done · [N]m"`).
 
 ## 5. Idempotent Single-Call Workflow (Check -> Render -> Send -> Non-Fatal Tail)
@@ -52,14 +52,14 @@ $PY $SKILL/scripts/shorts_state.py suggest --template project_spark|victory_clip
 {
   "schema_version": 1, "short_id": "short-20261218-digest", "parent_short_id": null,
   "template": "report_digest", "category": "report_digest", "title": "Weekly Digest",
-  "style_preset": "editorial_brief",
-  "style": {"theme": "warm_paper", "accent": "indigo", "pace": "calm", "music": true, "opener_move": "number"},
+  "style_preset": "kinetic_word_pop",
+  "style": {"theme": "dark_glass", "accent": "cyan", "pace": "brisk", "music": true, "opener_move": "number"},
   "caption": {"summary": "Top verified finds.", "checklist": ["Find 1", "Find 2"], "dossier_path": ".tau-jobs/digests/dossier.md", "sources": []},
   "action": {"type": "reply_choice", "prompt": "Reply 1-2 to go deeper."},
   "scenes": []
 }
 ```
-- **5 Blocks (`scenes[].block` + `data`):** `hook` (`hero_stat`, `headline`, `subhead`, `chips`, `icon`); `card_stack` (`headline`, `cards: [{title, subtitle, icon, badge, trigger_word}]`); `photo_focus` (`single` w/ `photo_path`, `highlight` OR `before_after` w/ `before_path`, `after_path`, `payoff_stat`); `quick_steps` (`headline`, `tools: [{name, substitute, trigger_word}]`, `first_move`, `steps`); `action_close` (`headline`, `stat_badge`, `cta_text`, `subtext`, `icon`).
+- **5 Blocks (`scenes[].block` + `data`):** `hook` (`hero_stat`, `headline`, `subhead`, `chips`, optional 2x2 `tiles: [{title, subtitle, icon, accent}]`, `cta_pill`, `icon`); `card_stack` (`headline`, `subhead`, `cards: [{title, subtitle, icon, accent, badge, badge_accent, trigger_word}]`); `photo_focus` (`single` w/ `photo_path`, `highlight` OR `before_after` w/ `before_path`, `after_path`, `payoff_stat`); `quick_steps` (`headline`, `tools: [{name, substitute, trigger_word}]`, `first_move`, `steps`); `action_close` (`headline`, `stat_badge`, `cta_text`, `subtext`, `icon`).
 - Render, send inline, and **make every post-send step non-fatal (`|| true`)** so a delivered video never triggers a failed-job retry:
 ```bash
 $PY $SKILL/scripts/render_short.py .../storyboard.json --out .../short.mp4 --resolution 720p

@@ -42,7 +42,7 @@ const TAU_SEED_SUBCOMMANDS: [&str; 18] = [
 ];
 
 /// Fast, non-blocking `tau` subcommands allowlisted in `mode = "orchestrator"`.
-pub const ORCHESTRATOR_TAU_SUBCOMMANDS: [&str; 18] = [
+pub const ORCHESTRATOR_TAU_SUBCOMMANDS: [&str; 19] = [
     "delegate",
     "job",
     "status",
@@ -51,6 +51,7 @@ pub const ORCHESTRATOR_TAU_SUBCOMMANDS: [&str; 18] = [
     "board",
     "usage",
     "peer",
+    "report",
     "kv",
     "insights",
     "review",
@@ -414,10 +415,68 @@ pub fn check_orchestrator_tau_command_line(
         if sub == "board" && board_action_is_approve(&argv[2..]) {
             return OrchestratorCommandCheck::DisallowedTauSubcommand("board approve".to_string());
         }
+        // Public GitHub issue submission (`tau report --github --confirm`) is owner-only,
+        // `--observed-file` is blocked in orchestrator mode to prevent out-of-sandbox file reads,
+        // and `--repo` is restricted to `DEFAULT_REPORT_REPO` so `gh issue list` cannot probe
+        // private repositories.
+        if sub == "report" {
+            if report_args_have_flag(&argv[2..], "--confirm") {
+                return OrchestratorCommandCheck::DisallowedTauSubcommand(
+                    "report --confirm".to_string(),
+                );
+            }
+            if report_args_have_flag(&argv[2..], "--observed-file") {
+                return OrchestratorCommandCheck::DisallowedTauSubcommand(
+                    "report --observed-file".to_string(),
+                );
+            }
+            if !report_args_repo_is_default(&argv[2..]) {
+                return OrchestratorCommandCheck::DisallowedTauSubcommand(
+                    "report --repo".to_string(),
+                );
+            }
+        }
         OrchestratorCommandCheck::Allowed
     } else {
         OrchestratorCommandCheck::DisallowedTauSubcommand(sub.to_string())
     }
+}
+
+/// Inspect `tau report ...` arguments and return `true` if `flag` (or `flag=...`) is present.
+fn report_args_have_flag(rest: &[String], flag: &str) -> bool {
+    let eq = format!("{flag}=");
+    rest.iter().any(|tok| {
+        let lower = tok.to_ascii_lowercase();
+        lower == flag || lower.starts_with(&eq)
+    })
+}
+
+/// Inspect `tau report ...` arguments and return `true` iff every `--repo` / `--repo=` flag
+/// targets `DEFAULT_REPORT_REPO` (or no `--repo` flag is passed).
+fn report_args_repo_is_default(rest: &[String]) -> bool {
+    let mut i = 0;
+    while i < rest.len() {
+        let tok = rest[i].as_str();
+        let lower = tok.to_ascii_lowercase();
+        if lower == "--repo" {
+            let Some(val) = rest.get(i + 1) else {
+                return false;
+            };
+            if val.trim() != crate::report::DEFAULT_REPORT_REPO {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if lower.starts_with("--repo=") {
+            let val = &tok["--repo=".len()..];
+            if val.trim() != crate::report::DEFAULT_REPORT_REPO {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Inspect `tau board ...` trailing arguments (skipping `--db <path>` / `--db=<path>`) and return
@@ -504,6 +563,24 @@ pub fn describe_orchestrator_denial_reason(
                     if sub == "board approve" =>
                 {
                     "`tau board approve` is owner-only (P0-2) and cannot be run by an agent; ask the owner to run `/board approve <card_id>` in Telegram or `tau board approve <card_id>` from a local shell".to_string()
+                }
+                OrchestratorCommandCheck::DisallowedTauSubcommand(sub)
+                    if sub == "report --confirm" =>
+                {
+                    "`tau report --confirm` publishes a public GitHub issue and is owner-only; omit `--confirm` to generate a scrubbed preview + pre-filled GitHub URL, or use `--peer <name>` for private fleet reporting".to_string()
+                }
+                OrchestratorCommandCheck::DisallowedTauSubcommand(sub)
+                    if sub == "report --observed-file" =>
+                {
+                    "`--observed-file` is owner/worker-only in orchestrator mode; pass the proof inline with `--observed '...'`".to_string()
+                }
+                OrchestratorCommandCheck::DisallowedTauSubcommand(sub)
+                    if sub == "report --repo" =>
+                {
+                    format!(
+                        "`tau report --repo` in orchestrator mode is restricted to `{}`; omit `--repo` to use the default public repository",
+                        crate::report::DEFAULT_REPORT_REPO
+                    )
                 }
                 OrchestratorCommandCheck::DisallowedTauSubcommand(sub) => format!(
                     "`tau {sub}` is not allowlisted in orchestrator mode; delegate via single-quoted `tau delegate --profile {profile_name} --prompt '...'`"
@@ -1268,11 +1345,11 @@ fn build_plan_from_sources(
             &TAU_SEED_SUBCOMMANDS
         };
         for sub in subs {
-            // M4 / P0-2: never statically allow `tau board*` so flag-first forms such as
-            // `tau board --db /path approve <id>` always hit runtime ACP inspection
-            // (`check_orchestrator_tau_command_line`), which auto-approves safe board commands
-            // while blocking `approve`.
-            if *sub == "board" {
+            // M4 / P0-2: never statically allow `tau board*` or `tau report*` so flag-first or
+            // dangerous-flag forms (`tau board --db /path approve <id>`, `tau report --github --confirm`)
+            // always hit runtime ACP inspection (`check_orchestrator_tau_command_line`), which
+            // auto-approves safe invocations while blocking owner-only actions.
+            if *sub == "board" || *sub == "report" {
                 continue;
             }
             if mode == AgyPermissionMode::Orchestrator {
@@ -1289,7 +1366,7 @@ fn build_plan_from_sources(
             let exe_str = exe.display().to_string();
             if !exe_str.is_empty() && exe_str != "tau" {
                 for sub in subs {
-                    if *sub == "board" {
+                    if *sub == "board" || *sub == "report" {
                         continue;
                     }
                     if mode == AgyPermissionMode::Orchestrator {
@@ -1335,12 +1412,22 @@ fn build_plan_from_sources(
         for cmd in ORCHESTRATOR_DENY_COMMANDS {
             push_unique(&mut deny_rules, format!("command({cmd})"));
         }
-        // P0-2 defense-in-depth: explicitly deny `tau board approve` statically in addition to
-        // omitting `board` from static `tau <sub>*` allow rules (M4).
+        // P0-2 defense-in-depth: explicitly deny `tau board approve` and `tau report --confirm`
+        // statically in addition to omitting `board`/`report` from static `tau <sub>*` allow rules.
         push_unique(&mut deny_rules, "command(tau board approve)".to_string());
         push_unique(&mut deny_rules, "command(tau board approve*)".to_string());
         push_unique(&mut deny_rules, "unsandboxed(tau board approve)".to_string());
         push_unique(&mut deny_rules, "unsandboxed(tau board approve*)".to_string());
+        push_unique(&mut deny_rules, "command(tau report --confirm)".to_string());
+        push_unique(&mut deny_rules, "command(tau report --confirm*)".to_string());
+        push_unique(
+            &mut deny_rules,
+            "unsandboxed(tau report --confirm)".to_string(),
+        );
+        push_unique(
+            &mut deny_rules,
+            "unsandboxed(tau report --confirm*)".to_string(),
+        );
         if let Some(exe) = tau_exe_override
             .map(PathBuf::from)
             .or_else(|| std::env::current_exe().ok())
@@ -1351,6 +1438,10 @@ fn build_plan_from_sources(
                 push_unique(&mut deny_rules, format!("command({exe_str} board approve*)"));
                 push_unique(&mut deny_rules, format!("unsandboxed({exe_str} board approve)"));
                 push_unique(&mut deny_rules, format!("unsandboxed({exe_str} board approve*)"));
+                push_unique(&mut deny_rules, format!("command({exe_str} report --confirm)"));
+                push_unique(&mut deny_rules, format!("command({exe_str} report --confirm*)"));
+                push_unique(&mut deny_rules, format!("unsandboxed({exe_str} report --confirm)"));
+                push_unique(&mut deny_rules, format!("unsandboxed({exe_str} report --confirm*)"));
             }
         }
         if let Some(ref home) = target_home {
@@ -3506,6 +3597,117 @@ sandbox = true
         assert_eq!(
             parse_safe_single_shell_command_detailed("tau send --text \"$SECRET\""),
             Err(ShellCommandRejection::DoubleQuotedMetacharacter('$'))
+        );
+    }
+
+    #[test]
+    fn orchestrator_allows_report_draft_and_peer_but_blocks_confirm_and_omits_static_allow() {
+        let allowed_exes = vec![PathBuf::from("/opt/bin/tau")];
+
+        // Safe report invocations pass runtime inspection
+        assert_eq!(
+            check_orchestrator_tau_command_line(
+                "tau report --title 'Board timeout' --observed 'Exited 1'",
+                &allowed_exes,
+            ),
+            OrchestratorCommandCheck::Allowed
+        );
+        assert_eq!(
+            check_orchestrator_tau_command_line(
+                "tau report --title 'Board timeout' --observed 'Exited 1' --peer alpha",
+                &allowed_exes,
+            ),
+            OrchestratorCommandCheck::Allowed
+        );
+        assert_eq!(
+            check_orchestrator_tau_command_line(
+                "tau report --title 'Board timeout' --observed 'Exited 1' --github",
+                &allowed_exes,
+            ),
+            OrchestratorCommandCheck::Allowed
+        );
+
+        // Public GitHub confirmation is ALWAYS blocked in orchestrator mode (any flag ordering/form)
+        for blocked in [
+            "tau report --title 'Bug' --observed 'Proof' --github --confirm",
+            "tau report --confirm --github --title 'Bug' --observed 'Proof'",
+            "tau report --github --confirm=true --title 'Bug' --observed 'Proof'",
+            "/opt/bin/tau report --github --confirm --title 'Bug' --observed 'Proof'",
+        ] {
+            assert_eq!(
+                check_orchestrator_tau_command_line(blocked, &allowed_exes),
+                OrchestratorCommandCheck::DisallowedTauSubcommand("report --confirm".to_string()),
+                "MUST block public report --confirm in orchestrator mode: {blocked}"
+            );
+        }
+
+        // Denial reason explains the owner-only boundary clearly
+        let reason = describe_orchestrator_denial_reason(
+            "main",
+            "run_command",
+            "execute",
+            "tau report",
+            &serde_json::json!({
+                "CommandLine": "tau report --title 'Bug' --observed 'Proof' --github --confirm"
+            }),
+            &allowed_exes,
+        );
+        assert!(
+            reason.contains("owner-only") && reason.contains("--confirm"),
+            "unexpected report --confirm denial reason: {reason}"
+        );
+
+        // Static orchestrator allow_rules MUST omit `tau report*` (just like `board`) and include deny rules
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let raw = format!(
+            r#"
+[hub]
+name = "test-hub"
+state_db = "{}"
+[security]
+allowed_telegram_user_ids = [123456789]
+[backends.agy]
+kind = "acp"
+command = "/usr/local/bin/agy"
+args = ["acp"]
+[profiles.main]
+enabled = true
+workspace = "{}"
+primary_backend = "agy"
+[profiles.main.permissions]
+mode = "orchestrator"
+"#,
+            tmp.path().join("tau.sqlite").display(),
+            ws.display()
+        );
+        let cfg = ResolvedConfig::from_raw(toml::from_str(&raw).unwrap()).unwrap();
+        let plan = resolve_managed_plan(
+            &cfg,
+            "main",
+            &cfg.raw.profiles["main"],
+            "agy",
+            &cfg.raw.backends["agy"],
+            Some(tmp.path()),
+            Some(Path::new("/opt/bin/tau")),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            !plan
+                .allow_rules
+                .iter()
+                .any(|r| r.contains("tau report") || r.contains("/opt/bin/tau report")),
+            "static allow_rules must omit `tau report*` so --confirm is checked at runtime: {:?}",
+            plan.allow_rules
+        );
+        assert!(
+            plan.deny_rules
+                .iter()
+                .any(|r| r == "command(tau report --confirm)"),
+            "static deny_rules should block `tau report --confirm`: {:?}",
+            plan.deny_rules
         );
     }
 }

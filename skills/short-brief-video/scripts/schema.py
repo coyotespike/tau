@@ -11,6 +11,8 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .themes import STYLE_PRESETS
 
+DEFAULT_VOICE = "en-US-AvaMultilingualNeural"
+
 StylePresetName = Literal[
     "kinetic_word_pop",
     "before_shock_doc",
@@ -24,11 +26,20 @@ StylePresetName = Literal[
 # ---------------------------------------------------------------------------
 # Block-specific structured data models (5 composable building blocks)
 # ---------------------------------------------------------------------------
+class HookTile(BaseModel):
+    title: str = Field(..., min_length=1, max_length=32)
+    subtitle: str = Field(default="", max_length=40)
+    icon: str = "spark"
+    accent: str | None = None
+
+
 class HookData(BaseModel):
     hero_stat: str | None = Field(default=None, max_length=24)
     headline: str = Field(..., min_length=1, max_length=96)
     subhead: str | None = Field(default=None, max_length=120)
     chips: list[str] = Field(default_factory=list, max_length=4)
+    tiles: list[HookTile] = Field(default_factory=list, max_length=4)
+    cta_pill: str | None = Field(default=None, max_length=48)
     icon: str | None = None
 
 
@@ -36,7 +47,9 @@ class CardItem(BaseModel):
     title: str = Field(..., min_length=1, max_length=64)
     subtitle: str = Field(default="", max_length=110)
     icon: str = "spark"
+    accent: str | None = None
     badge: str | None = Field(default=None, max_length=20)
+    badge_accent: str | None = None
     trigger_word: str | None = None
 
 
@@ -179,6 +192,19 @@ class StyleConfig(BaseModel):
     pace: Literal["calm", "normal", "brisk"] = "normal"
     music: bool = True
     opener_move: Literal["number", "question", "photo", "quote", "verb"] = "number"
+    voice: str = Field(default=DEFAULT_VOICE, min_length=1, max_length=256)
+
+    @field_validator("voice", mode="before")
+    @classmethod
+    def default_voice_if_blank(cls, v: Any) -> str:
+        if v is None:
+            return DEFAULT_VOICE
+        s = str(v).strip()
+        if not s:
+            return DEFAULT_VOICE
+        if s.startswith("clone:") and not s[len("clone:"):].strip():
+            raise ValueError("clone: voice must specify a voice name or path to a reference audio file")
+        return s
 
     @model_validator(mode="before")
     @classmethod

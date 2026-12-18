@@ -62,8 +62,8 @@ STYLE_PRESETS = [
 TEMPLATES = ("project_spark", "victory_clip", "report_digest", "release")
 PRESETS_BY_TEMPLATE = {
     "project_spark": ["before_shock_doc", "contrast_flip", "blueprint_checklist", "kinetic_word_pop"],
-    "report_digest": ["editorial_brief", "kinetic_word_pop", "contrast_flip"],
-    "release": ["editorial_brief", "kinetic_word_pop", "contrast_flip"],
+    "report_digest": ["kinetic_word_pop", "contrast_flip", "editorial_brief"],
+    "release": ["kinetic_word_pop", "contrast_flip"],
     "victory_clip": ["victory_wipe"],
 }
 PRESET_STYLE_DEFAULTS = {
@@ -277,15 +277,19 @@ def suggest_variety(state: dict[str, Any], template: str = "report_digest") -> d
     style_preset = _pick_non_repeating(preset_candidates, recent_presets)
     preset_theme, preset_accent, preset_pace = PRESET_STYLE_DEFAULTS[style_preset]
 
-    # 3. Theme: preset's natural theme, flipped only if same theme ran twice in a row (non-victory)
-    if template != "victory_clip" and len(recent_themes) >= 2 and recent_themes[-1] == recent_themes[-2] == preset_theme:
+    # 3. Theme: preset's natural theme; pin release & victory_clip to high-craft dark_glass
+    if template in ("victory_clip", "release"):
+        theme = "dark_glass"
+    elif len(recent_themes) >= 2 and recent_themes[-1] == recent_themes[-2] == preset_theme:
         theme = "dark_glass" if preset_theme == "warm_paper" else "warm_paper"
     else:
         theme = preset_theme
 
-    # 4. Music flag (~25% quiet / music-free clips):
-    # If the last 3 clips all had music=True, suggest music=False; otherwise music=True
-    if len(recent_music) >= 3 and all(recent_music[-3:]):
+    # 4. Music flag: release & victory_clip always default to music=True;
+    # other templates rotate ~25% quiet / music-free clips after 3 music-on clips in a row.
+    if template in ("release", "victory_clip"):
+        music = True
+    elif len(recent_music) >= 3 and all(recent_music[-3:]):
         music = False
     else:
         music = True

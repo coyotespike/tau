@@ -12,11 +12,13 @@ import numpy as np
 import pytest
 from pydantic import ValidationError
 
-from scripts.audio import SAMPLE_RATE, trim_dead_air
+from scripts.audio import SAMPLE_RATE, VOICE, _cache_key, synth_ambient_bed, synth_scene_cached, synth_tactile_sfx, trim_dead_air
 from scripts.render_short import TELEGRAM_CAPTION_MAX_CHARS, build_capped_caption
 from scripts.schema import (
     CAPTION_MAX_CHARS,
     CONSUME_OPT_OUT_FOOTER,
+    DEFAULT_VOICE,
+    SceneSpec,
     Storyboard,
     classify_category_type,
     generate_telegram_caption,
@@ -621,3 +623,497 @@ def test_trim_dead_air_compresses_long_sentence_gaps_and_syncs_words():
     w2_s1 = int(new_words[1]["end"] * sr)
     rms_w2 = float(np.sqrt(np.mean(trimmed[w2_s0:w2_s1] ** 2)))
     assert rms_w2 > 0.10
+
+
+def test_release_pins_dark_glass_with_music_and_flagship_digest_starts_dark(tmp_path: Path):
+    st = load_state(tmp_path / "release_state.json")
+
+    # Flagship report_digest defaults first to high-craft dark_glass + music
+    first_digest = suggest_variety(st, template="report_digest")
+    assert first_digest["style_preset"] == "kinetic_word_pop"
+    assert first_digest["theme"] == "dark_glass"
+    assert first_digest["music"] is True
+
+    # Release Reels ALWAYS stay on dark_glass (kinetic_word_pop / contrast_flip) + music=True
+    rel_presets = []
+    for i in range(6):
+        sug = suggest_variety(st, template="release")
+        assert sug["style_preset"] in ("kinetic_word_pop", "contrast_flip")
+        assert sug["theme"] == "dark_glass"
+        assert sug["music"] is True
+        rel_presets.append(sug["style_preset"])
+        record_sent(
+            st,
+            short_id=f"rel-{i}",
+            template="release",
+            category="release",
+            style_preset=sug["style_preset"],
+            opener_move=sug["opener_move"],
+            theme=sug["theme"],
+            accent=sug["accent"],
+            music=sug["music"],
+            sent_at=f"2026-12-{i + 1:02d}T10:00:00-06:00",
+        )
+    assert set(rel_presets) == {"kinetic_word_pop", "contrast_flip"}
+    for a, b in zip(rel_presets, rel_presets[1:]):
+        assert a != b
+
+
+def test_hook_tiles_per_card_accents_and_dark_synth_reveal_chimes():
+    sb = Storyboard.model_validate({
+        "schema_version": 1,
+        "title": "Tau v0.6.1 Dark Glass Showcase",
+        "template": "release",
+        "category": "release",
+        "style_preset": "kinetic_word_pop",
+        "scenes": [
+            {
+                "id": "hook",
+                "block": "hook",
+                "tts": "Four upgrades just landed.",
+                "data": {
+                    "headline": "TAU v0.6.1\n4 BIG UPGRADES",
+                    "tiles": [
+                        {"title": "Chat", "subtitle": "CRASH-PROOF", "icon": "shield", "accent": "cyan"},
+                        {"title": "Workers", "subtitle": "ONE PING", "icon": "ping", "accent": "amber"},
+                        {"title": "Autopilot", "subtitle": "$0 IDLE", "icon": "bolt", "accent": "violet"},
+                        {"title": "Reels", "subtitle": "15S LOCAL", "icon": "reel", "accent": "emerald"},
+                    ],
+                    "cta_pill": "LIVE ON YOUR MACBOOK  →",
+                },
+            },
+            {
+                "id": "cards",
+                "block": "card_stack",
+                "tts": "Crash-proof replies and gentle steering.",
+                "data": {
+                    "headline": "BUILT FOR\nCALMER CHAT",
+                    "cards": [
+                        {
+                            "title": "Crash-Proof Outbox",
+                            "subtitle": "Never drops a reply mid-stream",
+                            "icon": "shield",
+                            "accent": "cyan",
+                            "badge": "SAFE",
+                            "badge_accent": "emerald",
+                            "trigger_word": "replies",
+                        },
+                        {
+                            "title": "Gentle Steering",
+                            "subtitle": "Course-correct live without restarting",
+                            "icon": "steer",
+                            "accent": "violet",
+                            "badge": "LIVE",
+                            "trigger_word": "steering",
+                        },
+                    ],
+                },
+            },
+        ],
+    })
+    assert sb.style.theme == "dark_glass"
+    assert sb.style.music is True
+    assert len(sb.scenes[0].parsed().tiles) == 4
+    assert sb.scenes[1].parsed().cards[0].accent == "cyan"
+    assert sb.scenes[1].parsed().cards[1].accent == "violet"
+
+    # Dark synth bed + reveal chimes synthesize cleanly & respect pre-CTA ducking
+    preset = THEME_STYLE_PRESETS["kinetic_word_pop"]
+    bed = synth_ambient_bed(6.0, [2.0], theme_name="dark_glass", duck_after=4.5, preset=preset)
+    assert bed.shape == (6 * SAMPLE_RATE, 2)
+    assert float(np.sqrt(np.mean(bed[int(1.0 * SAMPLE_RATE):int(3.0 * SAMPLE_RATE)] ** 2))) > 0.01
+    # After duck_after (4.5s), music bed is silent
+    assert float(np.max(np.abs(bed[int(4.6 * SAMPLE_RATE):]))) < 1e-5
+
+    sfx = synth_tactile_sfx(
+        6.0,
+        transition_times=[2.0],
+        preset=preset,
+        duck_after=4.5,
+        reveal_times=[(0.5, 0), (1.2, 1), (4.8, 2)],
+    )
+    assert sfx.shape == (6 * SAMPLE_RATE, 2)
+    # Reveal chime at 0.5s is audible; reveal chime after duck_after (4.8s) is suppressed
+    assert float(np.max(np.abs(sfx[int(0.5 * SAMPLE_RATE):int(0.62 * SAMPLE_RATE)]))) > 0.01
+    assert float(np.max(np.abs(sfx[int(4.8 * SAMPLE_RATE):]))) < 1e-5
+
+
+def test_default_voice_ava_multilingual_and_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import asyncio
+
+    assert DEFAULT_VOICE == "en-US-AvaMultilingualNeural"
+    assert VOICE == "en-US-AvaMultilingualNeural"
+
+    base_scene = [
+        {
+            "id": "h1",
+            "block": "hook",
+            "tts": "Four upgrades just landed.",
+            "data": {"headline": "4 Upgrades"},
+        }
+    ]
+    sb_default = Storyboard.model_validate({
+        "schema_version": 1,
+        "title": "Default Voice Check",
+        "style_preset": "kinetic_word_pop",
+        "scenes": base_scene,
+    })
+    assert sb_default.style.voice == "en-US-AvaMultilingualNeural"
+
+    sb_blank = Storyboard.model_validate({
+        "schema_version": 1,
+        "title": "Blank Voice Fallback",
+        "style": {"voice": "   "},
+        "scenes": base_scene,
+    })
+    assert sb_blank.style.voice == "en-US-AvaMultilingualNeural"
+
+    sb_override = Storyboard.model_validate({
+        "schema_version": 1,
+        "title": "Override Voice Check",
+        "style": {"voice": "en-US-AndrewNeural"},
+        "scenes": base_scene,
+    })
+    assert sb_override.style.voice == "en-US-AndrewNeural"
+
+    # Voice is part of the TTS cache key so switching defaults invalidates stale cache entries
+    assert _cache_key("edge_tts", DEFAULT_VOICE, "+12%", "Hello") != _cache_key(
+        "edge_tts", "en-US-AndrewNeural", "+12%", "Hello"
+    )
+
+    seen_voices: list[str] = []
+
+    async def fake_synth_edge(text: str, rate: str, wav_path: Path, voice: str = VOICE, timeout_s: float = 20.0):
+        seen_voices.append(voice)
+        wav_path.write_bytes(b"RIFF0000WAVE")
+        return ([{"text": "Hello", "start": 0.0, "end": 0.4}], 0.5)
+
+    monkeypatch.setattr("scripts.audio._synth_edge_tts", fake_synth_edge)
+    sc = SceneSpec.model_validate(base_scene[0])
+
+    res_def = asyncio.run(synth_scene_cached(1, sc, "normal", tmp_path))
+    assert res_def["engine"] == "edge_tts:en-US-AvaMultilingualNeural"
+    assert seen_voices[-1] == "en-US-AvaMultilingualNeural"
+
+    res_ov = asyncio.run(synth_scene_cached(1, sc, "normal", tmp_path, voice="en-US-BrianMultilingualNeural"))
+    assert res_ov["engine"] == "edge_tts:en-US-BrianMultilingualNeural"
+    assert seen_voices[-1] == "en-US-BrianMultilingualNeural"
+
+
+def test_clone_voice_resolution_schema_and_cache_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from scripts.clone_tts import (
+        MAX_WHISPER_RETRIES,
+        compute_ref_fingerprint,
+        is_clone_voice,
+        resolve_clone_python,
+        resolve_clone_voice,
+    )
+
+    assert MAX_WHISPER_RETRIES == 2
+    assert is_clone_voice("clone:narrator")
+    assert is_clone_voice("clone:/tmp/voice.wav")
+    assert not is_clone_voice(DEFAULT_VOICE)
+
+    # 1. Schema accepts long clone paths and rejects bare `clone:`
+    long_path = "clone:" + "/a/very/long/portable/voices/directory/structure/speaker_alpha/ref.wav"
+    assert len(long_path) > 64
+    sb = Storyboard.model_validate({
+        "schema_version": 1,
+        "title": "Clone Voice Schema Check",
+        "style": {"voice": long_path},
+        "scenes": [{"id": "h1", "block": "hook", "tts": "Hello.", "data": {"headline": "Hi"}}],
+    })
+    assert sb.style.voice == long_path
+
+    with pytest.raises(ValidationError):
+        Storyboard.model_validate({
+            "schema_version": 1,
+            "title": "Empty Clone Voice",
+            "style": {"voice": "clone:   "},
+            "scenes": [{"id": "h1", "block": "hook", "tts": "Hello.", "data": {"headline": "Hi"}}],
+        })
+
+    # 2. Named voice resolution via TAU_SHORTS_VOICES_DIR (<dir>/<name>/ref.wav + <dir>/<name>.wav)
+    voices_dir = tmp_path / "voices"
+    v_alpha_dir = voices_dir / "alpha"
+    v_alpha_dir.mkdir(parents=True)
+    alpha_wav = v_alpha_dir / "ref.wav"
+    alpha_txt = v_alpha_dir / "ref.txt"
+    alpha_wav.write_bytes(b"RIFF-ALPHA-V1")
+    alpha_txt.write_text("Reference transcript for alpha.", encoding="utf-8")
+
+    beta_wav = voices_dir / "beta.wav"
+    beta_wav.write_bytes(b"RIFF-BETA-V1")
+
+    monkeypatch.delenv("TAU_SHORTS_VOICES_DIR", raising=False)
+    with pytest.raises(RuntimeError, match="TAU_SHORTS_VOICES_DIR"):
+        resolve_clone_voice("clone:alpha")
+
+    monkeypatch.setenv("TAU_SHORTS_VOICES_DIR", str(voices_dir))
+    lbl_a, wav_a, txt_a = resolve_clone_voice("clone:alpha")
+    assert lbl_a == "alpha"
+    assert wav_a == alpha_wav.resolve()
+    assert txt_a == "Reference transcript for alpha."
+
+    lbl_b, wav_b, txt_b = resolve_clone_voice("clone:beta")
+    assert lbl_b == "beta"
+    assert wav_b == beta_wav.resolve()
+    assert txt_b is None
+
+    # 3. Direct file path resolution works even without TAU_SHORTS_VOICES_DIR
+    monkeypatch.delenv("TAU_SHORTS_VOICES_DIR", raising=False)
+    lbl_p, wav_p, txt_p = resolve_clone_voice(f"clone:{alpha_wav}")
+    assert lbl_p == "alpha"
+    assert wav_p == alpha_wav.resolve()
+    assert txt_p == "Reference transcript for alpha."
+
+    # 4. Path traversal in bare voice name is rejected
+    with pytest.raises((ValueError, FileNotFoundError)):
+        resolve_clone_voice("clone:../escape", voices_dir=voices_dir)
+
+    # 5. Cache isolation: different voices, edge-tts vs clone, and ref updates produce distinct keys
+    fp_a1 = compute_ref_fingerprint(alpha_wav, txt_a)
+    fp_b = compute_ref_fingerprint(beta_wav, txt_b)
+    assert fp_a1 != fp_b
+    k_edge = _cache_key("edge_tts", DEFAULT_VOICE, "+12%", "Hello world.")
+    k_a1 = _cache_key("clone_tts", f"alpha:{fp_a1}", "normal", "Hello world.")
+    k_b = _cache_key("clone_tts", f"beta:{fp_b}", "normal", "Hello world.")
+    assert len({k_edge, k_a1, k_b}) == 3
+
+    alpha_wav.write_bytes(b"RIFF-ALPHA-V2")
+    fp_a2 = compute_ref_fingerprint(alpha_wav, txt_a)
+    assert fp_a2 != fp_a1
+    assert _cache_key("clone_tts", f"alpha:{fp_a2}", "normal", "Hello world.") != k_a1
+
+    # 6. TAU_SHORTS_CLONE_PYTHON validation
+    monkeypatch.setenv("TAU_SHORTS_CLONE_PYTHON", str(tmp_path / "missing-python"))
+    with pytest.raises(FileNotFoundError, match="TAU_SHORTS_CLONE_PYTHON"):
+        resolve_clone_python()
+
+
+def test_clone_tts_mocked_pipeline_caching_and_retry_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import asyncio
+    import wave
+
+    from scripts.audio import build_master_audio
+    from scripts.clone_tts import synth_clone_line
+
+    # 1. Verify Whisper retry cap (max_retries capped at 2 -> at most 3 attempts total)
+    tts_calls = 0
+    stt_calls = 0
+
+    class FakeTTS:
+        def generate(self, **_kwargs):
+            nonlocal tts_calls
+            tts_calls += 1
+            t = np.arange(int(0.8 * 24000), dtype=np.float32) / 24000.0
+            audio = (0.2 * np.sin(2 * np.pi * 220.0 * t)).astype(np.float32)
+            yield SimpleNamespace(audio=audio, sample_rate=24000, token_count=20)
+
+    class FakeSTTBad:
+        def generate(self, _wav_path, *, language="en", word_timestamps=False):
+            nonlocal stt_calls
+            stt_calls += 1
+            assert word_timestamps is True
+            return SimpleNamespace(
+                text="completely wrong transcript",
+                segments=[{
+                    "words": [
+                        {"word": "completely", "start": 0.05, "end": 0.30},
+                        {"word": "wrong", "start": 0.35, "end": 0.65},
+                    ]
+                }],
+            )
+
+    ref_wav = tmp_path / "voices" / "narrator" / "ref.wav"
+    ref_wav.parent.mkdir(parents=True)
+    ref_wav.write_bytes(b"RIFF0000WAVE")
+    (ref_wav.parent / "ref.txt").write_text("Sample narrator clip.", encoding="utf-8")
+
+    out_wav = tmp_path / "capped.wav"
+    cap_res = synth_clone_line(
+        tts=FakeTTS(),
+        stt=FakeSTTBad(),
+        text="Verify retry cap behavior.",
+        ref_wav=ref_wav,
+        ref_text="Sample narrator clip.",
+        out_wav=out_wav,
+        max_retries=99,  # MUST be capped at MAX_WHISPER_RETRIES (2 -> 3 attempts)
+    )
+    assert tts_calls == 3
+    assert stt_calls == 3
+    assert cap_res["attempts"] == 3
+    assert out_wav.is_file()
+    assert len(cap_res["words"]) == 2
+
+    # 2. Verify full build_master_audio batching + trim_dead_air + -14 LUFS + SHA-256 cache reuse
+    batch_invocations: list[list[str]] = []
+
+    def fake_clone_batch(ref_wav_p, ref_text_p, items, sample_rate=SAMPLE_RATE, max_retries=2, clone_python=None):
+        batch_invocations.append([it["id"] for it in items])
+        assert ref_wav_p == ref_wav.resolve()
+        assert ref_text_p == "Sample narrator clip."
+        assert max_retries == 2
+        out = []
+        for it in items:
+            # Write valid 48kHz mono PCM WAV with 0.25s lead silence + tone + 0.40s gap + tone
+            t_seg = np.arange(int(0.25 * sample_rate), dtype=np.float32) / sample_rate
+            tone = (0.25 * np.sin(2 * np.pi * 330.0 * t_seg)).astype(np.float32)
+            samples = np.concatenate([
+                np.zeros(int(0.25 * sample_rate), dtype=np.float32),
+                tone,
+                np.zeros(int(0.40 * sample_rate), dtype=np.float32),
+                tone,
+            ])
+            pcm = (np.clip(samples, -0.99, 0.99) * 32767.0).astype(np.int16)
+            wav_dst = Path(it["out_wav"])
+            wav_dst.parent.mkdir(parents=True, exist_ok=True)
+            with wave.open(str(wav_dst), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sample_rate)
+                wf.writeframes(pcm.tobytes())
+            out.append({
+                "id": it["id"],
+                "wav_path": str(wav_dst),
+                "speech_dur": round(len(samples) / float(sample_rate), 4),
+                "words": [
+                    {"text": "Alpha.", "start": 0.25, "end": 0.50},
+                    {"text": "Beta.", "start": 0.90, "end": 1.15},
+                ],
+                "asr_text": "Alpha. Beta.",
+                "similarity": 1.0,
+                "attempts": 1,
+            })
+        return out
+
+    monkeypatch.setenv("TAU_SHORTS_VOICES_DIR", str(tmp_path / "voices"))
+    monkeypatch.setattr("scripts.audio._run_clone_tts_batch", fake_clone_batch)
+
+    sb = Storyboard.model_validate({
+        "schema_version": 1,
+        "title": "Clone Audio Pipeline Test",
+        "style_preset": "kinetic_word_pop",
+        "style": {"voice": "clone:narrator", "music": True},
+        "scenes": [
+            {"id": "s1", "block": "hook", "tts": "Alpha. Beta.", "data": {"headline": "Scene 1"}},
+            {"id": "s2", "block": "action_close", "tts": "Gamma. Delta.", "data": {"headline": "Done", "cta_text": "Ship it"}},
+        ],
+    })
+    cache_dir = tmp_path / "cache"
+    tl1 = asyncio.run(build_master_audio(sb, work_dir=tmp_path / "w1", cache_dir=cache_dir))
+    assert batch_invocations == [["s1", "s2"]], "uncached scenes should batch into ONE MLX helper call"
+    assert tl1["engines"] == ["clone_tts:narrator"]
+    assert tl1["cache_hits"] == 0
+    assert tl1["total_voiced_scenes"] == 2
+    assert Path(tl1["master_audio"]).is_file()
+    # Dead air inside each scene was tightened by trim_dead_air (1.15s -> < 0.80s)
+    assert tl1["scenes"][0]["speech_dur"] < 0.85
+
+    # Second run with same storyboard + cache_dir -> 100% cache hit, ZERO helper calls
+    tl2 = asyncio.run(build_master_audio(sb, work_dir=tmp_path / "w2", cache_dir=cache_dir))
+    assert len(batch_invocations) == 1
+    assert tl2["cache_hits"] == 2
+    assert tl2["engines"] == ["clone_tts:narrator"]
+
+
+def test_short_brief_video_security_nits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import asyncio
+    import importlib.util
+    import subprocess
+    import wave
+
+    from scripts.audio import _synth_macos_say, build_master_audio
+    from scripts.clone_tts import SETUP_GUIDANCE, resolve_clone_python, resolve_clone_voice
+
+    # 1. macOS `say` passes `--` before text so leading `-f /etc/passwd` is treated as literal speech
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        seen_cmds.append(list(cmd))
+        if cmd[0] == "say":
+            out_idx = cmd.index("-o") + 1
+            Path(cmd[out_idx]).write_bytes(b"FORM" + b"\x00" * 200)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[0] == "ffmpeg":
+            dst = Path(cmd[-1])
+            with wave.open(str(dst), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(SAMPLE_RATE)
+                wf.writeframes(b"\x00\x00" * int(SAMPLE_RATE * 0.5))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[0] == "ffprobe":
+            return subprocess.CompletedProcess(cmd, 0, stdout="0.5\n", stderr="")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr("scripts.audio.subprocess.run", fake_run)
+    _synth_macos_say("-f /etc/passwd", "normal", tmp_path / "say.wav")
+    say_cmd = next(c for c in seen_cmds if c[0] == "say")
+    assert say_cmd[-2:] == ["--", "-f /etc/passwd"]
+
+    # 2. `clone:<name>` is NOT shadowed by a same-named file/dir in CWD
+    voices_dir = tmp_path / "voices"
+    (voices_dir / "alpha").mkdir(parents=True)
+    real_wav = voices_dir / "alpha" / "ref.wav"
+    real_wav.write_bytes(b"RIFF-REAL")
+    cwd_dir = tmp_path / "cwd"
+    cwd_dir.mkdir()
+    (cwd_dir / "alpha").write_text("decoy in cwd", encoding="utf-8")
+    monkeypatch.chdir(cwd_dir)
+    monkeypatch.setenv("TAU_SHORTS_VOICES_DIR", str(voices_dir))
+    lbl, resolved_wav, _txt = resolve_clone_voice("clone:alpha")
+    assert lbl == "alpha"
+    assert resolved_wav == real_wav.resolve()
+
+    # 3. Direct-path `clone:/abs/path/ref.wav` emits ONLY sanitized `clone:<label>` in metadata/timeline
+    def fake_batch(_ref_wav, _ref_text, items, sample_rate=SAMPLE_RATE, max_retries=2, clone_python=None):
+        out = []
+        for it in items:
+            dst = Path(it["out_wav"])
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            with wave.open(str(dst), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sample_rate)
+                wf.writeframes(b"\x00\x00" * int(sample_rate * 0.4))
+            out.append({
+                "id": it["id"],
+                "wav_path": str(dst),
+                "speech_dur": 0.4,
+                "words": [{"text": "Hello", "start": 0.05, "end": 0.3}],
+                "asr_text": "Hello",
+                "similarity": 1.0,
+                "attempts": 1,
+            })
+        return out
+
+    monkeypatch.setattr("scripts.audio._run_clone_tts_batch", fake_batch)
+    monkeypatch.undo()  # restore subprocess.run for ffmpeg loudnorm below
+    monkeypatch.setenv("TAU_SHORTS_VOICES_DIR", str(voices_dir))
+    monkeypatch.setattr("scripts.audio._run_clone_tts_batch", fake_batch)
+    sb = Storyboard.model_validate({
+        "schema_version": 1,
+        "title": "Sanitized Voice Metadata Test",
+        "style_preset": "kinetic_word_pop",
+        "style": {"voice": f"clone:{real_wav}", "music": False},
+        "scenes": [{"id": "s1", "block": "hook", "tts": "Hello.", "data": {"headline": "Hi"}}],
+    })
+    cache_dir = tmp_path / "sanitized_cache"
+    tl = asyncio.run(build_master_audio(sb, work_dir=tmp_path / "work_sanitized", cache_dir=cache_dir))
+    assert tl["voice"] == "clone:alpha"
+    assert str(real_wav) not in tl["voice"]
+    meta_files = list(cache_dir.glob("*.json"))
+    assert len(meta_files) == 1
+    meta_blob = meta_files[0].read_text(encoding="utf-8")
+    assert '"voice": "clone:alpha"' in meta_blob
+    assert str(real_wav) not in meta_blob
+
+    # 4. `resolve_clone_python` raises clean RuntimeError(SETUP_GUIDANCE) when mlx_audio is unavailable
+    monkeypatch.delenv("TAU_SHORTS_CLONE_PYTHON", raising=False)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None if name == "mlx_audio" else object())
+    monkeypatch.setattr("scripts.clone_tts._python_has_mlx_audio", lambda _exe: False)
+    with pytest.raises(RuntimeError) as exc_info:
+        resolve_clone_python()
+    assert "TAU_SHORTS_CLONE_PYTHON" in str(exc_info.value)
+    assert SETUP_GUIDANCE in str(exc_info.value)
