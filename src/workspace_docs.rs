@@ -35,6 +35,7 @@ pub const MANAGED_END_MARKER: &str = "<!-- tau:managed:end -->";
 pub const WORKSPACE_DOC_FILENAMES: [&str; 2] = ["GEMINI.md", "CLAUDE.md"];
 pub const STARTER_DOC_HEADER: &str =
     "Follow `AGENTS.md` in this workspace as your canonical operating instructions.";
+const CHANGE_BOUNDARY_HARD_STOPS: &str = "Respect `AGENTS.md` Change Boundary hard stops (ask first before real spend/payment, data/history loss or irreversible actions, weakening security or self-escalation, public/external actions, interrupting active services, overriding deliberate restrictions, or genuinely ambiguous intent).";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -285,10 +286,10 @@ pub fn render_managed_block_for_version(
                 "- **Orchestrator mode (main chat):** Stay fast and non-blocking. Only {mem_scope} and fast `tau` CLI commands are allowlisted here; direct shell/build/code edits are auto-denied."
             ));
             lines.push(format!(
-                "- **Delegate heavy work:** Use `tau delegate --profile {profile_name} --prompt \"...\"` (optional `--verify`, `--done-when`, `--max-nudges`, `--retry-of <job_id>`; workers run in `{worker_mode}` mode) instead of blocking in-process subagents. Steer running jobs via `tau job steer <id> --prompt \"...\"`; inspect via `tau job list|status|logs <id>` or `/jobs`."
+                "- **Delegate heavy work:** Use `tau delegate --profile {profile_name} --prompt \"...\"` (optional `--verify`, `--done-when`, `--max-nudges`, `--retry-of <job_id>`; workers run in `{worker_mode}` mode) instead of blocking in-process subagents. Manage jobs via `tau job list|steer|cancel` (e.g. `tau job steer <id> --prompt \"...\"`) or `/jobs`."
             ));
             lines.push(format!(
-                "- **Persistence & auto-recovery:** When a delegated job fails, times out, returns empty, hits a loop, or stalls on a soft obstacle, do NOT ask the user whether to retry — diagnose from the excerpt/logs and immediately re-delegate with a distinct approach, tighter scope, `--verify`, or alternate `--backend` using `--retry-of <job_id>` (up to {max_orch_retries} retries). If a worker reports a CAPTCHA/anti-bot/browser gate or `[ESCALATE_SOLVEIT: ...]`, immediately re-delegate via `tau solveit --profile {profile_name} --task \"...\" --retry-of <job_id>` (Sonnet + CDP browser) instead of stopping or asking the user. Hard-stop boundaries (ask the user ONLY for): (1) real spend/payment, (2) destructive/irreversible actions outside scope, or (3) genuinely ambiguous user intent."
+                "- **Persistence & auto-recovery:** When a delegated job fails, times out, returns empty, hits a loop, or stalls on a soft obstacle, do NOT ask the user whether to retry — diagnose from the excerpt/logs and immediately re-delegate with a distinct approach, tighter scope, `--verify`, or alternate `--backend` (only if not user-pinned) using `--retry-of <job_id>` (up to {max_orch_retries} retries). If a worker reports a CAPTCHA/anti-bot/browser gate or `[ESCALATE_SOLVEIT: ...]`, immediately re-delegate via `tau solveit --profile {profile_name} --task \"...\" --retry-of <job_id>` (Sonnet + CDP browser) instead of stopping or asking the user. {CHANGE_BOUNDARY_HARD_STOPS}"
             ));
             lines.push(
                 "- **Allowlisted `tau` commands:** `delegate`, `job`, `status`, `search`, `memory`, `board`, `usage`, `peer`, `kv`, `insights`, `review`, `doctor`, `send`, `send-media`, `skills`, `solveit`. If a terminal sandbox blocks `~/.config/tau` or localhost HTTP, run allowlisted `tau` commands with `BypassSandbox=true` (auto-approved in orchestrator mode)."
@@ -300,27 +301,26 @@ pub fn render_managed_block_for_version(
                 "- **Locked mode:** Sandboxed, restricted execution; destructive shell, network, and credential paths are denied."
                     .to_string(),
             );
-            lines.push(
-                "- **Persistence:** Persist through soft obstacles within sandboxed permissions, verify outcomes objectively before reporting done, and stop early only for spend/destructive/ambiguous hard stops or exhausted approaches."
-                    .to_string(),
-            );
+            lines.push(format!(
+                "- **Persistence:** Persist through soft obstacles within sandboxed permissions, verify outcomes objectively before reporting done, and stop when approaches are exhausted. {CHANGE_BOUNDARY_HARD_STOPS}"
+            ));
         }
         Some(AgyPermissionMode::Trusted) => {
             let max_orch_retries = profile.persistence.effective_max_orchestrator_retries();
             lines.push(format!(
-                "- **Trusted mode:** Full execution permissions enabled for this profile. Offload long-running work with `tau delegate --profile {profile_name} --prompt \"...\"` and redirect active jobs via `tau job steer <id> --prompt \"...\"`."
+                "- **Trusted mode:** Full execution permissions enabled for this profile. Offload long-running work with `tau delegate --profile {profile_name} --prompt \"...\"` and manage jobs via `tau job list|steer|cancel` (e.g. `tau job steer <id> --prompt \"...\"`)."
             ));
             lines.push(format!(
-                "- **Persistence:** Persist through soft obstacles with a distinct approach and objective verification before reporting done; if a delegated job fails, times out, returns empty, or stalls, immediately re-delegate with `--retry-of <job_id>` (up to {max_orch_retries} retries) instead of asking whether to retry. Ask the user ONLY for (1) real spend/payment, (2) destructive/irreversible actions outside scope, or (3) genuinely ambiguous intent."
+                "- **Persistence:** Persist through soft obstacles with a distinct approach and objective verification before reporting done; if a delegated job fails, times out, returns empty, or stalls, immediately re-delegate with `--retry-of <job_id>` (up to {max_orch_retries} retries; alternate `--backend` only if not user-pinned) instead of asking whether to retry. {CHANGE_BOUNDARY_HARD_STOPS}"
             ));
         }
         Some(AgyPermissionMode::Managed) | None => {
             let max_orch_retries = profile.persistence.effective_max_orchestrator_retries();
             lines.push(format!(
-                "- **Managed mode:** Sandboxed execution with approval prompts for non-allowlisted actions. Offload multi-step work via `tau delegate --profile {profile_name} --prompt \"...\"` and steer with `tau job steer <id> --prompt \"...\"`."
+                "- **Managed mode:** Sandboxed execution with approval prompts for non-allowlisted actions. Offload multi-step work via `tau delegate --profile {profile_name} --prompt \"...\"` and manage jobs via `tau job list|steer|cancel` (e.g. `tau job steer <id> --prompt \"...\"`)."
             ));
             lines.push(format!(
-                "- **Persistence:** Persist through soft obstacles with a distinct approach and objective verification before reporting done; if a delegated job fails, times out, returns empty, or stalls, immediately re-delegate with `--retry-of <job_id>` (up to {max_orch_retries} retries) instead of asking whether to retry. Ask the user ONLY for (1) real spend/payment, (2) destructive/irreversible actions outside scope, or (3) genuinely ambiguous intent."
+                "- **Persistence:** Persist through soft obstacles with a distinct approach and objective verification before reporting done; if a delegated job fails, times out, returns empty, or stalls, immediately re-delegate with `--retry-of <job_id>` (up to {max_orch_retries} retries; alternate `--backend` only if not user-pinned) instead of asking whether to retry. {CHANGE_BOUNDARY_HARD_STOPS}"
             ));
         }
     }
@@ -1300,6 +1300,36 @@ mode = "locked"
             render_managed_block(&locked_cfg, "main", &locked_cfg.raw.profiles["main"]);
         assert!(locked_block.contains("Locked mode:"));
         assert!(locked_block.contains("**Persistence:**"));
+
+        // Verify alignment with AGENTS.md Change Boundary, user-pinned backend guard, and real `tau job` subcommands
+        assert!(orch_block.contains("tau job list|steer|cancel"));
+        assert!(!orch_block.contains("tau job list|status|logs"));
+        assert!(orch_block.contains("alternate `--backend` (only if not user-pinned)"));
+        assert!(trusted_block.contains("tau job list|steer|cancel"));
+        assert!(trusted_block.contains("only if not user-pinned"));
+        assert!(managed_block.contains("tau job list|steer|cancel"));
+        assert!(managed_block.contains("only if not user-pinned"));
+
+        for (label, block) in [
+            ("orchestrator", &orch_block),
+            ("trusted", &trusted_block),
+            ("managed", &managed_block),
+            ("locked", &locked_block),
+        ] {
+            assert!(
+                block.contains("Respect `AGENTS.md` Change Boundary hard stops"),
+                "{label} block must align hard stops with AGENTS.md Change Boundary:\n{block}"
+            );
+            assert!(
+                block.contains("weakening security or self-escalation")
+                    && block.contains("overriding deliberate restrictions"),
+                "{label} block must include security/self-escalation and deliberate-restriction guards:\n{block}"
+            );
+            assert!(
+                !block.contains("ask the user ONLY") && !block.contains("Ask the user ONLY"),
+                "{label} block must not contain contradictory ONLY hard-stop list:\n{block}"
+            );
+        }
     }
 
     #[cfg(unix)]

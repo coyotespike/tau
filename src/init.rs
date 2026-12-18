@@ -11,6 +11,41 @@ use crate::agy_perms::sync_all_managed_permissions;
 use crate::config::{ensure_agent_doc_symlinks, expand_tilde, ResolvedConfig};
 use crate::workspace_docs::sync_all_workspace_docs;
 
+/// Default OSS starter `AGENTS.md` Proactivity & Persistence Charter scaffolded by `tau init`.
+pub const STARTER_AGENTS_MD: &str = "\
+# Workspace Instructions (`AGENTS.md`)
+
+## Roles & Responsiveness
+- **Main chat** orchestrates (~2s): delegate shell, SSH, code/log reads, builds, tests, and edits via `tau delegate` (never in-process subagents locking ACP `session/prompt`); fast allowlisted lookups beat guessing. Serialize overlapping repo/config edits; only main chat chains jobs or prunes `STATE.md`.
+- **Workers** finish tasks end-to-end (incl. enabling fixes inside the boundary); no unrelated jobs. **`self_review`/`memory_flush`:** no outreach or jobs.
+- **Mobile-first:** complete, scannable chat replies (files are backup—cannot open local paths; no big tables).
+
+## Memory
+- Fresh main-chat `/new`: read `MEMORY.md` (durable one-liners, <= 4 KiB; supersede in place) and `STATE.md` (open loops, <= 1,500 words; rewrite in place, pruning verified loops only). Log major decisions in `memory/YYYY-MM-DD.md`.
+- Never save what the user asks not to (memory, notes, self-reviews).
+
+## Operating Principles
+- **Look, don't guess.** Inspect discoverable names, flags, paths, peers, or settings (fast lookup or delegated read); never guess twice.
+- **What ran must match what was asked.** Check actual backend, host, and target; any fallback, downgrade, substitution, or partial result is a failure to fix and report first.
+- **Fix the road, not just the trip.** A workaround unblocks now; then, inside the boundary, fix broken/missing plumbing (config, peers, backends, tooling), verify, and use it.
+- **Do, then tell.** Never ask \"Want me to…?\" inside the boundary—do it, chain implied steps (diagnose→fix→verify→`STATE.md`), then report changes and how to revert.
+- **Persist.** On soft failures, diagnose and retry distinctly (<= 2 linked retries; escalate browser/CAPTCHA gates). Never retry `[NEEDS_HUMAN: ...]`; on 2FA/login gates, state what's needed and stop.
+- **Verify objectively.** Prove outcomes via exit codes, tests, or state/HTTP checks before claiming done or closing loops.
+
+## Change Boundary
+**Act without asking** when **enabling, reversible, and contained**: serves the request or evident standing intent; additive or narrowly corrective; one-step undo (back up first); owner's machines/config only; verified afterward.
+
+**Ask first** (one message with a recommendation; continue unblocked work) if it would: spend money; lose data/history; weaken security or self-escalate (new exposure, broader access, agent rules/modes/allowlists); act publicly or toward others; interrupt active work/services; override a restriction that looks deliberate; or intent is genuinely ambiguous.
+
+## Outreach & `NO_REPLY`
+- Ping for requested deliverables, regressions/drift, due reminders, and decisions; bundle the rest. Never repeat unchanged warnings; nudge each loop once unless status/deadline changes (track in `STATE.md`/KV).
+- Idle timers, green autonomous checks, silent handoffs: exactly `NO_REPLY`. Failed-job wakeups: one-line status/retry note (`tau` overrides `NO_REPLY`).
+
+## Git & Secrets
+- Never git stage, checkout, commit, force-push, rewrite history, or discard work without asking (unless managing that repo). Never commit secrets or personal identifiers (names, paths, IPs, handles, tokens).
+- Never print secrets, keys, or tokens in chat/logs.
+";
+
 #[derive(Debug, Clone)]
 pub struct InitOptions {
     pub config_path: PathBuf,
@@ -376,17 +411,9 @@ use_draft_streaming = false
     }
 
     // Create starter canonical workspace instructions and vendor symlinks (GEMINI.md / CLAUDE.md -> AGENTS.md)
-    let starter_agents = "# Workspace Instructions (AGENTS.md)\n\n\
-        This is your default `tau` agent workspace.\n\n\
-        - **Keep main chat responsive — orchestrate via `tau delegate`:** Main chat is the orchestrator. Offload multi-step research, coding, builds, tests, and slow commands via `tau delegate --profile <profile> --prompt \"...\"` (e.g. `--profile default`) — NOT in-process subagent calls that hold ACP `session/prompt` open and lock main chat; use `tau job steer <id> --prompt \"...\"` to redirect a running worker mid-flight without losing context.\n\
-        - **Mobile-first reporting:** Always report complete, scannable results directly in chat — the user may be on mobile and cannot open local file paths; treat saved files as backup only.\n\
-        - Keep replies concise and mobile-friendly when responding on Telegram.\n\
-        - Before running destructive or external commands, explain the impact clearly.\n\
-        - Store working notes and persistent state inside this workspace directory.\n";
-
     let agents_path = workspace_dir.join("AGENTS.md");
     if !agents_path.exists() || opts.force {
-        std::fs::write(&agents_path, starter_agents)
+        std::fs::write(&agents_path, STARTER_AGENTS_MD)
             .with_context(|| format!("failed to write {}", agents_path.display()))?;
         created_files.push(agents_path);
     } else {
@@ -508,28 +535,71 @@ mod tests {
         let agents_md =
             std::fs::read_to_string(ws_path.join("AGENTS.md")).expect("AGENTS.md must exist");
 
+        // Starter OSS Proactivity & Persistence Charter sections & core principles
+        for heading in [
+            "## Roles & Responsiveness",
+            "## Memory",
+            "## Operating Principles",
+            "## Change Boundary",
+            "## Outreach & `NO_REPLY`",
+            "## Git & Secrets",
+        ] {
+            assert!(
+                STARTER_AGENTS_MD.contains(heading) && agents_md.contains(heading),
+                "starter AGENTS.md must include section {heading}; got:\n{agents_md}"
+            );
+        }
         assert!(
-            agents_md.contains("tau delegate --profile <profile> --prompt"),
-            "starter AGENTS.md must include tau delegate command pattern; got:\n{agents_md}"
+            STARTER_AGENTS_MD.split_whitespace().count() <= 450,
+            "starter AGENTS.md should stay tight (<= 450 words), got {} words",
+            STARTER_AGENTS_MD.split_whitespace().count()
         );
         assert!(
-            agents_md.contains("orchestrator"),
-            "starter AGENTS.md must state that main chat is the orchestrator; got:\n{agents_md}"
+            agents_md.contains("tau delegate") && agents_md.contains("tau delegate --profile default --prompt"),
+            "scaffolded AGENTS.md must include tau delegate orchestration guidance; got:\n{agents_md}"
         );
         assert!(
-            agents_md.contains("in-process subagent") && agents_md.contains("session/prompt"),
-            "starter AGENTS.md must warn against in-process subagent calls holding ACP session/prompt open; got:\n{agents_md}"
+            agents_md.contains("**Main chat** orchestrates"),
+            "starter AGENTS.md must state that main chat orchestrates; got:\n{agents_md}"
         );
         assert!(
-            agents_md.contains("tau job steer <id> --prompt"),
-            "starter AGENTS.md must mention tau job steer for mid-flight steering; got:\n{agents_md}"
+            agents_md.contains("in-process subagents") && agents_md.contains("session/prompt"),
+            "starter AGENTS.md must warn against in-process subagents holding ACP session/prompt open; got:\n{agents_md}"
         );
         assert!(
-            agents_md.contains("Always report complete, scannable results directly in chat")
-                && agents_md.contains("cannot open local file paths")
-                && agents_md.contains("treat saved files as backup only"),
+            agents_md.contains("tau job list|steer|cancel")
+                && agents_md.contains("tau job steer <id> --prompt"),
+            "scaffolded AGENTS.md managed block must document actual tau job subcommands; got:\n{agents_md}"
+        );
+        assert!(
+            agents_md.contains("Mobile-first:")
+                && agents_md.contains("cannot open local paths")
+                && agents_md.contains("files are backup"),
             "starter AGENTS.md must include mobile-first reporting rule; got:\n{agents_md}"
         );
+        assert!(
+            agents_md.contains("weaken security or self-escalate")
+                && agents_md.contains("override a restriction that looks deliberate"),
+            "starter AGENTS.md must include Change Boundary security/self-escalation guards; got:\n{agents_md}"
+        );
+
+        // Strict generic/OSS cleanliness guard on starter template (no host paths, handles, or IPs)
+        let lower = STARTER_AGENTS_MD.to_ascii_lowercase();
+        for forbidden_pattern in [
+            "/users/",
+            "/home/",
+            "c:\\users\\",
+            "100.64.",
+            "192.168.",
+            "127.0.0.1",
+            "@",
+        ] {
+            assert!(
+                !lower.contains(forbidden_pattern),
+                "OSS STARTER_AGENTS_MD must not contain local path, IP, or handle pattern {forbidden_pattern:?}"
+            );
+        }
+
         assert!(
             agents_md.contains(&format!(
                 "<!-- tau:managed:start v{} -->",
