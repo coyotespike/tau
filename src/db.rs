@@ -241,6 +241,47 @@ pub struct PendingRuleProposalRow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StandingIntentRow {
+    pub id: String,
+    pub profile_name: String,
+    pub trigger_terms: String,
+    pub action_note: String,
+    pub max_fires: u32,
+    pub fire_count: u32,
+    pub cooldown_secs: i64,
+    pub last_fired_at: i64,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScheduleRow {
+    pub id: String,
+    pub profile_name: String,
+    pub target: String, // "isolated" | "active_chat"
+    pub cron_expr: String,
+    pub timezone: String,
+    pub prompt: String,
+    pub next_run_at: i64,
+    pub last_run_at: i64,
+    pub missed_count: u32,
+    pub quota_hold_until: i64,
+    pub consecutive_errors: u32,
+    pub last_error_sig: Option<String>,
+    pub incident_acked_until: i64,
+    pub session_bound: bool,
+    pub enabled: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Per-key size cap (16 KiB) for schedule notepad entries stored in `hub_kv` (`kv:sched:<id>:*`).
+pub const SCHEDULE_NOTEPAD_MAX_KEY_BYTES: usize = 16 * 1024;
+/// Total per-schedule size cap (64 KiB) for schedule notepad entries in `hub_kv`.
+pub const SCHEDULE_NOTEPAD_MAX_TOTAL_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OutboundDeliveryRow {
     pub id: String,
     pub profile_name: String,
@@ -2104,6 +2145,484 @@ impl Db {
         })
         .await
     }
+
+    // -----------------------------------------------------------------------
+    // Standing Intents (0-LLM FTS5 prospective memory, schema v10)
+    // -----------------------------------------------------------------------
+
+    pub async fn insert_standing_intent(&self, row: StandingIntentRow) -> Result<()> {
+        self.exec(move |conn| {
+            conn.execute(
+                "INSERT INTO standing_intents
+                 (id, profile_name, trigger_terms, action_note, max_fires, fire_count,
+                  cooldown_secs, last_fired_at, created_at, expires_at, enabled)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(id) DO UPDATE SET
+                   profile_name = excluded.profile_name,
+                   trigger_terms = excluded.trigger_terms,
+                   action_note = excluded.action_note,
+                   max_fires = excluded.max_fires,
+                   cooldown_secs = excluded.cooldown_secs,
+                   expires_at = excluded.expires_at,
+                   enabled = excluded.enabled",
+                params![
+                    row.id,
+                    row.profile_name,
+                    row.trigger_terms,
+                    row.action_note,
+                    row.max_fires as i64,
+                    row.fire_count as i64,
+                    row.cooldown_secs,
+                    row.last_fired_at,
+                    row.created_at,
+                    row.expires_at,
+                    if row.enabled { 1i64 } else { 0i64 },
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn list_standing_intents(
+        &self,
+        profile_name: Option<String>,
+        include_inactive: bool,
+    ) -> Result<Vec<StandingIntentRow>> {
+        let now = unix_now();
+        self.exec(move |conn| {
+            let mut rows = Vec::new();
+            let base = "SELECT id, profile_name, trigger_terms, action_note, max_fires, fire_count,
+                               cooldown_secs, last_fired_at, created_at, expires_at, enabled
+                        FROM standing_intents";
+            let sql = match (&profile_name, include_inactive) {
+                (Some(_), true) => format!(
+                    "{base} WHERE (profile_name = ?1 OR profile_name = '*') ORDER BY created_at DESC"
+                ),
+                (Some(_), false) => format!(
+                    "{base} WHERE (profile_name = ?1 OR profile_name = '*')
+                       AND enabled = 1
+                       AND (expires_at = 0 OR expires_at > ?2)
+                       AND (max_fires = 0 OR fire_count < max_fires)
+                     ORDER BY created_at DESC"
+                ),
+                (None, true) => format!("{base} ORDER BY created_at DESC"),
+                (None, false) => format!(
+                    "{base} WHERE enabled = 1
+                       AND (expires_at = 0 OR expires_at > ?1)
+                       AND (max_fires = 0 OR fire_count < max_fires)
+                     ORDER BY created_at DESC"
+                ),
+            };
+            let mut stmt = conn.prepare(&sql)?;
+            match (&profile_name, include_inactive) {
+                (Some(p), true) => {
+                    for item in stmt.query_map(params![p], map_standing_intent_row)? {
+                        rows.push(item?);
+                    }
+                }
+                (Some(p), false) => {
+                    for item in stmt.query_map(params![p, now], map_standing_intent_row)? {
+                        rows.push(item?);
+                    }
+                }
+                (None, true) => {
+                    for item in stmt.query_map([], map_standing_intent_row)? {
+                        rows.push(item?);
+                    }
+                }
+                (None, false) => {
+                    for item in stmt.query_map(params![now], map_standing_intent_row)? {
+                        rows.push(item?);
+                    }
+                }
+            }
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn remove_standing_intent(&self, id: String) -> Result<bool> {
+        self.exec(move |conn| {
+            let changed = conn.execute("DELETE FROM standing_intents WHERE id = ?1", params![id])?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    /// Deterministically query eligible standing intents matching an FTS5 expression against
+    /// `standing_intents_fts` (zero LLM calls), ordered by BM25 relevance.
+    pub async fn match_standing_intents(
+        &self,
+        profile_name: String,
+        fts_query: String,
+        now: i64,
+        limit: usize,
+    ) -> Result<Vec<StandingIntentRow>> {
+        if fts_query.trim().is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let lim = limit.min(10) as i64;
+        self.exec(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT s.id, s.profile_name, s.trigger_terms, s.action_note, s.max_fires,
+                        s.fire_count, s.cooldown_secs, s.last_fired_at, s.created_at,
+                        s.expires_at, s.enabled
+                 FROM standing_intents_fts
+                 JOIN standing_intents s ON s.rowid = standing_intents_fts.rowid
+                 WHERE standing_intents_fts MATCH ?1
+                   AND s.enabled = 1
+                   AND (s.profile_name = ?2 OR s.profile_name = '*')
+                   AND (s.expires_at = 0 OR s.expires_at > ?3)
+                   AND (s.max_fires = 0 OR s.fire_count < s.max_fires)
+                   AND (s.last_fired_at = 0 OR (?3 - s.last_fired_at) >= s.cooldown_secs)
+                 ORDER BY bm25(standing_intents_fts) ASC, s.created_at DESC
+                 LIMIT ?4",
+            )?;
+            let rows = stmt
+                .query_map(params![fts_query, profile_name, now, lim], map_standing_intent_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// Record fire timestamp and increment `fire_count` for injected standing intent IDs.
+    pub async fn record_standing_intent_fires(&self, ids: Vec<String>, now: i64) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.exec(move |conn| {
+            let tx = conn.transaction()?;
+            for id in ids {
+                tx.execute(
+                    "UPDATE standing_intents
+                     SET fire_count = fire_count + 1,
+                         last_fired_at = ?1
+                     WHERE id = ?2",
+                    params![now, id],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    // -----------------------------------------------------------------------
+    // Lean Built-in Schedules (1 table `schedules`, schema v10)
+    // -----------------------------------------------------------------------
+
+    pub async fn insert_schedule(&self, row: ScheduleRow) -> Result<()> {
+        self.exec(move |conn| {
+            conn.execute(
+                "INSERT INTO schedules
+                 (id, profile_name, target, cron_expr, timezone, prompt, next_run_at, last_run_at,
+                  missed_count, quota_hold_until, consecutive_errors, last_error_sig,
+                  incident_acked_until, session_bound, enabled, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                 ON CONFLICT(id) DO UPDATE SET
+                   profile_name = excluded.profile_name,
+                   target = excluded.target,
+                   cron_expr = excluded.cron_expr,
+                   timezone = excluded.timezone,
+                   prompt = excluded.prompt,
+                   next_run_at = excluded.next_run_at,
+                   session_bound = excluded.session_bound,
+                   enabled = excluded.enabled,
+                   updated_at = excluded.updated_at",
+                params![
+                    row.id,
+                    row.profile_name,
+                    row.target,
+                    row.cron_expr,
+                    row.timezone,
+                    row.prompt,
+                    row.next_run_at,
+                    row.last_run_at,
+                    row.missed_count as i64,
+                    row.quota_hold_until,
+                    row.consecutive_errors as i64,
+                    row.last_error_sig,
+                    row.incident_acked_until,
+                    if row.session_bound { 1i64 } else { 0i64 },
+                    if row.enabled { 1i64 } else { 0i64 },
+                    row.created_at,
+                    row.updated_at,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_schedule(&self, id: String) -> Result<Option<ScheduleRow>> {
+        self.exec(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT id, profile_name, target, cron_expr, timezone, prompt, next_run_at,
+                            last_run_at, missed_count, quota_hold_until, consecutive_errors,
+                            last_error_sig, incident_acked_until, session_bound, enabled,
+                            created_at, updated_at
+                     FROM schedules WHERE id = ?1",
+                    params![id],
+                    map_schedule_row,
+                )
+                .optional()?;
+            Ok(row)
+        })
+        .await
+    }
+
+    pub async fn list_schedules(
+        &self,
+        profile_name: Option<String>,
+        include_disabled: bool,
+    ) -> Result<Vec<ScheduleRow>> {
+        self.exec(move |conn| {
+            let base = "SELECT id, profile_name, target, cron_expr, timezone, prompt, next_run_at,
+                               last_run_at, missed_count, quota_hold_until, consecutive_errors,
+                               last_error_sig, incident_acked_until, session_bound, enabled,
+                               created_at, updated_at
+                        FROM schedules";
+            let sql = match (&profile_name, include_disabled) {
+                (Some(_), true) => format!("{base} WHERE profile_name = ?1 ORDER BY next_run_at ASC, id ASC"),
+                (Some(_), false) => format!("{base} WHERE profile_name = ?1 AND enabled = 1 ORDER BY next_run_at ASC, id ASC"),
+                (None, true) => format!("{base} ORDER BY next_run_at ASC, id ASC"),
+                (None, false) => format!("{base} WHERE enabled = 1 ORDER BY next_run_at ASC, id ASC"),
+            };
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = Vec::new();
+            if let Some(ref p) = profile_name {
+                for item in stmt.query_map(params![p], map_schedule_row)? {
+                    rows.push(item?);
+                }
+            } else {
+                for item in stmt.query_map([], map_schedule_row)? {
+                    rows.push(item?);
+                }
+            }
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn set_schedule_enabled(
+        &self,
+        id: String,
+        enabled: bool,
+        next_run_at: Option<i64>,
+    ) -> Result<bool> {
+        let now = unix_now();
+        self.exec(move |conn| {
+            let changed = if let Some(next_at) = next_run_at {
+                conn.execute(
+                    "UPDATE schedules
+                     SET enabled = ?1, next_run_at = ?2, updated_at = ?3
+                     WHERE id = ?4",
+                    params![if enabled { 1i64 } else { 0i64 }, next_at, now, id],
+                )?
+            } else {
+                conn.execute(
+                    "UPDATE schedules
+                     SET enabled = ?1, updated_at = ?2
+                     WHERE id = ?3",
+                    params![if enabled { 1i64 } else { 0i64 }, now, id],
+                )?
+            };
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    pub async fn remove_schedule(&self, id: String) -> Result<bool> {
+        self.exec(move |conn| {
+            let changed = conn.execute("DELETE FROM schedules WHERE id = ?1", params![id])?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    pub async fn list_due_schedules(&self, now: i64) -> Result<Vec<ScheduleRow>> {
+        self.exec(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, profile_name, target, cron_expr, timezone, prompt, next_run_at,
+                        last_run_at, missed_count, quota_hold_until, consecutive_errors,
+                        last_error_sig, incident_acked_until, session_bound, enabled,
+                        created_at, updated_at
+                 FROM schedules
+                 WHERE enabled = 1 AND next_run_at <= ?1 AND quota_hold_until <= ?1
+                 ORDER BY next_run_at ASC, id ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![now], map_schedule_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn advance_schedule_next_run(
+        &self,
+        id: String,
+        next_run_at: i64,
+        missed_delta: u32,
+        last_run_at: i64,
+    ) -> Result<()> {
+        let now = unix_now();
+        self.exec(move |conn| {
+            conn.execute(
+                "UPDATE schedules
+                 SET next_run_at = ?1,
+                     last_run_at = ?2,
+                     missed_count = missed_count + ?3,
+                     quota_hold_until = 0,
+                     updated_at = ?4
+                 WHERE id = ?5",
+                params![next_run_at, last_run_at, missed_delta as i64, now, id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn set_schedule_quota_hold(&self, id: String, hold_until: i64) -> Result<()> {
+        let now = unix_now();
+        self.exec(move |conn| {
+            conn.execute(
+                "UPDATE schedules
+                 SET quota_hold_until = ?1, updated_at = ?2
+                 WHERE id = ?3",
+                params![hold_until, now, id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Update consecutive error tracking and return the updated `ScheduleRow`.
+    pub async fn record_schedule_outcome(
+        &self,
+        id: String,
+        succeeded: bool,
+        error_sig: Option<String>,
+    ) -> Result<Option<ScheduleRow>> {
+        let now = unix_now();
+        self.exec(move |conn| {
+            if succeeded {
+                conn.execute(
+                    "UPDATE schedules
+                     SET consecutive_errors = 0,
+                         last_error_sig = NULL,
+                         updated_at = ?1
+                     WHERE id = ?2",
+                    params![now, id],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE schedules
+                     SET consecutive_errors = consecutive_errors + 1,
+                         last_error_sig = ?1,
+                         updated_at = ?2
+                     WHERE id = ?3",
+                    params![error_sig, now, id],
+                )?;
+            }
+            let row = conn
+                .query_row(
+                    "SELECT id, profile_name, target, cron_expr, timezone, prompt, next_run_at,
+                            last_run_at, missed_count, quota_hold_until, consecutive_errors,
+                            last_error_sig, incident_acked_until, session_bound, enabled,
+                            created_at, updated_at
+                     FROM schedules WHERE id = ?1",
+                    params![id],
+                    map_schedule_row,
+                )
+                .optional()?;
+            Ok(row)
+        })
+        .await
+    }
+
+    pub async fn ack_schedule_incident(&self, id: String, acked_until: i64) -> Result<bool> {
+        let now = unix_now();
+        self.exec(move |conn| {
+            let changed = conn.execute(
+                "UPDATE schedules
+                 SET incident_acked_until = ?1, updated_at = ?2
+                 WHERE id = ?3",
+                params![acked_until, now, id],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    /// Read all schedule notepad entries stored in `hub_kv` under `kv:sched:<schedule_id>:*`.
+    pub async fn list_schedule_notepad(&self, schedule_id: &str) -> Result<Vec<(String, String)>> {
+        let prefix = format!("kv:sched:{schedule_id}:");
+        let prefix_end = format!("kv:sched:{schedule_id};");
+        self.exec(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT key, value FROM hub_kv
+                 WHERE key >= ?1 AND key < ?2
+                 ORDER BY key ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![prefix, prefix_end], |r| {
+                    let full_k: String = r.get(0)?;
+                    let val: String = r.get(1)?;
+                    let stripped = full_k.strip_prefix(&prefix).unwrap_or(&full_k).to_string();
+                    Ok((stripped, val))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// Write a schedule notepad entry into `hub_kv` (`kv:sched:<schedule_id>:<key>`),
+    /// enforcing 16 KiB per key and 64 KiB total per schedule.
+    pub async fn set_schedule_notepad(
+        &self,
+        schedule_id: &str,
+        key: &str,
+        value: String,
+    ) -> Result<()> {
+        if value.len() > SCHEDULE_NOTEPAD_MAX_KEY_BYTES {
+            bail!(
+                "schedule notepad value for '{key}' exceeds {} byte cap ({} bytes)",
+                SCHEDULE_NOTEPAD_MAX_KEY_BYTES,
+                value.len()
+            );
+        }
+        let full_key = format_kv_key("sched", &format!("{schedule_id}:{key}"))?;
+        let prefix = format!("kv:sched:{schedule_id}:");
+        let prefix_end = format!("kv:sched:{schedule_id};");
+        self.exec(move |conn| {
+            let existing_other_bytes: i64 = conn.query_row(
+                "SELECT COALESCE(SUM(LENGTH(CAST(value AS BLOB))), 0)
+                 FROM hub_kv
+                 WHERE key >= ?1 AND key < ?2 AND key != ?3",
+                params![prefix, prefix_end, full_key],
+                |r| r.get(0),
+            )?;
+            let new_total = (existing_other_bytes.max(0) as usize) + value.len();
+            if new_total > SCHEDULE_NOTEPAD_MAX_TOTAL_BYTES {
+                bail!(
+                    "schedule notepad total size exceeds {} byte cap ({new_total} bytes)",
+                    SCHEDULE_NOTEPAD_MAX_TOTAL_BYTES
+                );
+            }
+            conn.execute(
+                "INSERT INTO hub_kv (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![full_key, value],
+            )?;
+            Ok(())
+        })
+        .await
+    }
 }
 
 fn init_schema(conn: &mut Connection) -> Result<()> {
@@ -2475,6 +2994,78 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
         }
         conn.execute_batch("PRAGMA user_version = 9;")?;
     }
+    if version < 10 {
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS standing_intents (
+                id TEXT PRIMARY KEY,
+                profile_name TEXT NOT NULL DEFAULT '*',
+                trigger_terms TEXT NOT NULL,
+                action_note TEXT NOT NULL,
+                max_fires INTEGER NOT NULL DEFAULT 3,
+                fire_count INTEGER NOT NULL DEFAULT 0,
+                cooldown_secs INTEGER NOT NULL DEFAULT 86400,
+                last_fired_at INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS standing_intents_fts USING fts5(
+                trigger_terms,
+                action_note,
+                content='standing_intents',
+                content_rowid='rowid',
+                tokenize='porter unicode61'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS standing_intents_ai AFTER INSERT ON standing_intents BEGIN
+                INSERT INTO standing_intents_fts(rowid, trigger_terms, action_note)
+                    VALUES (new.rowid, new.trigger_terms, new.action_note);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS standing_intents_ad AFTER DELETE ON standing_intents BEGIN
+                INSERT INTO standing_intents_fts(standing_intents_fts, rowid, trigger_terms, action_note)
+                    VALUES ('delete', old.rowid, old.trigger_terms, old.action_note);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS standing_intents_au AFTER UPDATE ON standing_intents BEGIN
+                INSERT INTO standing_intents_fts(standing_intents_fts, rowid, trigger_terms, action_note)
+                    VALUES ('delete', old.rowid, old.trigger_terms, old.action_note);
+                INSERT INTO standing_intents_fts(rowid, trigger_terms, action_note)
+                    VALUES (new.rowid, new.trigger_terms, new.action_note);
+            END;
+
+            CREATE INDEX IF NOT EXISTS idx_standing_intents_active
+                ON standing_intents (enabled, profile_name, expires_at);
+
+            CREATE TABLE IF NOT EXISTS schedules (
+                id TEXT PRIMARY KEY,
+                profile_name TEXT NOT NULL,
+                target TEXT NOT NULL DEFAULT 'isolated',
+                cron_expr TEXT NOT NULL,
+                timezone TEXT NOT NULL DEFAULT '',
+                prompt TEXT NOT NULL,
+                next_run_at INTEGER NOT NULL,
+                last_run_at INTEGER NOT NULL DEFAULT 0,
+                missed_count INTEGER NOT NULL DEFAULT 0,
+                quota_hold_until INTEGER NOT NULL DEFAULT 0,
+                consecutive_errors INTEGER NOT NULL DEFAULT 0,
+                last_error_sig TEXT,
+                incident_acked_until INTEGER NOT NULL DEFAULT 0,
+                session_bound INTEGER NOT NULL DEFAULT 0,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_schedules_due
+                ON schedules (enabled, next_run_at, quota_hold_until);
+
+            PRAGMA user_version = 10;
+            ",
+        )?;
+    }
     Ok(())
 }
 
@@ -2535,6 +3126,44 @@ fn map_pending_rule_proposal_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Pend
         status: r.get(7)?,
         created_at: r.get(8)?,
         expires_at: r.get(9)?,
+    })
+}
+
+fn map_standing_intent_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StandingIntentRow> {
+    Ok(StandingIntentRow {
+        id: r.get(0)?,
+        profile_name: r.get(1)?,
+        trigger_terms: r.get(2)?,
+        action_note: r.get(3)?,
+        max_fires: r.get::<_, i64>(4)?.max(0) as u32,
+        fire_count: r.get::<_, i64>(5)?.max(0) as u32,
+        cooldown_secs: r.get(6)?,
+        last_fired_at: r.get(7)?,
+        created_at: r.get(8)?,
+        expires_at: r.get(9)?,
+        enabled: r.get::<_, i64>(10)? != 0,
+    })
+}
+
+fn map_schedule_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRow> {
+    Ok(ScheduleRow {
+        id: r.get(0)?,
+        profile_name: r.get(1)?,
+        target: r.get(2)?,
+        cron_expr: r.get(3)?,
+        timezone: r.get(4)?,
+        prompt: r.get(5)?,
+        next_run_at: r.get(6)?,
+        last_run_at: r.get(7)?,
+        missed_count: r.get::<_, i64>(8)?.max(0) as u32,
+        quota_hold_until: r.get(9)?,
+        consecutive_errors: r.get::<_, i64>(10)?.max(0) as u32,
+        last_error_sig: r.get(11)?,
+        incident_acked_until: r.get(12)?,
+        session_bound: r.get::<_, i64>(13)? != 0,
+        enabled: r.get::<_, i64>(14)? != 0,
+        created_at: r.get(15)?,
+        updated_at: r.get(16)?,
     })
 }
 

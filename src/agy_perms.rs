@@ -20,7 +20,7 @@ use crate::config::{
     ProfileConfig, ResolvedConfig,
 };
 
-const TAU_SEED_SUBCOMMANDS: [&str; 16] = [
+const TAU_SEED_SUBCOMMANDS: [&str; 18] = [
     "board",
     "usage",
     "send",
@@ -37,10 +37,12 @@ const TAU_SEED_SUBCOMMANDS: [&str; 16] = [
     "skills",
     "peer",
     "solveit",
+    "intent",
+    "schedule",
 ];
 
 /// Fast, non-blocking `tau` subcommands allowlisted in `mode = "orchestrator"`.
-pub const ORCHESTRATOR_TAU_SUBCOMMANDS: [&str; 16] = [
+pub const ORCHESTRATOR_TAU_SUBCOMMANDS: [&str; 18] = [
     "delegate",
     "job",
     "status",
@@ -57,6 +59,8 @@ pub const ORCHESTRATOR_TAU_SUBCOMMANDS: [&str; 16] = [
     "send-media",
     "skills",
     "solveit",
+    "intent",
+    "schedule",
 ];
 
 /// Heavy shell, build, VCS, runtime, network, and file-mutation binaries explicitly denied

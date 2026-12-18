@@ -730,6 +730,12 @@ impl ProfileRunner {
                 &workspace,
             )
             .await?;
+        if req.source.starts_with("schedule:") && (run_outcome.failed || run_outcome.timed_out) {
+            let detail = run_outcome
+                .output
+                .unwrap_or_else(|| "scheduled turn failed without output".to_string());
+            anyhow::bail!("{detail}");
+        }
         let output = run_outcome.output;
 
         let Some(reply_text) = output else {
@@ -996,40 +1002,44 @@ impl ProfileRunner {
                 target.chat_id,
                 triggers,
                 move || last_review_at_hint,
-                move |claimed_triggers| async move {
-                    // Re-check latest `last_review_at` in SQLite for strict cooldown enforcement
-                    if let Ok(fresh) = runner
-                        .db
-                        .get_review_counters(scope_owned.clone(), target.chat_id)
-                        .await
-                    {
-                        let cd = runner.profile_cfg.self_review.cooldown_secs as i64;
-                        if fresh.last_review_at > 0 && (unix_now() - fresh.last_review_at) < cd {
-                            return;
+                move |claimed_triggers| {
+                    let runner = Arc::clone(&runner);
+                    let scope_owned = scope_owned.clone();
+                    async move {
+                        // Re-check latest `last_review_at` in SQLite for strict cooldown enforcement
+                        if let Ok(fresh) = runner
+                            .db
+                            .get_review_counters(scope_owned.clone(), target.chat_id)
+                            .await
+                        {
+                            let cd = runner.profile_cfg.self_review.cooldown_secs as i64;
+                            if fresh.last_review_at > 0 && (unix_now() - fresh.last_review_at) < cd {
+                                return;
+                            }
                         }
-                    }
-                    let label = claimed_triggers
-                        .iter()
-                        .map(|t| t.as_str())
-                        .collect::<Vec<_>>()
-                        .join("+");
-                    if let Err(err) = runner
-                        .execute_self_review_claimed(
-                            target,
-                            &label,
-                            &claimed_triggers,
-                            None,
-                            false,
-                            false,
-                        )
-                        .await
-                    {
-                        warn!(
-                            profile = %runner.profile_name,
-                            chat_id = target.chat_id,
-                            error = %err,
-                            "automatic self-review failed"
-                        );
+                        let label = claimed_triggers
+                            .iter()
+                            .map(|t| t.as_str())
+                            .collect::<Vec<_>>()
+                            .join("+");
+                        if let Err(err) = runner
+                            .execute_self_review_claimed(
+                                target,
+                                &label,
+                                &claimed_triggers,
+                                None,
+                                false,
+                                false,
+                            )
+                            .await
+                        {
+                            warn!(
+                                profile = %runner.profile_name,
+                                chat_id = target.chat_id,
+                                error = %err,
+                                "automatic self-review failed"
+                            );
+                        }
                     }
                 },
             )
@@ -1220,6 +1230,11 @@ impl ProfileRunner {
         .await
         .unwrap_or_default();
 
+        let review_token = self
+            .review_scheduler
+            .current_in_flight_token(&scope_key, target.chat_id)
+            .await;
+
         let review_backend = self.profile_cfg.effective_self_review_backend();
         let run_res = self
             .execute_turn_with_failover(
@@ -1245,8 +1260,8 @@ impl ProfileRunner {
                     timeout_secs_override: Some(cfg.max_review_timeout_secs.max(10)),
                     reuse_session: None,
                     resume_vendor_session_id: None,
-                    interrupt_flag: None,
-                    interrupt_notify: None,
+                    interrupt_flag: review_token.as_ref().map(|t| Arc::clone(&t.cancel_flag)),
+                    interrupt_notify: review_token.as_ref().map(|t| Arc::clone(&t.cancel_notify)),
                     use_worker_permissions: true,
                     inject_fresh_job_context: false,
                     already_bridged_job_ids: Vec::new(),
@@ -1280,6 +1295,29 @@ impl ProfileRunner {
                     }
                 }
             }
+        }
+
+        // If an interactive user message preempted this in-flight background self-review,
+        // exit cleanly without resetting counters so the deferred triggers run on the next idle window.
+        if review_token
+            .as_ref()
+            .is_some_and(|t| t.preempted.load(Ordering::SeqCst))
+        {
+            let _ = std::fs::remove_dir_all(&snapshot_dir);
+            info!(
+                profile = %self.profile_name,
+                chat_id = target.chat_id,
+                review_id = %review_id,
+                "in-flight self-review preempted by interactive user activity; deferred"
+            );
+            return Ok(SelfReviewRunSummary {
+                review_id,
+                trigger_kind: trigger_kind.to_string(),
+                changed: false,
+                summary: "deferred: preempted by interactive user activity".to_string(),
+                changed_files: Vec::new(),
+                proposals_created: 0,
+            });
         }
 
         let ws_after = workspace.clone();

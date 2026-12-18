@@ -20,6 +20,8 @@ pub const TELEGRAM_MAX_MESSAGE_CHARS: usize = 4096;
 pub const TELEGRAM_CHUNK_MAX_CHARS: usize = 4000;
 pub const TELEGRAM_MAX_CALLBACK_DATA_BYTES: usize = 64;
 pub const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024; // 20 MiB cap (P1-11)
+pub const MAX_VIDEO_UPLOAD_BYTES: u64 = 50 * 1024 * 1024; // Telegram Bot API 50 MiB upload cap
+pub const MAX_VIDEO_THUMBNAIL_BYTES: u64 = 200 * 1024; // Telegram Bot API 200 KiB thumbnail cap
 pub const INBOX_RETENTION_SECS: u64 = 7 * 86_400;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1122,6 +1124,79 @@ impl TelegramClient {
             .await
     }
 
+    /// Send an inline streamable video (`sendVideo` with `supports_streaming=true`) and optional
+    /// JPEG thumbnail so vertical 9:16 Shorts play natively inline in Telegram.
+    pub async fn send_video(
+        &self,
+        chat_id: i64,
+        path: &Path,
+        caption: Option<&str>,
+        thumbnail: Option<&Path>,
+    ) -> Result<TgMessage> {
+        let meta = tokio::fs::metadata(path)
+            .await
+            .with_context(|| format!("failed to stat video file {}", path.display()))?;
+        if !meta.is_file() {
+            bail!("video path is not a regular file: {}", path.display());
+        }
+        if meta.len() > MAX_VIDEO_UPLOAD_BYTES {
+            bail!(
+                "video file exceeds 50 MiB Telegram upload cap ({} bytes)",
+                meta.len()
+            );
+        }
+        let file_bytes = tokio::fs::read(path)
+            .await
+            .with_context(|| format!("failed to read video file {}", path.display()))?;
+        let filename = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("video.mp4");
+
+        let thumb_part: Option<(String, Vec<u8>)> = if let Some(tp) = thumbnail {
+            let tmeta = tokio::fs::metadata(tp)
+                .await
+                .with_context(|| format!("failed to stat thumbnail file {}", tp.display()))?;
+            if !tmeta.is_file() {
+                bail!("thumbnail path is not a regular file: {}", tp.display());
+            }
+            if tmeta.len() > MAX_VIDEO_THUMBNAIL_BYTES {
+                bail!(
+                    "thumbnail file exceeds 200 KiB Telegram cap ({} bytes)",
+                    tmeta.len()
+                );
+            }
+            let tbytes = tokio::fs::read(tp)
+                .await
+                .with_context(|| format!("failed to read thumbnail file {}", tp.display()))?;
+            let tname = tp
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("thumb.jpg")
+                .to_string();
+            Some((tname, tbytes))
+        } else {
+            None
+        };
+
+        let thumb_ref = thumb_part
+            .as_ref()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice()));
+        let extra_fields = [("supports_streaming", "true")];
+        self.send_media_bytes_ext(
+            "sendVideo",
+            "video",
+            chat_id,
+            filename,
+            &file_bytes,
+            caption,
+            &extra_fields,
+            thumb_ref,
+            MAX_VIDEO_UPLOAD_BYTES,
+        )
+        .await
+    }
+
     async fn send_media(
         &self,
         method: &str,
@@ -1159,20 +1234,50 @@ impl TelegramClient {
         file_bytes: &[u8],
         caption: Option<&str>,
     ) -> Result<TgMessage> {
-        if file_bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+        self.send_media_bytes_ext(
+            method,
+            field_name,
+            chat_id,
+            filename,
+            file_bytes,
+            caption,
+            &[],
+            None,
+            MAX_ATTACHMENT_BYTES,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_media_bytes_ext(
+        &self,
+        method: &str,
+        field_name: &str,
+        chat_id: i64,
+        filename: &str,
+        file_bytes: &[u8],
+        caption: Option<&str>,
+        extra_fields: &[(&str, &str)],
+        thumbnail: Option<(&str, &[u8])>,
+        max_bytes: u64,
+    ) -> Result<TgMessage> {
+        if file_bytes.len() as u64 > max_bytes {
             bail!(
-                "media payload exceeds 20 MiB cap ({} bytes)",
+                "media payload exceeds {} MiB cap ({} bytes)",
+                max_bytes / (1024 * 1024),
                 file_bytes.len()
             );
         }
         let boundary = format!("----tau-boundary-{}", uuid::Uuid::new_v4().simple());
-        let body = build_multipart_media_body(
+        let body = build_multipart_media_body_ext(
             &boundary,
             chat_id,
             field_name,
             filename,
             file_bytes,
             caption,
+            extra_fields,
+            thumbnail,
         );
         let content_type = format!("multipart/form-data; boundary={boundary}");
 
@@ -1263,9 +1368,35 @@ pub fn build_multipart_media_body(
     file_bytes: &[u8],
     caption: Option<&str>,
 ) -> Vec<u8> {
+    build_multipart_media_body_ext(
+        boundary,
+        chat_id,
+        field_name,
+        filename,
+        file_bytes,
+        caption,
+        &[],
+        None,
+    )
+}
+
+/// Build an RFC-7578 `multipart/form-data` payload supporting extra form fields (e.g.
+/// `supports_streaming=true`) and an optional `thumbnail` part for Telegram `sendVideo`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_multipart_media_body_ext(
+    boundary: &str,
+    chat_id: i64,
+    field_name: &str,
+    filename: &str,
+    file_bytes: &[u8],
+    caption: Option<&str>,
+    extra_fields: &[(&str, &str)],
+    thumbnail: Option<(&str, &[u8])>,
+) -> Vec<u8> {
     let safe_name = sanitize_filename(filename);
     let mime = guess_media_mime(&safe_name);
-    let mut out = Vec::with_capacity(file_bytes.len() + 512);
+    let thumb_len = thumbnail.map(|(_, b)| b.len() + 256).unwrap_or(0);
+    let mut out = Vec::with_capacity(file_bytes.len() + thumb_len + 512);
 
     out.extend_from_slice(
         format!(
@@ -1284,6 +1415,28 @@ pub fn build_multipart_media_body(
                 .as_bytes(),
             );
         }
+    }
+
+    for (k, v) in extra_fields {
+        out.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+
+    if let Some((thumb_name, thumb_bytes)) = thumbnail {
+        let safe_thumb = sanitize_filename(thumb_name);
+        let thumb_mime = guess_media_mime(&safe_thumb);
+        out.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"thumbnail\"; filename=\"{safe_thumb}\"\r\nContent-Type: {thumb_mime}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(thumb_bytes);
+        out.extend_from_slice(b"\r\n");
     }
 
     out.extend_from_slice(
@@ -1307,6 +1460,11 @@ fn guess_media_mime(filename: &str) -> &'static str {
         Some("png") => "image/png",
         Some("gif") => "image/gif",
         Some("webp") => "image/webp",
+        Some("mp4") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        Some("webm") => "video/webm",
+        Some("mkv") => "video/x-matroska",
+        Some("m4v") => "video/x-m4v",
         Some("pdf") => "application/pdf",
         Some("txt") | Some("md") | Some("log") => "text/plain",
         Some("json") => "application/json",

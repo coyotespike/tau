@@ -286,13 +286,13 @@ pub fn render_managed_block_for_version(
                 "- **Orchestrator mode (main chat):** Stay fast and non-blocking. Only {mem_scope} and fast `tau` CLI commands are allowlisted here; direct shell/build/code edits are auto-denied."
             ));
             lines.push(format!(
-                "- **Delegate heavy work:** Use `tau delegate --profile {profile_name} --prompt \"...\"` (optional `--verify`, `--done-when`, `--max-nudges`, `--retry-of <job_id>`; workers run in `{worker_mode}` mode) instead of blocking in-process subagents. Manage jobs via `tau job list|steer|cancel` (e.g. `tau job steer <id> --prompt \"...\"`) or `/jobs`."
+                "- **Delegate heavy work:** Use `tau delegate --profile {profile_name} --prompt \"...\"` (optional `--verify`, `--done-when`, `--max-nudges`, `--retry-of <job_id>`, `--cohort <id>`; workers run in `{worker_mode}` mode) instead of blocking in-process subagents. Manage jobs via `tau job list|steer|continue|cancel` (e.g. `tau job steer <id> --prompt \"...\"`, `tau job continue <id> --prompt \"...\"`) or `/jobs`."
             ));
             lines.push(format!(
                 "- **Persistence & auto-recovery:** When a delegated job fails, times out, returns empty, hits a loop, or stalls on a soft obstacle, do NOT ask the user whether to retry — diagnose from the excerpt/logs and immediately re-delegate with a distinct approach, tighter scope, `--verify`, or alternate `--backend` (only if not user-pinned) using `--retry-of <job_id>` (up to {max_orch_retries} retries). If a worker reports a CAPTCHA/anti-bot/browser gate or `[ESCALATE_SOLVEIT: ...]`, immediately re-delegate via `tau solveit --profile {profile_name} --task \"...\" --retry-of <job_id>` (Sonnet + CDP browser) instead of stopping or asking the user. {CHANGE_BOUNDARY_HARD_STOPS}"
             ));
             lines.push(
-                "- **Allowlisted `tau` commands:** `delegate`, `job`, `status`, `search`, `memory`, `board`, `usage`, `peer`, `kv`, `insights`, `review`, `doctor`, `send`, `send-media`, `skills`, `solveit`. If a terminal sandbox blocks `~/.config/tau` or localhost HTTP, run allowlisted `tau` commands with `BypassSandbox=true` (auto-approved in orchestrator mode)."
+                "- **Allowlisted `tau` commands:** `delegate`, `job`, `status`, `search`, `memory`, `board`, `usage`, `peer`, `kv`, `intent`, `schedule`, `insights`, `review`, `doctor`, `send`, `send-media`, `skills`, `solveit`. If a terminal sandbox blocks `~/.config/tau` or localhost HTTP, run allowlisted `tau` commands with `BypassSandbox=true` (auto-approved in orchestrator mode)."
                     .to_string(),
             );
         }
@@ -308,7 +308,7 @@ pub fn render_managed_block_for_version(
         Some(AgyPermissionMode::Trusted) => {
             let max_orch_retries = profile.persistence.effective_max_orchestrator_retries();
             lines.push(format!(
-                "- **Trusted mode:** Full execution permissions enabled for this profile. Offload long-running work with `tau delegate --profile {profile_name} --prompt \"...\"` and manage jobs via `tau job list|steer|cancel` (e.g. `tau job steer <id> --prompt \"...\"`)."
+                "- **Trusted mode:** Full execution permissions enabled for this profile. Offload long-running work with `tau delegate --profile {profile_name} --prompt \"...\"` and manage jobs via `tau job list|steer|continue|cancel` (e.g. `tau job steer <id> --prompt \"...\"`, `tau job continue <id> --prompt \"...\"`)."
             ));
             lines.push(format!(
                 "- **Persistence:** Persist through soft obstacles with a distinct approach and objective verification before reporting done; if a delegated job fails, times out, returns empty, or stalls, immediately re-delegate with `--retry-of <job_id>` (up to {max_orch_retries} retries; alternate `--backend` only if not user-pinned) instead of asking whether to retry. {CHANGE_BOUNDARY_HARD_STOPS}"
@@ -317,7 +317,7 @@ pub fn render_managed_block_for_version(
         Some(AgyPermissionMode::Managed) | None => {
             let max_orch_retries = profile.persistence.effective_max_orchestrator_retries();
             lines.push(format!(
-                "- **Managed mode:** Sandboxed execution with approval prompts for non-allowlisted actions. Offload multi-step work via `tau delegate --profile {profile_name} --prompt \"...\"` and manage jobs via `tau job list|steer|cancel` (e.g. `tau job steer <id> --prompt \"...\"`)."
+                "- **Managed mode:** Sandboxed execution with approval prompts for non-allowlisted actions. Offload multi-step work via `tau delegate --profile {profile_name} --prompt \"...\"` and manage jobs via `tau job list|steer|continue|cancel` (e.g. `tau job steer <id> --prompt \"...\"`, `tau job continue <id> --prompt \"...\"`)."
             ));
             lines.push(format!(
                 "- **Persistence:** Persist through soft obstacles with a distinct approach and objective verification before reporting done; if a delegated job fails, times out, returns empty, or stalls, immediately re-delegate with `--retry-of <job_id>` (up to {max_orch_retries} retries; alternate `--backend` only if not user-pinned) instead of asking whether to retry. {CHANGE_BOUNDARY_HARD_STOPS}"
@@ -327,14 +327,19 @@ pub fn render_managed_block_for_version(
 
     if cfg.raw.memory.enabled {
         lines.push(
-            "- **Memory & KV:** Search durable notes with `tau search \"<query>\"` (`tau memory get|supersede|expire`); store lightweight state with `tau kv get|set|list`."
+            "- **Memory, Intents & KV:** Search durable notes with `tau search \"<query>\"` (`tau memory get|supersede|expire`); save 0-LLM prospective reminders with `tau intent add|list|remove`; store lightweight state with `tau kv get|set|list`."
                 .to_string(),
         );
     }
 
+    lines.push(
+        "- **Built-in Schedules:** Manage recurring cron/interval jobs with `tau schedule add|list|enable|disable|remove|run-now` (quota-aware, cross-wake notepad in `kv:sched:*`)."
+            .to_string(),
+    );
+
     if profile.telegram.is_some() {
         lines.push(format!(
-            "- **Telegram & Media:** Report concise, mobile-first answers directly in chat (treat saved files as backup). Send attachments via `tau send-media --profile {profile_name} --kind photo|document --path <file>`; inspect active workers with `/jobs`."
+            "- **Telegram & Media:** Report concise, mobile-first answers directly in chat (treat saved files as backup). Send attachments or inline videos via `tau send-media --profile {profile_name} --kind photo|document|video --path <file>`; inspect active workers with `/jobs`."
         ));
     }
 
@@ -1302,12 +1307,17 @@ mode = "locked"
         assert!(locked_block.contains("**Persistence:**"));
 
         // Verify alignment with AGENTS.md Change Boundary, user-pinned backend guard, and real `tau job` subcommands
-        assert!(orch_block.contains("tau job list|steer|cancel"));
+        assert!(orch_block.contains("tau job list|steer|continue|cancel"));
+        assert!(orch_block.contains("tau job continue <id>"));
+        assert!(orch_block.contains("`intent`, `schedule`"));
+        assert!(orch_block.contains("tau intent add|list|remove"));
+        assert!(orch_block.contains("tau schedule add|list|enable|disable|remove|run-now"));
+        assert!(orch_block.contains("--kind photo|document|video"));
         assert!(!orch_block.contains("tau job list|status|logs"));
         assert!(orch_block.contains("alternate `--backend` (only if not user-pinned)"));
-        assert!(trusted_block.contains("tau job list|steer|cancel"));
+        assert!(trusted_block.contains("tau job list|steer|continue|cancel"));
         assert!(trusted_block.contains("only if not user-pinned"));
-        assert!(managed_block.contains("tau job list|steer|cancel"));
+        assert!(managed_block.contains("tau job list|steer|continue|cancel"));
         assert!(managed_block.contains("only if not user-pinned"));
 
         for (label, block) in [

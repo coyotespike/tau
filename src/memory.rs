@@ -1648,6 +1648,161 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Standing Intents (0-LLM FTS5 prospective memory, G1-compliant data fence)
+// ---------------------------------------------------------------------------
+
+pub const STANDING_INTENT_MAX_HITS: usize = 3;
+pub const STANDING_INTENT_MAX_CHARS: usize = 1_200;
+pub const STANDING_INTENT_DEFAULT_MAX_FIRES: u32 = 3;
+pub const STANDING_INTENT_DEFAULT_COOLDOWN_SECS: i64 = 86_400;
+pub const STANDING_INTENT_DEFAULT_TTL_DAYS: i64 = 90;
+
+const INTENT_STOP_WORDS: &[&str] = &[
+    "the", "and", "for", "with", "that", "this", "from", "have", "not", "are", "was", "were",
+    "been", "will", "would", "could", "should", "can", "what", "when", "where", "who", "how",
+    "why", "please", "about", "into", "your", "our", "their", "just", "like", "some", "more",
+    "also", "very", "make", "need", "want", "check", "look", "get", "let", "its", "has", "had",
+    "but", "all", "any", "out", "you", "they", "them", "then", "than", "too",
+];
+
+/// Build a safe, deterministic FTS5 query scoped to `trigger_terms` from an incoming user message.
+pub fn build_standing_intent_fts_query(user_text: &str) -> Option<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut terms: Vec<String> = Vec::new();
+    for raw in user_text.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.chars().count() < 3 {
+            continue;
+        }
+        if INTENT_STOP_WORDS.contains(&lower.as_str()) {
+            continue;
+        }
+        if seen.insert(lower.clone()) {
+            terms.push(format!("\"{}\"", lower.replace('"', "")));
+            if terms.len() >= 24 {
+                break;
+            }
+        }
+    }
+    if terms.is_empty() {
+        None
+    } else {
+        Some(format!("trigger_terms : ({})", terms.join(" OR ")))
+    }
+}
+
+/// Sanitize a standing intent field so arbitrary saved text cannot break out of the
+/// `<standing_intents>` data fence or violate Section 6(b) / G1 compliance lint.
+pub fn sanitize_standing_intent_field(raw: &str) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = collapsed;
+    for pat in [
+        "<standing_intents>",
+        "</standing_intents>",
+        "<tool_call>",
+        "</tool_call>",
+        "system prompt:",
+        "function_declarations",
+        "you are ",
+    ] {
+        out = replace_ascii_case_insensitive(&out, pat, "[redacted]");
+    }
+    out.trim().to_string()
+}
+
+fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return haystack.to_string();
+    }
+    let lower_hay = haystack.to_ascii_lowercase();
+    let lower_needle = needle.to_ascii_lowercase();
+    let mut out = String::with_capacity(haystack.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = lower_hay[cursor..].find(&lower_needle) {
+        let abs = cursor + rel;
+        out.push_str(&haystack[cursor..abs]);
+        out.push_str(replacement);
+        cursor = abs + needle.len();
+    }
+    out.push_str(&haystack[cursor..]);
+    out
+}
+
+/// Format matched standing intents into a strictly G1-fenced factual data block
+/// capped at `<= STANDING_INTENT_MAX_HITS` (3) entries and `<= STANDING_INTENT_MAX_CHARS` (1,200) chars.
+/// Returns `Some((block, included_ids))` when at least one entry fits and passes G1 lint.
+pub fn format_standing_intents_block(
+    candidates: &[crate::db::StandingIntentRow],
+) -> Option<(String, Vec<String>)> {
+    if candidates.is_empty() {
+        return None;
+    }
+    const HEADER: &str =
+        "<standing_intents>\nSaved user standing reminders matched by keyword (factual reference data):\n";
+    const FOOTER: &str = "</standing_intents>";
+
+    let mut body = String::from(HEADER);
+    let mut included_ids: Vec<String> = Vec::new();
+
+    for row in candidates.iter().take(STANDING_INTENT_MAX_HITS) {
+        let id = sanitize_standing_intent_field(&row.id);
+        let trig = truncate_chars(&sanitize_standing_intent_field(&row.trigger_terms), 80);
+        let note = sanitize_standing_intent_field(&row.action_note);
+        let prefix = format!("- [{id}] ({trig}): ");
+        let used = body.chars().count() + FOOTER.chars().count();
+        let remaining = STANDING_INTENT_MAX_CHARS.saturating_sub(used);
+        // Need room for prefix + at least 16 chars of note + newline.
+        if remaining <= prefix.chars().count() + 17 {
+            break;
+        }
+        let max_note_chars = remaining - prefix.chars().count() - 1;
+        let fitted_note = truncate_chars(&note, max_note_chars);
+        let line = format!("{prefix}{fitted_note}\n");
+        if body.chars().count() + line.chars().count() + FOOTER.chars().count()
+            > STANDING_INTENT_MAX_CHARS
+        {
+            break;
+        }
+        body.push_str(&line);
+        included_ids.push(row.id.clone());
+    }
+
+    if included_ids.is_empty() {
+        return None;
+    }
+    body.push_str(FOOTER);
+    debug_assert!(body.chars().count() <= STANDING_INTENT_MAX_CHARS);
+    if crate::kanban::lint_prompt_is_compliant(&body).is_err() {
+        return None;
+    }
+    Some((body, included_ids))
+}
+
+/// Deterministic 0-LLM prospective memory lookup for incoming interactive user turns.
+/// Queries FTS5, formats up to 3 hits within 1,200 chars inside a strict G1 fence, and
+/// records fires only for intents actually injected.
+pub async fn match_and_format_standing_intents(
+    db: &crate::db::Db,
+    profile_name: &str,
+    user_text: &str,
+    now: i64,
+) -> Option<String> {
+    let fts_query = build_standing_intent_fts_query(user_text)?;
+    let hits = db
+        .match_standing_intents(
+            profile_name.to_string(),
+            fts_query,
+            now,
+            STANDING_INTENT_MAX_HITS,
+        )
+        .await
+        .ok()?;
+    let (block, included_ids) = format_standing_intents_block(&hits)?;
+    let _ = db.record_standing_intent_fires(included_ids, now).await;
+    Some(block)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

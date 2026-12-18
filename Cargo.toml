@@ -19,6 +19,7 @@ axum = "0.8"
 chrono = "0.4"
 chrono-tz = "0.10"
 clap = { version = "4", features = ["derive"] }
+croner = "5"
 fontdue = "0.9"
 hex = "0.4"
 nix = { version = "0.29", features = ["process", "signal"] }

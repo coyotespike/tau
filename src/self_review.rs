@@ -7,13 +7,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
 use crate::approval::escape_html;
@@ -140,6 +141,8 @@ pub struct WorkspaceSkillSummary {
     pub name: String,
     pub description: String,
     pub bytes: usize,
+    #[serde(default)]
+    pub age_days: Option<u64>,
     pub check: SkillFrontmatterCheck,
 }
 
@@ -234,12 +237,18 @@ pub fn list_workspace_skills(workspace: &Path) -> Vec<WorkspaceSkillSummary> {
             .clone()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "(no description)".to_string());
+        let age_days = std::fs::metadata(workspace.join(rel))
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .map(|d| d.as_secs() / 86_400);
         out.push(WorkspaceSkillSummary {
             dir_name,
             rel_path: rel.clone(),
             name,
             description,
             bytes: sf.bytes,
+            age_days,
             check,
         });
     }
@@ -1398,10 +1407,20 @@ pub fn build_self_review_prompt(input: &SelfReviewPromptInput<'_>) -> Result<Str
         prompt.push_str("- (none)\n");
     } else {
         for sk in input.existing_skills {
+            let staleness_tag = match sk.age_days {
+                Some(d) if d >= crate::skills_audit::SKILL_ARCHIVE_HINT_DAYS => {
+                    format!(" [archive candidate: {d}d untouched — verify or archive]")
+                }
+                Some(d) if d >= crate::skills_audit::SKILL_STALE_WARN_DAYS => {
+                    format!(" [stale: {d}d untouched — refresh if outdated]")
+                }
+                _ => String::new(),
+            };
             prompt.push_str(&format!(
-                "- {}: {}\n",
+                "- {}: {}{}\n",
                 sanitize_for_compliance(&sk.name),
-                sanitize_for_compliance(&truncate_chars(&sk.description, 120))
+                sanitize_for_compliance(&truncate_chars(&sk.description, 120)),
+                staleness_tag
             ));
         }
     }
@@ -1415,7 +1434,7 @@ pub fn build_self_review_prompt(input: &SelfReviewPromptInput<'_>) -> Result<Str
         input.today_ymd
     ));
     prompt.push_str(
-        "3. If a repeatable multi-step workflow or debugging procedure emerged, create or refine .agents/skills/<kebab-name>/SKILL.md with valid YAML frontmatter (name in kebab-case, non-empty description) and keep it under 8 KiB.\n",
+        "3. If a repeatable multi-step workflow or debugging procedure emerged, create or refine .agents/skills/<kebab-name>/SKILL.md with valid YAML frontmatter (name in kebab-case, non-empty description) and keep it under 8 KiB. If any existing skill above is marked stale (>= 14d) or archive candidate (>= 30d), refresh outdated instructions or note it for archival.\n",
     );
     if input.protect_agents_md {
         prompt.push_str(&format!(
@@ -1458,15 +1477,32 @@ impl ReviewTriggerKind {
     }
 }
 
+/// Cancellation and preemption handle attached to an in-flight `self_review` turn.
+#[derive(Debug, Clone)]
+pub struct InFlightReviewToken {
+    pub cancel_flag: Arc<AtomicBool>,
+    pub cancel_notify: Arc<Notify>,
+    pub preempted: Arc<AtomicBool>,
+}
+
+#[derive(Debug)]
+struct InFlightReviewControl {
+    token: InFlightReviewToken,
+    claimed_triggers: Vec<ReviewTriggerKind>,
+    is_manual: bool,
+}
+
 #[derive(Debug, Default)]
 struct PendingReviewSlot {
     triggers: BTreeSet<ReviewTriggerKind>,
     generation: u64,
     in_flight: bool,
+    in_flight_ctrl: Option<InFlightReviewControl>,
 }
 
 /// Coalesces automatic self-review triggers per `(profile_scope, chat_id)`, enforces
-/// `idle_settle_secs`, `cooldown_secs`, single in-flight execution, and the recursion firewall.
+/// `idle_settle_secs`, `cooldown_secs`, single in-flight execution, interactive preemption,
+/// and the recursion firewall.
 #[derive(Default)]
 pub struct ReviewScheduler {
     slots: Mutex<HashMap<(String, i64), PendingReviewSlot>>,
@@ -1504,14 +1540,45 @@ impl ReviewScheduler {
         Some(slot.generation)
     }
 
-    /// Notify scheduler of new interactive activity so any pending idle settle timer resets.
-    pub async fn bump_activity(&self, scope_key: &str, chat_id: i64) {
+    /// Notify scheduler of new interactive activity:
+    /// 1. Resets any pending idle settle timer.
+    /// 2. Preempts any in-flight automatic `self_review` turn cleanly so user chat never waits
+    ///    on background self-review, re-queuing its claimed triggers to run on the next idle window.
+    ///
+    /// Returns `true` if an in-flight automatic self-review was preempted.
+    pub async fn bump_activity(&self, scope_key: &str, chat_id: i64) -> bool {
         let mut map = self.slots.lock().await;
-        if let Some(slot) = map.get_mut(&(scope_key.to_string(), chat_id)) {
-            if !slot.triggers.is_empty() {
-                slot.generation = slot.generation.wrapping_add(1);
+        let Some(slot) = map.get_mut(&(scope_key.to_string(), chat_id)) else {
+            return false;
+        };
+        if !slot.triggers.is_empty() {
+            slot.generation = slot.generation.wrapping_add(1);
+        }
+        if slot.in_flight {
+            if let Some(ref ctrl) = slot.in_flight_ctrl {
+                if !ctrl.is_manual && !ctrl.token.preempted.swap(true, Ordering::SeqCst) {
+                    ctrl.token.cancel_flag.store(true, Ordering::SeqCst);
+                    ctrl.token.cancel_notify.notify_waiters();
+                    for &t in &ctrl.claimed_triggers {
+                        slot.triggers.insert(t);
+                    }
+                    slot.generation = slot.generation.wrapping_add(1);
+                    return true;
+                }
             }
         }
+        false
+    }
+
+    /// Retrieve the cancellation/preemption token for the currently in-flight review, if any.
+    pub async fn current_in_flight_token(
+        &self,
+        scope_key: &str,
+        chat_id: i64,
+    ) -> Option<InFlightReviewToken> {
+        let map = self.slots.lock().await;
+        map.get(&(scope_key.to_string(), chat_id))
+            .and_then(|s| s.in_flight_ctrl.as_ref().map(|c| c.token.clone()))
     }
 
     /// Attempt to claim a coalesced automatic review after `idle_settle_secs` has elapsed.
@@ -1538,6 +1605,15 @@ impl ReviewScheduler {
         let claimed: Vec<ReviewTriggerKind> = slot.triggers.iter().copied().collect();
         slot.triggers.clear();
         slot.in_flight = true;
+        slot.in_flight_ctrl = Some(InFlightReviewControl {
+            token: InFlightReviewToken {
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+                cancel_notify: Arc::new(Notify::new()),
+                preempted: Arc::new(AtomicBool::new(false)),
+            },
+            claimed_triggers: claimed.clone(),
+            is_manual: false,
+        });
         Some(claimed)
     }
 
@@ -1550,6 +1626,15 @@ impl ReviewScheduler {
         }
         slot.triggers.clear();
         slot.in_flight = true;
+        slot.in_flight_ctrl = Some(InFlightReviewControl {
+            token: InFlightReviewToken {
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+                cancel_notify: Arc::new(Notify::new()),
+                preempted: Arc::new(AtomicBool::new(false)),
+            },
+            claimed_triggers: vec![ReviewTriggerKind::Manual],
+            is_manual: true,
+        });
         true
     }
 
@@ -1558,11 +1643,36 @@ impl ReviewScheduler {
         let mut map = self.slots.lock().await;
         if let Some(slot) = map.get_mut(&(scope_key.to_string(), chat_id)) {
             slot.in_flight = false;
+            slot.in_flight_ctrl = None;
+        }
+    }
+
+    /// Release the in-flight lock and return `Some(next_generation)` if the review was preempted
+    /// by interactive user activity and still has deferred triggers waiting to re-arm.
+    pub async fn finish_and_rearm_if_preempted(
+        &self,
+        scope_key: &str,
+        chat_id: i64,
+    ) -> Option<u64> {
+        let mut map = self.slots.lock().await;
+        let slot = map.get_mut(&(scope_key.to_string(), chat_id))?;
+        let was_preempted = slot
+            .in_flight_ctrl
+            .as_ref()
+            .is_some_and(|c| c.token.preempted.load(Ordering::SeqCst));
+        slot.in_flight = false;
+        slot.in_flight_ctrl = None;
+        if was_preempted && !slot.triggers.is_empty() {
+            slot.generation = slot.generation.wrapping_add(1);
+            Some(slot.generation)
+        } else {
+            None
         }
     }
 
     /// Spawn a coalesced delayed review runner. Only the final generation after `idle_settle_secs`
-    /// invokes `on_ready`.
+    /// invokes `on_ready`. If an in-flight automatic review is preempted by interactive user
+    /// activity, its triggers automatically re-arm for the next idle settle window (bounded).
     #[allow(clippy::too_many_arguments)]
     pub async fn schedule_coalesced<F, Fut>(
         self: &Arc<Self>,
@@ -1571,11 +1681,11 @@ impl ReviewScheduler {
         scope_key: String,
         chat_id: i64,
         triggers: Vec<ReviewTriggerKind>,
-        get_last_review_at: impl FnOnce() -> i64 + Send + 'static,
-        on_ready: F,
+        mut get_last_review_at: impl FnMut() -> i64 + Send + 'static,
+        mut on_ready: F,
     ) -> bool
     where
-        F: FnOnce(Vec<ReviewTriggerKind>) -> Fut + Send + 'static,
+        F: FnMut(Vec<ReviewTriggerKind>) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
         let Some(gen) = self
@@ -1588,18 +1698,36 @@ impl ReviewScheduler {
         let cooldown = cfg.cooldown_secs;
         let sched = Arc::clone(self);
         tokio::spawn(async move {
-            if !settle.is_zero() {
-                tokio::time::sleep(settle).await;
+            let mut expected_gen = gen;
+            for _attempt in 0..5 {
+                if !settle.is_zero() {
+                    tokio::time::sleep(settle).await;
+                }
+                let last_at = get_last_review_at();
+                let Some(claimed) = sched
+                    .try_claim_after_settle(
+                        &scope_key,
+                        chat_id,
+                        expected_gen,
+                        last_at,
+                        cooldown,
+                        unix_now(),
+                    )
+                    .await
+                else {
+                    return;
+                };
+                on_ready(claimed).await;
+                match sched
+                    .finish_and_rearm_if_preempted(&scope_key, chat_id)
+                    .await
+                {
+                    Some(next_gen) => {
+                        expected_gen = next_gen;
+                    }
+                    None => return,
+                }
             }
-            let last_at = get_last_review_at();
-            let Some(claimed) = sched
-                .try_claim_after_settle(&scope_key, chat_id, gen, last_at, cooldown, unix_now())
-                .await
-            else {
-                return;
-            };
-            on_ready(claimed).await;
-            sched.finish(&scope_key, chat_id).await;
         });
         true
     }
@@ -1670,7 +1798,36 @@ pub fn format_learning_status_telegram(
         } else {
             String::new()
         };
-        lines.push(format!("• **Skills ({}):** {}{}", skills.len(), names.join(", "), extra));
+        let archive_cnt = skills
+            .iter()
+            .filter(|s| {
+                s.age_days
+                    .is_some_and(|d| d >= crate::skills_audit::SKILL_ARCHIVE_HINT_DAYS)
+            })
+            .count();
+        let stale_cnt = skills
+            .iter()
+            .filter(|s| {
+                s.age_days.is_some_and(|d| {
+                    (crate::skills_audit::SKILL_STALE_WARN_DAYS
+                        ..crate::skills_audit::SKILL_ARCHIVE_HINT_DAYS)
+                        .contains(&d)
+                })
+            })
+            .count();
+        let hygiene = match (stale_cnt, archive_cnt) {
+            (0, 0) => String::new(),
+            (s, 0) => format!(" · {s} stale >=14d"),
+            (0, a) => format!(" · {a} archive-candidate >=30d"),
+            (s, a) => format!(" · {s} stale >=14d, {a} archive-candidate >=30d"),
+        };
+        lines.push(format!(
+            "• **Skills ({}):** {}{}{}",
+            skills.len(),
+            names.join(", "),
+            extra,
+            hygiene
+        ));
     }
 
     if !pending_proposals.is_empty() {

@@ -29,7 +29,7 @@ use crate::jobs::{
     SteerError,
 };
 use crate::session::{ProfileRunner, TriggerRequest};
-use crate::telegram::MAX_ATTACHMENT_BYTES;
+use crate::telegram::{MAX_ATTACHMENT_BYTES, MAX_VIDEO_THUMBNAIL_BYTES, MAX_VIDEO_UPLOAD_BYTES};
 
 #[derive(Clone)]
 pub struct HttpState {
@@ -91,12 +91,19 @@ pub struct SendMessageResponse {
 #[derive(Debug, Deserialize)]
 pub struct SendMediaPayload {
     pub profile: String,
-    pub kind: String, // "photo" | "document"
+    pub kind: String, // "photo" | "document" | "video"
     pub path: String,
     #[serde(default)]
     pub caption: Option<String>,
     #[serde(default)]
+    pub thumbnail: Option<String>,
+    #[serde(default)]
     pub chat_id: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RunSchedulePayload {
+    pub schedule_id: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -268,6 +275,7 @@ pub fn build_router(state: HttpState, max_body_bytes: usize) -> Router {
         .route("/board/cards/{id}/comments", post(handle_comment_board_card))
         .route("/send-message", post(handle_send_message))
         .route("/send-media", post(handle_send_media))
+        .route("/schedules/run", post(handle_run_schedule))
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .with_state(Arc::new(state))
 }
@@ -2076,13 +2084,13 @@ async fn handle_send_media(
     }
 
     let kind = payload.kind.trim().to_ascii_lowercase();
-    if kind != "photo" && kind != "document" {
+    if kind != "photo" && kind != "document" && kind != "video" {
         return (
             StatusCode::BAD_REQUEST,
             Json(SendMediaResponse {
                 status: "bad_request".into(),
                 message_id: None,
-                detail: Some("kind must be 'photo' or 'document'".into()),
+                detail: Some("kind must be 'photo', 'document', or 'video'".into()),
             }),
         );
     }
@@ -2173,15 +2181,21 @@ async fn handle_send_media(
         );
     }
 
+    let max_bytes = if kind == "video" {
+        MAX_VIDEO_UPLOAD_BYTES
+    } else {
+        MAX_ATTACHMENT_BYTES
+    };
     match tokio::fs::metadata(&canon).await {
-        Ok(meta) if meta.len() > MAX_ATTACHMENT_BYTES => {
+        Ok(meta) if meta.len() > max_bytes => {
             return (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 Json(SendMediaResponse {
                     status: "payload_too_large".into(),
                     message_id: None,
                     detail: Some(format!(
-                        "media file exceeds 20 MiB cap ({} bytes)",
+                        "media file exceeds {} MiB cap ({} bytes)",
+                        max_bytes / (1024 * 1024),
                         meta.len()
                     )),
                 }),
@@ -2199,6 +2213,100 @@ async fn handle_send_media(
         }
         Ok(_) => {}
     }
+
+    // Validate optional video thumbnail with the exact same confinement & size checks.
+    let canon_thumb: Option<PathBuf> = if let Some(ref thumb_raw) = payload.thumbnail {
+        let thumb_exp = match expand_tilde_str(thumb_raw) {
+            Ok(p) => p,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(SendMediaResponse {
+                        status: "bad_request".into(),
+                        message_id: None,
+                        detail: Some(format!("invalid thumbnail path: {err}")),
+                    }),
+                );
+            }
+        };
+        let thumb_canon = match std::fs::canonicalize(&thumb_exp) {
+            Ok(p) => p,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(SendMediaResponse {
+                        status: "bad_request".into(),
+                        message_id: None,
+                        detail: Some(format!("thumbnail path cannot be resolved: {err}")),
+                    }),
+                );
+            }
+        };
+        if !thumb_canon.is_file() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(SendMediaResponse {
+                    status: "bad_request".into(),
+                    message_id: None,
+                    detail: Some("thumbnail path must be a regular file".into()),
+                }),
+            );
+        }
+        if let Err(err) =
+            check_workspace_not_forbidden(&thumb_canon, &state.config.forbidden_prefixes)
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(SendMediaResponse {
+                    status: "forbidden".into(),
+                    message_id: None,
+                    detail: Some(err.to_string()),
+                }),
+            );
+        }
+        if !allowed_roots.iter().any(|root| thumb_canon.starts_with(root)) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(SendMediaResponse {
+                    status: "forbidden".into(),
+                    message_id: None,
+                    detail: Some(
+                        "thumbnail path is outside profile workspace or allowed_workspace_roots"
+                            .into(),
+                    ),
+                }),
+            );
+        }
+        match tokio::fs::metadata(&thumb_canon).await {
+            Ok(meta) if meta.len() > MAX_VIDEO_THUMBNAIL_BYTES => {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(SendMediaResponse {
+                        status: "payload_too_large".into(),
+                        message_id: None,
+                        detail: Some(format!(
+                            "thumbnail file exceeds 200 KiB Telegram cap ({} bytes)",
+                            meta.len()
+                        )),
+                    }),
+                );
+            }
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(SendMediaResponse {
+                        status: "bad_request".into(),
+                        message_id: None,
+                        detail: Some(format!("failed to stat thumbnail file: {err}")),
+                    }),
+                );
+            }
+            Ok(_) => {}
+        }
+        Some(thumb_canon)
+    } else {
+        None
+    };
 
     let chat_id = if let Some(cid) = payload.chat_id {
         if !state.config.allowed_users.contains(&cid) {
@@ -2243,6 +2351,14 @@ async fn handle_send_media(
 
     let send_res = if kind == "photo" {
         tg.send_photo(chat_id, &canon, payload.caption.as_deref()).await
+    } else if kind == "video" {
+        tg.send_video(
+            chat_id,
+            &canon,
+            payload.caption.as_deref(),
+            canon_thumb.as_deref(),
+        )
+        .await
     } else {
         tg.send_document(chat_id, &canon, payload.caption.as_deref()).await
     };
@@ -2267,6 +2383,70 @@ async fn handle_send_media(
                 }),
             )
         }
+    }
+}
+
+async fn handle_run_schedule(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(payload): Json<RunSchedulePayload>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if !check_host_header(&headers, &state.allowed_hosts) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "status": "forbidden", "detail": "invalid Host header" })),
+        );
+    }
+
+    let Some(token_cfg) = authenticate_bearer(&headers, &state.scoped_tokens) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "status": "unauthorized", "detail": "missing or invalid Bearer token" })),
+        );
+    };
+
+    let sched = match state.db.get_schedule(payload.schedule_id.clone()).await {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({
+                    "status": "not_found",
+                    "detail": format!("schedule '{}' not found", payload.schedule_id)
+                })),
+            );
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "status": "error", "detail": err.to_string() })),
+            );
+        }
+    };
+
+    if !token_cfg.profiles.iter().any(|p| p == &sched.profile_name) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "status": "forbidden",
+                "detail": format!("token '{}' not scoped for profile '{}'", token_cfg.name, sched.profile_name)
+            })),
+        );
+    }
+
+    match crate::schedules::run_schedule_by_id(&state.config, &state.db, &state.runners, &sched.id).await {
+        Ok(outcome) => {
+            let code = if outcome.status == "error" || outcome.status == "missing_profile" {
+                StatusCode::BAD_GATEWAY
+            } else {
+                StatusCode::OK
+            };
+            (code, Json(serde_json::to_value(&outcome).unwrap_or_default()))
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "status": "error", "detail": err.to_string() })),
+        ),
     }
 }
 

@@ -567,8 +567,9 @@ mod tests {
             "starter AGENTS.md must warn against in-process subagents holding ACP session/prompt open; got:\n{agents_md}"
         );
         assert!(
-            agents_md.contains("tau job list|steer|cancel")
-                && agents_md.contains("tau job steer <id> --prompt"),
+            agents_md.contains("tau job list|steer|continue|cancel")
+                && agents_md.contains("tau job steer <id> --prompt")
+                && agents_md.contains("tau job continue <id> --prompt"),
             "scaffolded AGENTS.md managed block must document actual tau job subcommands; got:\n{agents_md}"
         );
         assert!(

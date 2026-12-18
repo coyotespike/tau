@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,27 @@ use crate::self_review::validate_skill_frontmatter;
 pub const MAX_DESCRIPTION_CHARS: usize = 400;
 /// Maximum recommended `SKILL.md` file size (8 KiB).
 pub const MAX_SKILL_BYTES: usize = 8 * 1024;
+/// Age threshold (days since last modification) for a lightweight staleness refresh hint.
+pub const SKILL_STALE_WARN_DAYS: u64 = 14;
+/// Age threshold (days since last modification) for an archive/prune review hint.
+pub const SKILL_ARCHIVE_HINT_DAYS: u64 = 30;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillStaleness {
+    #[default]
+    Fresh,
+    Stale,
+    ArchiveCandidate,
+}
+
+pub fn classify_skill_staleness(age_days: Option<u64>) -> SkillStaleness {
+    match age_days {
+        Some(d) if d >= SKILL_ARCHIVE_HINT_DAYS => SkillStaleness::ArchiveCandidate,
+        Some(d) if d >= SKILL_STALE_WARN_DAYS => SkillStaleness::Stale,
+        _ => SkillStaleness::Fresh,
+    }
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "UPPERCASE")]
@@ -41,6 +63,10 @@ pub struct SkillAuditResult {
     pub path: String,
     pub name: String,
     pub bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_days: Option<u64>,
+    #[serde(default)]
+    pub staleness: SkillStaleness,
     pub status: AuditStatus,
     pub findings: Vec<AuditFinding>,
 }
@@ -113,10 +139,21 @@ fn collect_child_skill_files(dir: &Path, out: &mut BTreeSet<PathBuf>) -> Result<
     Ok(())
 }
 
-/// Audit a single `SKILL.md` file's raw contents.
+/// Audit a single `SKILL.md` file's raw contents (without filesystem age metadata).
 pub fn audit_skill_content(path: &Path, content: &str) -> SkillAuditResult {
+    audit_skill_content_with_age(path, content, None)
+}
+
+/// Audit a single `SKILL.md` file's raw contents with optional modification age in days
+/// for 14-day stale / 30-day archive hygiene hints.
+pub fn audit_skill_content_with_age(
+    path: &Path,
+    content: &str,
+    age_days: Option<u64>,
+) -> SkillAuditResult {
     let mut findings: Vec<AuditFinding> = Vec::new();
     let bytes = content.len();
+    let staleness = classify_skill_staleness(age_days);
 
     // 1. Validate YAML frontmatter (`name`, `description`)
     let fm = validate_skill_frontmatter(content);
@@ -150,6 +187,30 @@ pub fn audit_skill_content(path: &Path, content: &str) -> SkillAuditResult {
             line: None,
             message: format!("SKILL.md is {bytes} bytes (recommended <= {MAX_SKILL_BYTES} bytes)"),
         });
+    }
+
+    match (staleness, age_days) {
+        (SkillStaleness::ArchiveCandidate, Some(days)) => {
+            findings.push(AuditFinding {
+                severity: FindingSeverity::Warn,
+                rule: "skill_archive_hint".to_string(),
+                line: None,
+                message: format!(
+                    "SKILL.md untouched for {days}d (>= {SKILL_ARCHIVE_HINT_DAYS}d) — verify relevance or archive if obsolete"
+                ),
+            });
+        }
+        (SkillStaleness::Stale, Some(days)) => {
+            findings.push(AuditFinding {
+                severity: FindingSeverity::Warn,
+                rule: "skill_stale".to_string(),
+                line: None,
+                message: format!(
+                    "SKILL.md untouched for {days}d (>= {SKILL_STALE_WARN_DAYS}d) — consider refreshing during self-review"
+                ),
+            });
+        }
+        _ => {}
     }
 
     // 2. Scan for risky shell/exfiltration and credential-read patterns
@@ -227,9 +288,17 @@ pub fn audit_skill_content(path: &Path, content: &str) -> SkillAuditResult {
         path: path.display().to_string(),
         name,
         bytes,
+        age_days,
+        staleness,
         status,
         findings,
     }
+}
+
+fn file_age_days(path: &Path) -> Option<u64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let elapsed = SystemTime::now().duration_since(modified).ok()?;
+    Some(elapsed.as_secs() / 86_400)
 }
 
 /// Audit all discovered `SKILL.md` files across one or more root directories.
@@ -251,7 +320,8 @@ pub fn audit_skill_roots(roots: &[PathBuf]) -> Result<SkillsAuditReport> {
     for path in files {
         let content = std::fs::read_to_string(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        let res = audit_skill_content(&path, &content);
+        let age_days = file_age_days(&path);
+        let res = audit_skill_content_with_age(&path, &content, age_days);
         for f in &res.findings {
             match f.severity {
                 FindingSeverity::High => high_findings += 1,

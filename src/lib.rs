@@ -15,6 +15,7 @@ pub mod memory;
 pub mod outbox;
 pub mod peer;
 pub mod retry;
+pub mod schedules;
 pub mod self_review;
 pub mod session;
 pub mod skills_audit;

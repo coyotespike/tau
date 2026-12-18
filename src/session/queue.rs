@@ -1026,6 +1026,16 @@ impl ProfileRunner {
         // Context bridge: atomically prepend strictly factual user-voice data lines for any
         // newly completed background jobs for this (profile, chat_id), excluding any job IDs
         // currently queued/running in an in-flight synthetic turn so we never double-bridge.
+        // Deterministic 0-LLM FTS5 prospective memory: match standing intents strictly against
+        // incoming human user text (skipped on synthetic/trigger/schedule/peer/self-review turns).
+        let standing_intent_block = crate::memory::match_and_format_standing_intents(
+            &self.db,
+            &self.profile_name,
+            &prompt_input.text,
+            now,
+        )
+        .await;
+
         let in_flight_ids: Vec<String> = self
             .in_flight_synthetic_jobs
             .lock()
@@ -1048,6 +1058,9 @@ impl ProfileRunner {
                 let prefix = format_context_bridge_lines(&completed_jobs);
                 prompt_input.text = format!("{prefix}\n{}", prompt_input.text);
             }
+        }
+        if let Some(intent_block) = standing_intent_block {
+            prompt_input.text = format!("{intent_block}\n\n{}", prompt_input.text);
         }
 
         session_row.last_activity_at = now;

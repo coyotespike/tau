@@ -25,7 +25,7 @@ use tau::board::{
 };
 use tau::chat_update::{set_daemon_config_path, validate_update_source_dir};
 use tau::config::{expand_tilde, expand_tilde_str, BackendKind, KanbanMode, ResolvedConfig};
-use tau::db::{unix_now, Db};
+use tau::db::{unix_now, Db, ScheduleRow, StandingIntentRow};
 use tau::doctor::{collect_insights, format_doctor_report, format_insights_report, run_doctor};
 use tau::http::{resolve_http_tokens, run_deferred_delivery_loop, serve_http, HttpState};
 use tau::init::{run_init, InitOptions};
@@ -33,11 +33,14 @@ use tau::jobs::JobManager;
 use tau::kanban::KanbanDispatcher;
 use tau::memory::{
     memory_expire, memory_get, memory_supersede, parse_duration_spec, MemoryStore, SearchRequest,
+    STANDING_INTENT_DEFAULT_COOLDOWN_SECS, STANDING_INTENT_DEFAULT_MAX_FIRES,
+    STANDING_INTENT_DEFAULT_TTL_DAYS,
 };
 use tau::peer::{
     format_peer_card_status, format_peer_delegate, format_peer_list, format_peer_ping, list_peers,
     PeerCardRequest, PeerClient, PeerDelegateRequest,
 };
+use tau::schedules::{compute_next_run_unix, resolve_schedule_tz, run_scheduler_loop};
 use tau::self_review::{rollback_review_snapshot, state_dir_from_db_path};
 use tau::session::ProfileRunner;
 use tau::skills_audit::{audit_skill_roots, format_skills_audit_report};
@@ -268,17 +271,20 @@ enum Commands {
         #[arg(long)]
         token_name: Option<String>,
     },
-    /// Send a photo or document via localhost HTTP `/send-media`
+    /// Send a photo, document, or inline video via localhost HTTP `/send-media`
     SendMedia {
         #[arg(long)]
         profile: String,
-        /// Media kind: photo | document
+        /// Media kind: photo | document | video
         #[arg(long)]
         kind: String,
         #[arg(long)]
         path: PathBuf,
         #[arg(long)]
         caption: Option<String>,
+        /// Optional JPEG thumbnail path (<= 200 KiB) when `--kind video`
+        #[arg(long)]
+        thumbnail: Option<PathBuf>,
         #[arg(long)]
         chat_id: Option<i64>,
         #[arg(long)]
@@ -317,6 +323,24 @@ enum Commands {
 
         #[command(subcommand)]
         action: BoardAction,
+    },
+    /// Manage 0-LLM FTS5 standing intents (prospective reminders matched on incoming user turns)
+    Intent {
+        /// Override path to tau.sqlite state database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        #[command(subcommand)]
+        action: IntentAction,
+    },
+    /// Manage lean built-in cron/interval schedules (`schedules` table in tau.sqlite)
+    Schedule {
+        /// Override path to tau.sqlite state database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        #[command(subcommand)]
+        action: ScheduleAction,
     },
     /// Native SQLite FTS5 memory index and deterministic workspace hygiene primitives
     Memory {
@@ -675,6 +699,127 @@ enum PeerAction {
         /// Optional cohort ID grouping this remote peer job with sibling jobs
         #[arg(long = "cohort")]
         cohort_id: Option<String>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum IntentAction {
+    /// Add a standing intent (0-LLM FTS5 prospective reminder)
+    Add {
+        /// Profile scope (default `*` matches all profiles)
+        #[arg(long, default_value = "*")]
+        profile: String,
+        /// Keywords / topic phrase matched via FTS5 against incoming user messages
+        #[arg(long)]
+        trigger: String,
+        /// Actionable reminder note surfaced inside `<standing_intents>` when matched
+        #[arg(long)]
+        note: String,
+        /// Optional explicit ID slug (auto-generated if omitted)
+        #[arg(long)]
+        id: Option<String>,
+        /// Maximum times this intent may fire (0 = unlimited; default 3)
+        #[arg(long, default_value_t = STANDING_INTENT_DEFAULT_MAX_FIRES)]
+        max_fires: u32,
+        /// Minimum seconds between repeated fires (default 86400 = 24h)
+        #[arg(long, default_value_t = STANDING_INTENT_DEFAULT_COOLDOWN_SECS)]
+        cooldown_secs: i64,
+        /// Expiration window in days (0 = never expires; default 90)
+        #[arg(long, default_value_t = STANDING_INTENT_DEFAULT_TTL_DAYS)]
+        ttl_days: i64,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// List standing intents
+    List {
+        /// Optional profile filter
+        #[arg(long)]
+        profile: Option<String>,
+        /// Include expired, exhausted, or disabled intents
+        #[arg(long, default_value_t = false)]
+        all: bool,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Remove a standing intent by ID
+    Remove {
+        id: String,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ScheduleAction {
+    /// Add or update a built-in cron/interval schedule
+    Add {
+        /// Target profile name
+        #[arg(long)]
+        profile: String,
+        /// Cron expression (e.g. `0 17 * * 0`, `@daily`, `@weekly`, or `@every 30m`)
+        #[arg(long)]
+        cron: String,
+        /// User-voice prompt to execute when due
+        #[arg(long)]
+        prompt: String,
+        /// Optional explicit schedule ID (auto-generated if omitted)
+        #[arg(long)]
+        id: Option<String>,
+        /// Execution target: isolated | active_chat
+        #[arg(long, default_value = "isolated")]
+        target: String,
+        /// Optional IANA timezone override (e.g. America/Chicago; defaults to hub.timezone)
+        #[arg(long)]
+        tz: Option<String>,
+        /// Create schedule in disabled state
+        #[arg(long, default_value_t = false)]
+        disabled: bool,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// List configured built-in schedules
+    List {
+        #[arg(long)]
+        profile: Option<String>,
+        /// Include disabled schedules
+        #[arg(long, default_value_t = false)]
+        all: bool,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Enable a schedule and compute its next future tick
+    Enable {
+        id: String,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Disable a schedule without deleting it
+    Disable {
+        id: String,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Permanently remove a schedule by ID
+    Remove {
+        id: String,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Trigger a schedule immediately on the running daemon (`POST /schedules/run`)
+    RunNow {
+        id: String,
+        #[arg(long)]
+        token_name: Option<String>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Mute repeated failure alerts for a schedule for N hours (default 24h)
+    Ack {
+        id: String,
+        #[arg(long, default_value_t = 24)]
+        hours: u64,
         #[arg(long, default_value_t = false)]
         json: bool,
     },
@@ -1065,6 +1210,19 @@ async fn main() -> Result<()> {
     if let Commands::Kv { db, ns, action } = cli.command {
         let state_db_path = resolve_state_db_path(db, &cli.config)?;
         return run_kv_command(&state_db_path, &ns, action).await;
+    }
+
+    // Handle `tau intent` before strict config loading so `--db <PATH>` works standalone.
+    if let Commands::Intent { db, action } = cli.command {
+        let state_db_path = resolve_state_db_path(db, &cli.config)?;
+        return run_intent_command(&state_db_path, action).await;
+    }
+
+    // Handle `tau schedule` before strict config loading so `--db <PATH>` works standalone
+    // (only `run-now` needs config to contact the running daemon's HTTP endpoint).
+    if let Commands::Schedule { db, action } = cli.command {
+        let state_db_path = resolve_state_db_path(db, &cli.config)?;
+        return run_schedule_command(&state_db_path, &cli.config, action).await;
     }
 
     // Handle `tau browser` before strict config loading so `--cdp-url` works standalone.
@@ -1865,23 +2023,31 @@ async fn main() -> Result<()> {
             kind,
             path,
             caption,
+            thumbnail,
             chat_id,
             token_name,
         } => {
             let norm_kind = kind.trim().to_ascii_lowercase();
-            if norm_kind != "photo" && norm_kind != "document" {
-                bail!("invalid --kind '{kind}' (expected photo|document)");
+            if norm_kind != "photo" && norm_kind != "document" && norm_kind != "video" {
+                bail!("invalid --kind '{kind}' (expected photo|document|video)");
             }
-            let path_str = if path.to_string_lossy().starts_with('~') {
-                expand_tilde(&path)?.display().to_string()
-            } else if path.is_relative() {
-                std::env::current_dir()
-                    .context("failed to read current working directory")?
-                    .join(&path)
-                    .display()
-                    .to_string()
-            } else {
-                path.display().to_string()
+            let resolve_cli_path = |p: &Path| -> Result<String> {
+                if p.to_string_lossy().starts_with('~') {
+                    Ok(expand_tilde(p)?.display().to_string())
+                } else if p.is_relative() {
+                    Ok(std::env::current_dir()
+                        .context("failed to read current working directory")?
+                        .join(p)
+                        .display()
+                        .to_string())
+                } else {
+                    Ok(p.display().to_string())
+                }
+            };
+            let path_str = resolve_cli_path(&path)?;
+            let thumb_str = match thumbnail.as_ref() {
+                Some(tp) => Some(resolve_cli_path(tp)?),
+                None => None,
             };
 
             let (bind, secret) =
@@ -1892,6 +2058,7 @@ async fn main() -> Result<()> {
                 "kind": norm_kind,
                 "path": path_str,
                 "caption": caption,
+                "thumbnail": thumb_str,
                 "chat_id": chat_id,
             });
             let resp = reqwest::Client::new()
@@ -2179,6 +2346,8 @@ async fn main() -> Result<()> {
         Commands::Init { .. }
         | Commands::Board { .. }
         | Commands::Kv { .. }
+        | Commands::Intent { .. }
+        | Commands::Schedule { .. }
         | Commands::Skills { .. }
         | Commands::Browser { .. }
         | Commands::Memory { .. }
@@ -3049,6 +3218,358 @@ async fn run_kv_command(state_db_path: &Path, ns: &str, action: KvAction) -> Res
     }
 }
 
+async fn run_intent_command(state_db_path: &Path, action: IntentAction) -> Result<()> {
+    let db = Db::open(state_db_path)?;
+    match action {
+        IntentAction::Add {
+            profile,
+            trigger,
+            note,
+            id,
+            max_fires,
+            cooldown_secs,
+            ttl_days,
+            json: as_json,
+        } => {
+            let trig = trigger.trim();
+            let act = note.trim();
+            if trig.is_empty() {
+                bail!("--trigger cannot be empty");
+            }
+            if act.is_empty() {
+                bail!("--note cannot be empty");
+            }
+            let now = unix_now();
+            let expires_at = if ttl_days <= 0 {
+                0
+            } else {
+                now.saturating_add(ttl_days.saturating_mul(86_400))
+            };
+            let intent_id = id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    let short = &uuid::Uuid::new_v4().simple().to_string()[..8];
+                    format!("int-{short}")
+                });
+            let row = StandingIntentRow {
+                id: intent_id.clone(),
+                profile_name: profile.trim().to_string(),
+                trigger_terms: trig.to_string(),
+                action_note: act.to_string(),
+                max_fires,
+                fire_count: 0,
+                cooldown_secs: cooldown_secs.max(0),
+                last_fired_at: 0,
+                created_at: now,
+                expires_at,
+                enabled: true,
+            };
+            db.insert_standing_intent(row.clone()).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&row)?);
+            } else {
+                println!(
+                    "added standing intent {} (profile={}, trigger={:?})",
+                    row.id, row.profile_name, row.trigger_terms
+                );
+            }
+            Ok(())
+        }
+        IntentAction::List {
+            profile,
+            all,
+            json: as_json,
+        } => {
+            let rows = db.list_standing_intents(profile, all).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else if rows.is_empty() {
+                println!("(no standing intents)");
+            } else {
+                for r in rows {
+                    let fires = if r.max_fires == 0 {
+                        format!("{}/∞", r.fire_count)
+                    } else {
+                        format!("{}/{}", r.fire_count, r.max_fires)
+                    };
+                    println!(
+                        "{} [profile={}, fires={}] trigger={:?} -> {}",
+                        r.id, r.profile_name, fires, r.trigger_terms, r.action_note
+                    );
+                }
+            }
+            Ok(())
+        }
+        IntentAction::Remove { id, json: as_json } => {
+            let removed = db.remove_standing_intent(id.clone()).await?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "id": id,
+                        "removed": removed,
+                    }))?
+                );
+            } else if removed {
+                println!("removed {id}");
+            } else {
+                println!("not_found");
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn run_schedule_command(
+    state_db_path: &Path,
+    config_path: &Path,
+    action: ScheduleAction,
+) -> Result<()> {
+    let default_tz = expand_tilde(config_path)
+        .ok()
+        .and_then(|p| ResolvedConfig::load(&p).ok())
+        .map(|c| c.raw.hub.timezone.clone())
+        .unwrap_or_else(|| "UTC".to_string());
+
+    match action {
+        ScheduleAction::Add {
+            profile,
+            cron,
+            prompt,
+            id,
+            target,
+            tz,
+            disabled,
+            json: as_json,
+        } => {
+            let norm_target = target.trim().to_ascii_lowercase();
+            if norm_target != "isolated" && norm_target != "active_chat" {
+                bail!("invalid --target '{target}' (expected isolated|active_chat)");
+            }
+            let prompt_trimmed = prompt.trim();
+            if prompt_trimmed.is_empty() {
+                bail!("--prompt cannot be empty");
+            }
+            tau::kanban::lint_prompt_is_compliant(prompt_trimmed)?;
+            let tz_str = tz.unwrap_or_else(|| default_tz.clone());
+            let parsed_tz = resolve_schedule_tz(&tz_str, &default_tz)?;
+            let now = unix_now();
+            let next_run_at = compute_next_run_unix(&cron, parsed_tz, now)?;
+            let sched_id = id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    let short = &uuid::Uuid::new_v4().simple().to_string()[..8];
+                    format!("sched-{short}")
+                });
+            let row = ScheduleRow {
+                id: sched_id.clone(),
+                profile_name: profile.trim().to_string(),
+                target: norm_target.clone(),
+                cron_expr: cron.trim().to_string(),
+                timezone: parsed_tz.name().to_string(),
+                prompt: prompt_trimmed.to_string(),
+                next_run_at,
+                last_run_at: 0,
+                missed_count: 0,
+                quota_hold_until: 0,
+                consecutive_errors: 0,
+                last_error_sig: None,
+                incident_acked_until: 0,
+                session_bound: norm_target == "active_chat",
+                enabled: !disabled,
+                created_at: now,
+                updated_at: now,
+            };
+            let db = Db::open(state_db_path)?;
+            db.insert_schedule(row.clone()).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&row)?);
+            } else {
+                let next_iso = DateTime::<Utc>::from_timestamp(row.next_run_at, 0)
+                    .map(|dt| dt.with_timezone(&parsed_tz).to_rfc3339())
+                    .unwrap_or_else(|| row.next_run_at.to_string());
+                println!(
+                    "saved schedule {} (profile={}, cron={:?}, tz={}, next={})",
+                    row.id, row.profile_name, row.cron_expr, row.timezone, next_iso
+                );
+            }
+            Ok(())
+        }
+        ScheduleAction::List {
+            profile,
+            all,
+            json: as_json,
+        } => {
+            let db = Db::open(state_db_path)?;
+            let rows = db.list_schedules(profile, all).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else if rows.is_empty() {
+                println!("(no schedules)");
+            } else {
+                for r in rows {
+                    let state = if r.enabled { "enabled" } else { "disabled" };
+                    let tz = resolve_schedule_tz(&r.timezone, &default_tz).unwrap_or(chrono_tz::UTC);
+                    let next_iso = DateTime::<Utc>::from_timestamp(r.next_run_at, 0)
+                        .map(|dt| dt.with_timezone(&tz).format("%Y-%m-%d %H:%M %Z").to_string())
+                        .unwrap_or_else(|| r.next_run_at.to_string());
+                    let err_suffix = if r.consecutive_errors > 0 {
+                        format!(", errors={}", r.consecutive_errors)
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "{} [{state}, profile={}, target={}, cron={:?}, next={}{err_suffix}] {}",
+                        r.id,
+                        r.profile_name,
+                        r.target,
+                        r.cron_expr,
+                        next_iso,
+                        r.prompt.chars().take(72).collect::<String>()
+                    );
+                }
+            }
+            Ok(())
+        }
+        ScheduleAction::Enable { id, json: as_json } => {
+            let db = Db::open(state_db_path)?;
+            let Some(sched) = db.get_schedule(id.clone()).await? else {
+                bail!("schedule '{id}' not found");
+            };
+            let tz = resolve_schedule_tz(&sched.timezone, &default_tz)?;
+            let next_run_at = compute_next_run_unix(&sched.cron_expr, tz, unix_now())?;
+            db.set_schedule_enabled(id.clone(), true, Some(next_run_at))
+                .await?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "id": id,
+                        "enabled": true,
+                        "next_run_at": next_run_at,
+                    }))?
+                );
+            } else {
+                println!("enabled {id} (next_run_at={next_run_at})");
+            }
+            Ok(())
+        }
+        ScheduleAction::Disable { id, json: as_json } => {
+            let db = Db::open(state_db_path)?;
+            let updated = db.set_schedule_enabled(id.clone(), false, None).await?;
+            if !updated {
+                bail!("schedule '{id}' not found");
+            }
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "id": id,
+                        "enabled": false,
+                    }))?
+                );
+            } else {
+                println!("disabled {id}");
+            }
+            Ok(())
+        }
+        ScheduleAction::Remove { id, json: as_json } => {
+            let db = Db::open(state_db_path)?;
+            let removed = db.remove_schedule(id.clone()).await?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "id": id,
+                        "removed": removed,
+                    }))?
+                );
+            } else if removed {
+                println!("removed {id}");
+            } else {
+                println!("not_found");
+            }
+            Ok(())
+        }
+        ScheduleAction::Ack {
+            id,
+            hours,
+            json: as_json,
+        } => {
+            let db = Db::open(state_db_path)?;
+            let acked_until = unix_now().saturating_add((hours.max(1) as i64).saturating_mul(3600));
+            let updated = db.ack_schedule_incident(id.clone(), acked_until).await?;
+            if !updated {
+                bail!("schedule '{id}' not found");
+            }
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "id": id,
+                        "incident_acked_until": acked_until,
+                    }))?
+                );
+            } else {
+                println!("acknowledged alerts for {id} for {hours}h");
+            }
+            Ok(())
+        }
+        ScheduleAction::RunNow {
+            id,
+            token_name,
+            json: as_json,
+        } => {
+            let db = Db::open(state_db_path)?;
+            let Some(sched) = db.get_schedule(id.clone()).await? else {
+                bail!("schedule '{id}' not found");
+            };
+            let cfg_path = expand_tilde(config_path)?;
+            let cfg = ResolvedConfig::load(&cfg_path)?;
+            let (bind, secret) = resolve_scoped_token(
+                &cfg,
+                token_name.as_deref(),
+                &sched.profile_name,
+                None,
+                false,
+            )?;
+            let url = format!("http://{bind}/schedules/run");
+            let resp = reqwest::Client::new()
+                .post(&url)
+                .header("Authorization", format!("Bearer {secret}"))
+                .json(&json!({ "schedule_id": id }))
+                .send()
+                .await
+                .with_context(|| format!("failed POST to {url}"))?;
+            let status = resp.status();
+            let resp_text = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                bail!("schedule run-now failed ({status}): {resp_text}");
+            }
+            if as_json {
+                println!("{resp_text}");
+            } else {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&resp_text).unwrap_or_else(|_| json!({"raw": resp_text}));
+                println!(
+                    "schedule {} -> {}",
+                    sched.id,
+                    parsed
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("ok")
+                );
+                if let Some(preview) = parsed.get("output_preview").and_then(|v| v.as_str()) {
+                    println!("{preview}");
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 fn resolve_board_db_path(explicit_db: Option<PathBuf>, config_path: &Path) -> Result<PathBuf> {
     if let Some(p) = explicit_db {
         return expand_tilde(&p);
@@ -3852,6 +4373,14 @@ async fn run_daemon(cfg: Arc<ResolvedConfig>) -> Result<()> {
         Arc::clone(&runners),
         shutdown_rx.clone(),
     ));
+
+    // Lean built-in cron/interval scheduler loop (`schedules` table, zero heartbeats)
+    handles.push(tokio::spawn(run_scheduler_loop(
+        Arc::clone(&cfg),
+        db.clone(),
+        Arc::clone(&runners),
+        shutdown_rx.clone(),
+    )));
 
     // Localhost HTTP `/trigger`, `/send-message`, `/send-media`, `/usage`, and `/health` API
     if let Some(ref http_cfg) = cfg.raw.http {
@@ -4805,5 +5334,122 @@ mod tests {
             }
             other => panic!("expected Board::Create, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cli_parses_milestone3_intent_schedule_and_video_media_flags() {
+        let i_add = Cli::try_parse_from([
+            "tau",
+            "intent",
+            "add",
+            "--profile",
+            "main",
+            "--trigger",
+            "deploy pi5",
+            "--note",
+            "Run glibc baseline check before tagging",
+            "--max-fires",
+            "5",
+            "--cooldown-secs",
+            "3600",
+            "--ttl-days",
+            "30",
+        ])
+        .unwrap();
+        assert!(matches!(
+            i_add.command,
+            Commands::Intent {
+                action: IntentAction::Add {
+                    ref profile,
+                    ref trigger,
+                    max_fires: 5,
+                    cooldown_secs: 3600,
+                    ttl_days: 30,
+                    ..
+                },
+                ..
+            } if profile == "main" && trigger == "deploy pi5"
+        ));
+
+        let i_list = Cli::try_parse_from(["tau", "intent", "list", "--all", "--json"]).unwrap();
+        assert!(matches!(
+            i_list.command,
+            Commands::Intent {
+                action: IntentAction::List {
+                    all: true,
+                    json: true,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        let i_rm = Cli::try_parse_from(["tau", "intent", "remove", "int-1234"]).unwrap();
+        assert!(matches!(
+            i_rm.command,
+            Commands::Intent {
+                action: IntentAction::Remove { ref id, .. },
+                ..
+            } if id == "int-1234"
+        ));
+
+        let s_add = Cli::try_parse_from([
+            "tau",
+            "schedule",
+            "add",
+            "--id",
+            "weekly-ux",
+            "--profile",
+            "main",
+            "--cron",
+            "0 17 * * 0",
+            "--tz",
+            "America/Chicago",
+            "--prompt",
+            "Run weekly breakthrough UX sweep",
+        ])
+        .unwrap();
+        assert!(matches!(
+            s_add.command,
+            Commands::Schedule {
+                action: ScheduleAction::Add {
+                    id: Some(ref sid),
+                    ref profile,
+                    ref cron,
+                    ..
+                },
+                ..
+            } if sid == "weekly-ux" && profile == "main" && cron == "0 17 * * 0"
+        ));
+
+        for sub in ["enable", "disable", "remove", "run-now"] {
+            let parsed = Cli::try_parse_from(["tau", "schedule", sub, "weekly-ux"]).unwrap();
+            assert!(matches!(parsed.command, Commands::Schedule { .. }));
+        }
+
+        let vid = Cli::try_parse_from([
+            "tau",
+            "send-media",
+            "--profile",
+            "main",
+            "--kind",
+            "video",
+            "--path",
+            "/tmp/brief.mp4",
+            "--thumbnail",
+            "/tmp/thumb.jpg",
+            "--caption",
+            "Daily Brief",
+        ])
+        .unwrap();
+        assert!(matches!(
+            vid.command,
+            Commands::SendMedia {
+                ref profile,
+                ref kind,
+                thumbnail: Some(_),
+                ..
+            } if profile == "main" && kind == "video"
+        ));
     }
 }
