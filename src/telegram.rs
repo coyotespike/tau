@@ -1,7 +1,8 @@
 //! Telegram Bot API client (reqwest rustls), chunk-before-HTML renderer, rate limiter, and attachment hygiene.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -35,6 +36,8 @@ pub struct TgMessage {
     pub message_id: i64,
     #[serde(default)]
     pub message_thread_id: Option<i64>,
+    #[serde(default)]
+    pub media_group_id: Option<String>,
     #[serde(default)]
     pub from: Option<TgUser>,
     pub chat: TgChat,
@@ -259,12 +262,157 @@ pub fn is_telegram_html_fallback_error(err: &anyhow::Error) -> bool {
         || msg.contains("too long")
 }
 
+/// Priority class for outbound Telegram API calls.
+/// `High` calls (final replies, media, approval cards) are paced reliably and retry once on 429.
+/// `Expendable` calls (typing indicators, live `sendMessageDraft` frames, streaming preview edits)
+/// are dropped/coalesced under rate pressure or whenever high-priority sends are queued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendPriority {
+    High,
+    Expendable,
+}
+
+const EXPENDABLE_DRAFT_MIN_GAP_MS: u64 = 800;
+const EXPENDABLE_TYPING_MIN_GAP_MS: u64 = 3_500;
+const EXPENDABLE_MAX_PER_CHAT_PER_MIN: usize = 15;
+
+#[derive(Default)]
+struct FloodBudgetState {
+    rate_pressure_until: Option<Instant>,
+    per_chat_last_draft: HashMap<i64, Instant>,
+    per_chat_last_typing: HashMap<i64, Instant>,
+    per_chat_window: HashMap<i64, VecDeque<Instant>>,
+}
+
+/// Priority-aware flood controller that protects high-priority final Telegram deliveries from
+/// being stalled or rate-limited by expendable streaming drafts and typing indicators.
+pub struct DraftFloodController {
+    high_priority_waiters: AtomicUsize,
+    dropped_expendable: AtomicU64,
+    state: std::sync::Mutex<FloodBudgetState>,
+}
+
+struct HighPriorityGuard<'a>(&'a DraftFloodController);
+
+impl Drop for HighPriorityGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .high_priority_waiters
+            .fetch_sub(1, Ordering::Release);
+    }
+}
+
+impl Default for DraftFloodController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DraftFloodController {
+    pub fn new() -> Self {
+        Self {
+            high_priority_waiters: AtomicUsize::new(0),
+            dropped_expendable: AtomicU64::new(0),
+            state: std::sync::Mutex::new(FloodBudgetState::default()),
+        }
+    }
+
+    fn begin_high_priority(&self) -> HighPriorityGuard<'_> {
+        self.high_priority_waiters.fetch_add(1, Ordering::AcqRel);
+        HighPriorityGuard(self)
+    }
+
+    pub fn record_rate_pressure(&self, retry_after_secs: u64, now: Instant) {
+        let dur = Duration::from_secs(retry_after_secs.clamp(5, 60));
+        let until = now + dur;
+        if let Ok(mut st) = self.state.lock() {
+            match st.rate_pressure_until {
+                Some(existing) if existing >= until => {}
+                _ => st.rate_pressure_until = Some(until),
+            }
+        }
+    }
+
+    pub fn is_under_rate_pressure(&self, now: Instant) -> bool {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|st| st.rate_pressure_until)
+            .is_some_and(|until| now < until)
+    }
+
+    pub fn record_dropped_expendable(&self) {
+        self.dropped_expendable.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn dropped_expendable_count(&self) -> u64 {
+        self.dropped_expendable.load(Ordering::Relaxed)
+    }
+
+    /// Decide whether an expendable draft/preview/typing frame may be transmitted right now.
+    /// Returns `false` (dropping/coalescing the frame) if:
+    /// - any high-priority send is queued/in-flight,
+    /// - the bot is in a post-429 rate-pressure cooldown window,
+    /// - the per-chat min interval (800ms draft / 3.5s typing) has not elapsed, or
+    /// - the per-chat rolling 60s expendable budget (15 frames) is exhausted.
+    pub fn try_acquire_expendable(&self, chat_id: i64, is_typing: bool, now: Instant) -> bool {
+        if self.high_priority_waiters.load(Ordering::Acquire) > 0 {
+            self.record_dropped_expendable();
+            return false;
+        }
+        let Ok(mut st) = self.state.lock() else {
+            self.record_dropped_expendable();
+            return false;
+        };
+        if st.rate_pressure_until.is_some_and(|until| now < until) {
+            self.record_dropped_expendable();
+            return false;
+        }
+        let min_gap = Duration::from_millis(if is_typing {
+            EXPENDABLE_TYPING_MIN_GAP_MS
+        } else {
+            EXPENDABLE_DRAFT_MIN_GAP_MS
+        });
+        let last_map = if is_typing {
+            &st.per_chat_last_typing
+        } else {
+            &st.per_chat_last_draft
+        };
+        if let Some(prev) = last_map.get(&chat_id) {
+            if now.saturating_duration_since(*prev) < min_gap {
+                self.record_dropped_expendable();
+                return false;
+            }
+        }
+
+        let window = st.per_chat_window.entry(chat_id).or_default();
+        let cutoff = now.checked_sub(Duration::from_secs(60));
+        if let Some(c) = cutoff {
+            while window.front().is_some_and(|&ts| ts < c) {
+                window.pop_front();
+            }
+        }
+        if window.len() >= EXPENDABLE_MAX_PER_CHAT_PER_MIN {
+            self.record_dropped_expendable();
+            return false;
+        }
+        window.push_back(now);
+        if is_typing {
+            st.per_chat_last_typing.insert(chat_id, now);
+        } else {
+            st.per_chat_last_draft.insert(chat_id, now);
+        }
+        true
+    }
+}
+
 pub struct TelegramClient {
     bot_id: String,
     token: String,
     api_base: String,
     http: Client,
     rate_lock: Mutex<Instant>,
+    flood: DraftFloodController,
 }
 
 impl TelegramClient {
@@ -283,11 +431,16 @@ impl TelegramClient {
             api_base: api_base.trim_end_matches('/').to_string(),
             http,
             rate_lock: Mutex::new(Instant::now() - Duration::from_secs(5)),
+            flood: DraftFloodController::new(),
         })
     }
 
     pub fn bot_id(&self) -> &str {
         &self.bot_id
+    }
+
+    pub fn flood_controller(&self) -> &DraftFloodController {
+        &self.flood
     }
 
     fn endpoint(&self, method: &str) -> String {
@@ -304,10 +457,74 @@ impl TelegramClient {
         *last = Instant::now();
     }
 
-    async fn call<T: for<'de> Deserialize<'de>>(&self, method: &str, body: &Value) -> Result<T> {
-        if method != "getUpdates" {
-            self.pace_send().await;
+    /// Execute an expendable Telegram API call (typing action, draft frame, preview edit).
+    /// Drops immediately (returning `Ok(None)`) under rate pressure, per-chat budget exhaustion,
+    /// or whenever any high-priority send is active so final replies are never delayed.
+    /// Intentionally does NOT acquire or mutate `rate_lock`, so expendable typing/draft frames
+    /// neither delay high-priority sends nor starve each other on turn start.
+    async fn call_expendable<T: for<'de> Deserialize<'de>>(
+        &self,
+        method: &str,
+        chat_id: i64,
+        is_typing: bool,
+        body: &Value,
+    ) -> Result<Option<T>> {
+        let now = Instant::now();
+        if !self.flood.try_acquire_expendable(chat_id, is_typing, now) {
+            debug!(method, chat_id, "dropped expendable Telegram frame under flood control");
+            return Ok(None);
         }
+
+        let resp = self
+            .http
+            .post(self.endpoint(method))
+            .timeout(Duration::from_secs(10))
+            .json(body)
+            .send()
+            .await
+            .with_context(|| format!("Telegram HTTP error on {method}"))?;
+
+        let status = resp.status();
+        let env: TgEnvelope<T> = resp
+            .json()
+            .await
+            .with_context(|| format!("Telegram invalid JSON on {method} ({status})"))?;
+
+        if env.ok {
+            return Ok(env.result);
+        }
+
+        if env.error_code == Some(429) {
+            let wait = env
+                .parameters
+                .and_then(|p| p.retry_after)
+                .unwrap_or(5)
+                .min(60);
+            self.flood.record_rate_pressure(wait, Instant::now());
+            warn!(
+                method,
+                chat_id,
+                retry_after = wait,
+                "Telegram 429 on expendable frame; suppressing drafts during cooldown"
+            );
+            return Ok(None);
+        }
+
+        bail!(
+            "Telegram API error on {method} (code {:?}): {}",
+            env.error_code,
+            env.description.unwrap_or_else(|| "unknown".to_string())
+        );
+    }
+
+    async fn call<T: for<'de> Deserialize<'de>>(&self, method: &str, body: &Value) -> Result<T> {
+        let _hp_guard = if method != "getUpdates" {
+            let g = self.flood.begin_high_priority();
+            self.pace_send().await;
+            Some(g)
+        } else {
+            None
+        };
         for attempt in 0..2 {
             let resp = self
                 .http
@@ -335,6 +552,7 @@ impl TelegramClient {
                     .and_then(|p| p.retry_after)
                     .unwrap_or(3)
                     .min(30);
+                self.flood.record_rate_pressure(wait, Instant::now());
                 warn!(method, retry_after = wait, "Telegram 429 rate limited; backing off");
                 tokio::time::sleep(Duration::from_secs(wait)).await;
                 continue;
@@ -426,7 +644,9 @@ impl TelegramClient {
         if let Some(tid) = normalize_thread_id(thread_id) {
             body["message_thread_id"] = json!(tid);
         }
-        let _ = self.call::<Value>("sendChatAction", &body).await;
+        let _ = self
+            .call_expendable::<Value>("sendChatAction", chat_id, true, &body)
+            .await;
     }
 
     /// Best-effort non-blocking reaction ack (`setMessageReaction`).
@@ -466,8 +686,8 @@ impl TelegramClient {
     }
 
     /// Native DM draft streaming via Bot API 9.3+ `sendMessageDraft`.
-    /// Callers should catch any error (e.g. 400/404 on older servers or non-private chats)
-    /// and automatically fall back to classic `sendMessage` + `editMessageText`.
+    /// Runs under expendable priority flood control so rate pressure drops frames cleanly
+    /// without delaying high-priority final replies or falsely triggering fallback mode.
     pub async fn send_message_draft(
         &self,
         chat_id: i64,
@@ -489,7 +709,10 @@ impl TelegramClient {
                 if let Some(tid) = norm_thread {
                     body["message_thread_id"] = json!(tid);
                 }
-                match self.call::<Value>("sendMessageDraft", &body).await {
+                match self
+                    .call_expendable::<Value>("sendMessageDraft", chat_id, false, &body)
+                    .await
+                {
                     Ok(_) => return Ok(()),
                     Err(e) if is_telegram_html_fallback_error(&e) => {
                         warn!(error = %e, "Telegram HTML sendMessageDraft rejected; retrying as plain text");
@@ -507,8 +730,59 @@ impl TelegramClient {
         if let Some(tid) = norm_thread {
             body["message_thread_id"] = json!(tid);
         }
-        let _: Value = self.call("sendMessageDraft", &body).await?;
+        let _ = self
+            .call_expendable::<Value>("sendMessageDraft", chat_id, false, &body)
+            .await?;
         Ok(())
+    }
+
+    /// Expendable streaming preview edit (`editMessageText`) subject to priority flood control.
+    /// Dropped cleanly under rate pressure or high-priority contention.
+    pub async fn edit_message_preview(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        text: &str,
+        parse_html: bool,
+    ) -> Result<()> {
+        if parse_html {
+            let html = markdown_to_telegram_html(text);
+            if html.chars().count() <= TELEGRAM_MAX_MESSAGE_CHARS {
+                let body = json!({
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "text": html,
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": true,
+                });
+                match self
+                    .call_expendable::<Value>("editMessageText", chat_id, false, &body)
+                    .await
+                {
+                    Ok(_) => return Ok(()),
+                    Err(e) if is_telegram_html_fallback_error(&e) => {
+                        warn!(error = %e, "Telegram HTML preview edit rejected; retrying as plain text");
+                    }
+                    Err(e) if e.to_string().contains("message is not modified") => return Ok(()),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        let plain: String = text.chars().take(TELEGRAM_MAX_MESSAGE_CHARS).collect();
+        let body = json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": plain,
+            "disable_web_page_preview": true,
+        });
+        match self
+            .call_expendable::<Value>("editMessageText", chat_id, false, &body)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) if e.to_string().contains("message is not modified") => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn send_message(
@@ -1428,5 +1702,50 @@ mod tests {
         assert_eq!(set_calls.lock().unwrap().len(), 1);
 
         srv.abort();
+    }
+
+    #[test]
+    fn draft_flood_controller_prioritizes_high_sends_and_coalesces_drafts() {
+        let fc = DraftFloodController::new();
+        let t0 = Instant::now();
+
+        // 1. First draft succeeds; rapid duplicate within 800ms is dropped/coalesced
+        assert!(fc.try_acquire_expendable(100, false, t0));
+        assert!(!fc.try_acquire_expendable(100, false, t0 + Duration::from_millis(200)));
+        assert!(fc.try_acquire_expendable(100, false, t0 + Duration::from_millis(850)));
+
+        // 2. Typing has its own 3.5s min gap
+        assert!(fc.try_acquire_expendable(100, true, t0 + Duration::from_millis(900)));
+        assert!(!fc.try_acquire_expendable(100, true, t0 + Duration::from_millis(2_000)));
+
+        // 3. Active high-priority waiter immediately drops expendable frames on any chat
+        {
+            let _guard = fc.begin_high_priority();
+            assert!(!fc.try_acquire_expendable(200, false, t0 + Duration::from_secs(5)));
+            assert!(!fc.try_acquire_expendable(200, true, t0 + Duration::from_secs(5)));
+        }
+        assert!(fc.try_acquire_expendable(200, false, t0 + Duration::from_secs(5)));
+
+        // 4. Rate-limit pressure suppresses all expendable frames until cooldown expires
+        fc.record_rate_pressure(10, t0 + Duration::from_secs(6));
+        assert!(fc.is_under_rate_pressure(t0 + Duration::from_secs(10)));
+        assert!(!fc.try_acquire_expendable(300, false, t0 + Duration::from_secs(10)));
+        assert!(fc.try_acquire_expendable(300, false, t0 + Duration::from_secs(17)));
+
+        // 5. Rolling 60s per-chat budget caps at 15 expendable frames
+        let base = t0 + Duration::from_secs(100);
+        for i in 0..EXPENDABLE_MAX_PER_CHAT_PER_MIN {
+            assert!(
+                fc.try_acquire_expendable(999, false, base + Duration::from_secs(i as u64)),
+                "frame {i} should fit in rolling budget"
+            );
+        }
+        assert!(
+            !fc.try_acquire_expendable(999, false, base + Duration::from_secs(20)),
+            "16th expendable frame within 60s must be dropped"
+        );
+        // After 61s the rolling window slides and allows again
+        assert!(fc.try_acquire_expendable(999, false, base + Duration::from_secs(61)));
+        assert!(fc.dropped_expendable_count() >= 6);
     }
 }

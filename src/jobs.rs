@@ -5,7 +5,7 @@
 //! wakes the originating interactive chat with a synthetic turn (default `"orchestrator"` mode) or
 //! posts directly to Telegram (`"direct"` mode / fallback), and reconciles stale jobs across restarts.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -547,20 +547,114 @@ pub fn detects_premature_surrender(output: &str) -> bool {
     ask_phrases.iter().any(|p| lower.contains(p))
 }
 
+/// Build a minimal, secret-free environment for `--verify` commands so inherited daemon
+/// variables (including `secrets.env` tokens) are never exposed to verification shells.
+pub fn build_verify_command_env(
+    workspace: &Path,
+    run_as_user: Option<&str>,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+
+    let path = std::env::var("PATH")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".to_string());
+    env.insert("PATH".to_string(), path);
+
+    if let Some(home) = crate::agy_perms::resolve_target_home(run_as_user) {
+        env.insert("HOME".to_string(), home.display().to_string());
+    } else if run_as_user.is_none() {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                env.insert("HOME".to_string(), home);
+            }
+        }
+    }
+
+    let lang = std::env::var("LANG")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "en_US.UTF-8".to_string());
+    env.insert("LANG".to_string(), lang);
+
+    let term = std::env::var("TERM")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "dumb".to_string());
+    env.insert("TERM".to_string(), term);
+
+    if let Some(user) = run_as_user {
+        env.insert("USER".to_string(), user.to_string());
+    } else {
+        if let Ok(user) = std::env::var("USER") {
+            if !user.trim().is_empty() {
+                env.insert("USER".to_string(), user);
+            }
+        }
+        if let Ok(tmpdir) = std::env::var("TMPDIR") {
+            if !tmpdir.trim().is_empty() {
+                env.insert("TMPDIR".to_string(), tmpdir);
+            }
+        }
+    }
+
+    env.insert(
+        "TAU_WORKSPACE".to_string(),
+        workspace.display().to_string(),
+    );
+    env
+}
+
 async fn run_verify_command(
     workspace: &Path,
     cmd: &str,
     timeout_secs: u64,
+    run_as_user: Option<&str>,
 ) -> (Option<i32>, String) {
-    let mut command = tokio::process::Command::new("sh");
+    let env = build_verify_command_env(workspace, run_as_user);
+    let mut command = if let Some(user) = run_as_user {
+        #[cfg(unix)]
+        {
+            let mut c = tokio::process::Command::new("/usr/bin/sudo");
+            c.arg("-n")
+                .arg("-u")
+                .arg(user)
+                .arg("--")
+                .arg("/bin/sh")
+                .arg("-c")
+                .arg(cmd);
+            if workspace.is_dir() && std::fs::read_dir(workspace).is_ok() {
+                c.current_dir(workspace);
+            } else {
+                c.current_dir("/tmp");
+            }
+            c
+        }
+        #[cfg(not(unix))]
+        {
+            return (
+                None,
+                format!("run_as_user ('{user}') is only supported on Unix platforms"),
+            );
+        }
+    } else {
+        let mut c = tokio::process::Command::new("/bin/sh");
+        c.arg("-c").arg(cmd).current_dir(workspace);
+        c
+    };
+
     command
-        .arg("-c")
-        .arg(cmd)
-        .current_dir(workspace)
+        .env_clear()
+        .envs(&env)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+
+    #[cfg(unix)]
+    {
+        command.process_group(0);
+    }
 
     let fut = command.output();
     match tokio::time::timeout(Duration::from_secs(timeout_secs.max(1)), fut).await {
@@ -981,6 +1075,7 @@ impl JobManager {
             let mut job_tool_calls: u32 = 0;
             let mut used_backend = backend_id.clone();
             let mut retried_empty = false;
+            let mut nudged_empty_after_tools = false;
             let mut nudges_used: u8 = 0;
             let watchdog_pivoted = Arc::new(AtomicBool::new(false));
             let total_timeout_secs = persistence_cfg
@@ -1211,6 +1306,44 @@ impl JobManager {
                                 continue;
                             }
 
+                            // 1-shot warm-session summary nudge when tool calls occurred (`tool_calls > 0`)
+                            // and the worker exited with empty final text (no cold replay of side effects).
+                            if job_tool_calls > 0
+                                && !nudged_empty_after_tools
+                                && warm_session.is_some()
+                                && !manager.is_shutting_down()
+                                && remaining_after >= 30
+                            {
+                                nudged_empty_after_tools = true;
+                                warn!(
+                                    profile = %profile_name,
+                                    job_id = %job_id_bg,
+                                    tool_calls = job_tool_calls,
+                                    "worker exited with empty output after tool calls; sending 1-shot warm summary nudge"
+                                );
+                                {
+                                    let mut st = state.lock().await;
+                                    st.current_activity = Some(
+                                        "nudging worker for final summary".to_string(),
+                                    );
+                                    st.push_event(
+                                        unix_now(),
+                                        "lifecycle",
+                                        format!(
+                                            "empty output after {job_tool_calls} tool call(s); sending 1-shot warm summary nudge"
+                                        ),
+                                        false,
+                                    );
+                                }
+                                current_input = PromptInput {
+                                    text: crate::retry::build_empty_after_tools_nudge(
+                                        job_tool_calls,
+                                    ),
+                                    attachments: Vec::new(),
+                                };
+                                continue;
+                            }
+
                             let mut st = state.lock().await;
                             st.status = "finishing".to_string();
                             let diag = if job_tool_calls == 0 {
@@ -1251,8 +1384,13 @@ impl JobManager {
                                 );
                             }
                             let verify_timeout = remaining_before_verify.clamp(5, 120);
-                            let (exit_code, verify_out) =
-                                run_verify_command(&workspace, vc, verify_timeout).await;
+                            let (exit_code, verify_out) = run_verify_command(
+                                &workspace,
+                                vc,
+                                verify_timeout,
+                                runner.profile_cfg.run_as_user.as_deref(),
+                            )
+                            .await;
                             if exit_code == Some(0) {
                                 let mut st = state.lock().await;
                                 st.push_event(
@@ -1461,12 +1599,17 @@ impl JobManager {
                 );
                 let mut delivered_to_chat = false;
                 if let Some(ref tg) = runner.tg {
-                    if tg
-                        .send_long_message_in_thread(chat_id, &direct_msg, None, None, thread_id)
-                        .await
-                        .is_ok()
+                    let req = crate::outbox::OutboxEnqueueRequest::immediate(
+                        profile_name.clone(),
+                        chat_id,
+                        thread_id,
+                        "job_direct",
+                        direct_msg.clone(),
+                    );
+                    if let Ok(outcome) =
+                        crate::outbox::deliver_or_enqueue(&manager.db, Some(tg), req).await
                     {
-                        delivered_to_chat = true;
+                        delivered_to_chat = outcome.is_delivered_or_queued();
                     }
                 }
                 let _ = manager
@@ -2280,12 +2423,15 @@ async fn deliver_job_completion(
         JobCompletionMode::Direct => {
             let mut delivered = false;
             if let Some(ref tg) = runner.tg {
-                if tg
-                    .send_long_message_in_thread(chat_id, &direct_msg, None, None, thread_id)
-                    .await
-                    .is_ok()
-                {
-                    delivered = true;
+                let req = crate::outbox::OutboxEnqueueRequest::immediate(
+                    runner.profile_name.clone(),
+                    chat_id,
+                    thread_id,
+                    "job_direct",
+                    direct_msg.clone(),
+                );
+                if let Ok(outcome) = crate::outbox::deliver_or_enqueue(db, Some(tg), req).await {
+                    delivered = outcome.is_delivered_or_queued();
                 }
             }
             let _ = db
@@ -3751,5 +3897,65 @@ mod tests {
         );
         assert!(exhausted.contains("[Action: retry budget exhausted (3/3)."));
         assert!(!exhausted.contains("--retry-of"));
+    }
+
+    #[test]
+    fn build_verify_command_env_is_minimal_and_respects_run_as_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = build_verify_command_env(dir.path(), None);
+        assert!(env.contains_key("PATH"));
+        assert!(env.contains_key("LANG"));
+        assert!(env.contains_key("TERM"));
+        assert_eq!(
+            env.get("TAU_WORKSPACE").map(String::as_str),
+            Some(dir.path().to_string_lossy().as_ref())
+        );
+        // Must only contain the explicit allowlisted keys
+        for k in env.keys() {
+            assert!(
+                matches!(
+                    k.as_str(),
+                    "PATH" | "HOME" | "LANG" | "TERM" | "USER" | "TMPDIR" | "TAU_WORKSPACE"
+                ),
+                "unexpected env key in verify env: {k}"
+            );
+        }
+
+        let sudo_env = build_verify_command_env(dir.path(), Some("nonexistent_tau_verify_user"));
+        assert_eq!(
+            sudo_env.get("USER").map(String::as_str),
+            Some("nonexistent_tau_verify_user")
+        );
+        assert!(
+            !sudo_env.contains_key("TMPDIR"),
+            "run_as_user verify env must not inherit daemon TMPDIR"
+        );
+        assert!(
+            !sudo_env.contains_key("HOME"),
+            "unresolvable run_as_user must not inherit daemon HOME"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_verify_command_clears_inherited_daemon_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        // Verify that inherited environment variables (such as CARGO_PKG_NAME or RUST_* set by
+        // the test harness, which stand in for daemon secrets.env vars) are NOT visible to sh -c.
+        let (code, out) = run_verify_command(
+            dir.path(),
+            "printf 'PKG=%s|WS=%s|PATH=%s' \"${CARGO_PKG_NAME:-}\" \"${TAU_WORKSPACE:-}\" \"${PATH:-}\"",
+            5,
+            None,
+        )
+        .await;
+        assert_eq!(code, Some(0), "verify command failed: {out}");
+        assert!(
+            out.starts_with("PKG=|WS="),
+            "inherited env variable leaked into verify command: {out}"
+        );
+        assert!(
+            out.contains(&dir.path().display().to_string()),
+            "TAU_WORKSPACE missing from verify command env: {out}"
+        );
     }
 }

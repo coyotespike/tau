@@ -23,7 +23,7 @@ use crate::board::{BoardStore, CreateTaskInput};
 use crate::config::{
     check_workspace_not_forbidden, expand_tilde_str, HttpTokenConfig, ResolvedConfig,
 };
-use crate::db::{unix_now, Db};
+use crate::db::Db;
 use crate::jobs::{DelegateRequest, JobStatusView, SteerError};
 use crate::session::{ProfileRunner, TriggerRequest};
 use crate::telegram::MAX_ATTACHMENT_BYTES;
@@ -2025,29 +2025,14 @@ pub async fn serve_http(
     Ok(())
 }
 
-/// Periodically deliver quiet-hours deferred notifications once `deliver_after` passes.
+/// Periodically deliver unified outbox entries (quiet-hours deferred notifications,
+/// crash-recovered replies, and transient send retries).
 pub async fn run_deferred_delivery_loop(
     db: Db,
     runners: Arc<HashMap<String, Arc<ProfileRunner>>>,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
-    loop {
-        tokio::select! {
-            _ = shutdown_rx.changed() => break,
-            _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {
-                if let Ok(due) = db.pop_due_deferred_notifications().await {
-                    for (_id, profile, chat_id, text) in due {
-                        if let Some(runner) = runners.get(&profile) {
-                            if let Some(ref tg) = runner.tg {
-                                let _ = tg.send_long_message(chat_id, &text, None, None).await;
-                            }
-                        }
-                    }
-                }
-                let _ = unix_now();
-            }
-        }
-    }
+    crate::outbox::run_outbox_loop(db, runners, shutdown_rx).await;
 }
 
 #[cfg(test)]

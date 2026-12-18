@@ -629,6 +629,7 @@ ack_reaction = "none"
     let msg1 = TgMessage {
         message_id: 1,
         message_thread_id: None,
+        media_group_id: None,
         from: Some(TgUser {
             id: 42,
             username: Some("owner".to_string()),
@@ -687,6 +688,7 @@ ack_reaction = "none"
     let msg2 = TgMessage {
         message_id: 2,
         message_thread_id: None,
+        media_group_id: None,
         from: Some(TgUser {
             id: 42,
             username: Some("owner".to_string()),
@@ -933,6 +935,7 @@ ack_reaction = "none"
     let make_msg = |id: i64, text: &str| TgMessage {
         message_id: id,
         message_thread_id: None,
+        media_group_id: None,
         from: Some(TgUser {
             id: 42,
             username: Some("owner".to_string()),
@@ -1136,6 +1139,7 @@ ack_reaction = "none"
     let msg = TgMessage {
         message_id: 50,
         message_thread_id: None,
+        media_group_id: None,
         from: Some(TgUser {
             id: 42,
             username: Some("owner".to_string()),
@@ -1284,6 +1288,7 @@ ack_reaction = "none"
     let msg = TgMessage {
         message_id: 77,
         message_thread_id: None,
+        media_group_id: None,
         from: Some(TgUser {
             id: 42,
             username: Some("owner".to_string()),

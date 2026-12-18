@@ -179,6 +179,26 @@ pub struct PendingRuleProposalRow {
     pub expires_at: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OutboundDeliveryRow {
+    pub id: String,
+    pub profile_name: String,
+    pub chat_id: i64,
+    pub thread_id: Option<i64>,
+    pub reply_to: Option<i64>,
+    pub edit_message_id: Option<i64>,
+    pub kind: String, // interactive | deferred | job_fallback | job_direct | notification
+    pub text: String,
+    pub status: String, // pending | attempting | delivered | failed
+    pub attempts: u32,
+    pub max_attempts: u32,
+    pub deliver_after: i64,
+    pub next_retry_at: i64,
+    pub created_at: i64,
+    pub delivered_at: Option<i64>,
+    pub last_error: Option<String>,
+}
+
 type DbJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
 
 /// Async handle to the single dedicated SQLite worker thread.
@@ -828,36 +848,260 @@ impl Db {
         text: String,
         deliver_after: i64,
     ) -> Result<()> {
+        self.enqueue_deferred_notification_in_thread(
+            profile_name,
+            chat_id,
+            None,
+            text,
+            deliver_after,
+        )
+        .await
+    }
+
+    pub async fn enqueue_deferred_notification_in_thread(
+        &self,
+        profile_name: String,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        text: String,
+        deliver_after: i64,
+    ) -> Result<()> {
+        let now = unix_now();
+        let row = OutboundDeliveryRow {
+            id: format!("out-{}", uuid::Uuid::new_v4().simple()),
+            profile_name,
+            chat_id,
+            thread_id,
+            reply_to: None,
+            edit_message_id: None,
+            kind: "deferred".to_string(),
+            text,
+            status: "pending".to_string(),
+            attempts: 0,
+            max_attempts: 5,
+            deliver_after,
+            next_retry_at: deliver_after,
+            created_at: now,
+            delivered_at: None,
+            last_error: None,
+        };
+        self.enqueue_outbound_delivery(row).await?;
+        Ok(())
+    }
+
+    pub async fn enqueue_outbound_delivery(&self, row: OutboundDeliveryRow) -> Result<String> {
+        let id = row.id.clone();
         self.exec(move |conn| {
             conn.execute(
-                "INSERT INTO deferred_notifications (profile_name, chat_id, text, deliver_after, delivered_at)
-                 VALUES (?1, ?2, ?3, ?4, NULL)",
-                params![profile_name, chat_id, text, deliver_after],
+                "INSERT INTO outbound_deliveries
+                 (id, profile_name, chat_id, thread_id, reply_to, edit_message_id, kind, text,
+                  status, attempts, max_attempts, deliver_after, next_retry_at, created_at,
+                  delivered_at, last_error)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                params![
+                    row.id,
+                    row.profile_name,
+                    row.chat_id,
+                    row.thread_id,
+                    row.reply_to,
+                    row.edit_message_id,
+                    row.kind,
+                    row.text,
+                    row.status,
+                    i64::from(row.attempts),
+                    i64::from(row.max_attempts.max(1)),
+                    row.deliver_after,
+                    row.next_retry_at,
+                    row.created_at,
+                    row.delivered_at,
+                    row.last_error,
+                ],
+            )?;
+            Ok(id)
+        })
+        .await
+    }
+
+    /// Atomically transition a single `pending` outbox row to `attempting` (incrementing `attempts`)
+    /// without setting `delivered_at`. Returns `None` if already claimed or terminal.
+    pub async fn claim_outbound_delivery_by_id(
+        &self,
+        id: String,
+    ) -> Result<Option<OutboundDeliveryRow>> {
+        self.exec(move |conn| {
+            let tx = conn.transaction()?;
+            let updated = tx.execute(
+                "UPDATE outbound_deliveries
+                 SET status = 'attempting', attempts = attempts + 1
+                 WHERE id = ?1 AND status = 'pending'",
+                params![id],
+            )?;
+            if updated == 0 {
+                tx.commit()?;
+                return Ok(None);
+            }
+            let row = tx
+                .query_row(
+                    "SELECT id, profile_name, chat_id, thread_id, reply_to, edit_message_id,
+                            kind, text, status, attempts, max_attempts, deliver_after,
+                            next_retry_at, created_at, delivered_at, last_error
+                     FROM outbound_deliveries
+                     WHERE id = ?1",
+                    params![id],
+                    map_outbound_delivery_row,
+                )
+                .optional()?;
+            tx.commit()?;
+            Ok(row)
+        })
+        .await
+    }
+
+    /// Atomically claim up to `limit` due `pending` outbox deliveries as `attempting`.
+    /// Crucially NEVER marks `delivered_at` here; callers must call `mark_outbound_delivered`
+    /// only after Telegram confirms delivery.
+    pub async fn claim_due_outbound_deliveries(
+        &self,
+        now: i64,
+        limit: usize,
+    ) -> Result<Vec<OutboundDeliveryRow>> {
+        let lim = limit.clamp(1, 200) as i64;
+        self.exec(move |conn| {
+            let tx = conn.transaction()?;
+            let mut stmt = tx.prepare(
+                "SELECT id FROM outbound_deliveries
+                 WHERE status = 'pending' AND deliver_after <= ?1 AND next_retry_at <= ?1
+                 ORDER BY deliver_after ASC, created_at ASC
+                 LIMIT ?2",
+            )?;
+            let ids = stmt
+                .query_map(params![now, lim], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+
+            let mut rows = Vec::with_capacity(ids.len());
+            for id in ids {
+                let updated = tx.execute(
+                    "UPDATE outbound_deliveries
+                     SET status = 'attempting', attempts = attempts + 1
+                     WHERE id = ?1 AND status = 'pending'",
+                    params![id],
+                )?;
+                if updated == 1 {
+                    let row = tx.query_row(
+                        "SELECT id, profile_name, chat_id, thread_id, reply_to, edit_message_id,
+                                kind, text, status, attempts, max_attempts, deliver_after,
+                                next_retry_at, created_at, delivered_at, last_error
+                         FROM outbound_deliveries
+                         WHERE id = ?1",
+                        params![id],
+                        map_outbound_delivery_row,
+                    )?;
+                    rows.push(row);
+                }
+            }
+            tx.commit()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn mark_outbound_delivered(&self, id: String, delivered_at: i64) -> Result<()> {
+        self.exec(move |conn| {
+            conn.execute(
+                "UPDATE outbound_deliveries
+                 SET status = 'delivered', delivered_at = ?1, last_error = NULL
+                 WHERE id = ?2",
+                params![delivered_at, id],
             )?;
             Ok(())
         })
         .await
     }
 
-    pub async fn pop_due_deferred_notifications(&self) -> Result<Vec<(i64, String, i64, String)>> {
-        let now = unix_now();
+    pub async fn mark_outbound_retry_or_failed(
+        &self,
+        id: String,
+        next_status: String,
+        next_retry_at: i64,
+        last_error: String,
+        clear_edit_message_id: bool,
+    ) -> Result<()> {
         self.exec(move |conn| {
-            let tx = conn.transaction()?;
-            let mut stmt = tx.prepare(
-                "SELECT id, profile_name, chat_id, text FROM deferred_notifications
-                 WHERE delivered_at IS NULL AND deliver_after <= ?1 ORDER BY id ASC",
-            )?;
-            let rows = stmt
-                .query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            drop(stmt);
-            for (id, _, _, _) in &rows {
-                tx.execute(
-                    "UPDATE deferred_notifications SET delivered_at = ?1 WHERE id = ?2",
-                    params![now, id],
+            if clear_edit_message_id {
+                conn.execute(
+                    "UPDATE outbound_deliveries
+                     SET status = ?1, next_retry_at = ?2, last_error = ?3, edit_message_id = NULL
+                     WHERE id = ?4",
+                    params![next_status, next_retry_at, last_error, id],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE outbound_deliveries
+                     SET status = ?1, next_retry_at = ?2, last_error = ?3
+                     WHERE id = ?4",
+                    params![next_status, next_retry_at, last_error, id],
                 )?;
             }
-            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// On daemon startup, reset any rows stranded in `attempting` from a crash back to `pending`
+    /// so the outbox loop replays them immediately (clearing stale `edit_message_id`).
+    pub async fn reset_stale_attempting_deliveries_on_startup(&self, now: i64) -> Result<usize> {
+        self.exec(move |conn| {
+            let count = conn.execute(
+                "UPDATE outbound_deliveries
+                 SET status = 'pending',
+                     next_retry_at = ?1,
+                     edit_message_id = NULL,
+                     last_error = 'recovered_after_restart'
+                 WHERE status = 'attempting'",
+                params![now],
+            )?;
+            Ok(count)
+        })
+        .await
+    }
+
+    pub async fn list_outbound_deliveries(
+        &self,
+        status_filter: Option<String>,
+        limit: usize,
+    ) -> Result<Vec<OutboundDeliveryRow>> {
+        let lim = limit.clamp(1, 500) as i64;
+        self.exec(move |conn| {
+            let mut rows = Vec::new();
+            if let Some(st) = status_filter {
+                let mut stmt = conn.prepare(
+                    "SELECT id, profile_name, chat_id, thread_id, reply_to, edit_message_id,
+                            kind, text, status, attempts, max_attempts, deliver_after,
+                            next_retry_at, created_at, delivered_at, last_error
+                     FROM outbound_deliveries
+                     WHERE status = ?1
+                     ORDER BY created_at DESC
+                     LIMIT ?2",
+                )?;
+                let mapped = stmt.query_map(params![st, lim], map_outbound_delivery_row)?;
+                for r in mapped {
+                    rows.push(r?);
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT id, profile_name, chat_id, thread_id, reply_to, edit_message_id,
+                            kind, text, status, attempts, max_attempts, deliver_after,
+                            next_retry_at, created_at, delivered_at, last_error
+                     FROM outbound_deliveries
+                     ORDER BY created_at DESC
+                     LIMIT ?1",
+                )?;
+                let mapped = stmt.query_map(params![lim], map_outbound_delivery_row)?;
+                for r in mapped {
+                    rows.push(r?);
+                }
+            }
             Ok(rows)
         })
         .await
@@ -1314,6 +1558,12 @@ impl Db {
             )?;
             total += conn.execute(
                 "DELETE FROM deferred_notifications WHERE delivered_at IS NOT NULL AND delivered_at < ?1",
+                params![cutoff_7d],
+            )?;
+            total += conn.execute(
+                "DELETE FROM outbound_deliveries
+                 WHERE status IN ('delivered', 'failed')
+                   AND COALESCE(delivered_at, created_at) < ?1",
                 params![cutoff_7d],
             )?;
             total += conn.execute(
@@ -1959,7 +2209,90 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
         }
         conn.execute_batch("PRAGMA user_version = 7;")?;
     }
+    if version < 8 {
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS outbound_deliveries (
+                id TEXT PRIMARY KEY,
+                profile_name TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                thread_id INTEGER,
+                reply_to INTEGER,
+                edit_message_id INTEGER,
+                kind TEXT NOT NULL,
+                text TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                max_attempts INTEGER NOT NULL DEFAULT 5,
+                deliver_after INTEGER NOT NULL,
+                next_retry_at INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                delivered_at INTEGER,
+                last_error TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_outbound_deliveries_due
+                ON outbound_deliveries (status, next_retry_at, deliver_after);
+
+            CREATE INDEX IF NOT EXISTS idx_outbound_deliveries_delivered_at
+                ON outbound_deliveries (delivered_at);
+            ",
+        )?;
+
+        // Migrate any undelivered legacy `deferred_notifications` rows into `outbound_deliveries`.
+        let now = unix_now();
+        let legacy_rows: Vec<(i64, String, i64, String, i64)> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, profile_name, chat_id, text, deliver_after
+                 FROM deferred_notifications
+                 WHERE delivered_at IS NULL
+                 ORDER BY id ASC",
+            )?;
+            let mapped = stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (legacy_id, profile_name, chat_id, text, deliver_after) in legacy_rows {
+            let out_id = format!("migrated-def-{legacy_id}");
+            conn.execute(
+                "INSERT OR IGNORE INTO outbound_deliveries
+                 (id, profile_name, chat_id, thread_id, reply_to, edit_message_id, kind, text,
+                  status, attempts, max_attempts, deliver_after, next_retry_at, created_at,
+                  delivered_at, last_error)
+                 VALUES (?1, ?2, ?3, NULL, NULL, NULL, 'deferred', ?4, 'pending', 0, 5, ?5, ?5, ?6, NULL, NULL)",
+                params![out_id, profile_name, chat_id, text, deliver_after, now],
+            )?;
+            conn.execute(
+                "UPDATE deferred_notifications SET delivered_at = ?1 WHERE id = ?2",
+                params![now, legacy_id],
+            )?;
+        }
+
+        conn.execute_batch("PRAGMA user_version = 8;")?;
+    }
     Ok(())
+}
+
+fn map_outbound_delivery_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutboundDeliveryRow> {
+    Ok(OutboundDeliveryRow {
+        id: r.get(0)?,
+        profile_name: r.get(1)?,
+        chat_id: r.get(2)?,
+        thread_id: r.get(3)?,
+        reply_to: r.get(4)?,
+        edit_message_id: r.get(5)?,
+        kind: r.get(6)?,
+        text: r.get(7)?,
+        status: r.get(8)?,
+        attempts: r.get::<_, i64>(9)?.max(0) as u32,
+        max_attempts: r.get::<_, i64>(10)?.max(1) as u32,
+        deliver_after: r.get(11)?,
+        next_retry_at: r.get(12)?,
+        created_at: r.get(13)?,
+        delivered_at: r.get(14)?,
+        last_error: r.get(15)?,
+    })
 }
 
 fn map_review_counters_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewCountersRow> {

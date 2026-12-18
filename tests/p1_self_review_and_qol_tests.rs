@@ -378,6 +378,7 @@ fn make_tg_msg(
     TgMessage {
         message_id: msg_id,
         message_thread_id: thread_id,
+        media_group_id: None,
         from: Some(TgUser {
             id: 123456789,
             username: Some("tester".to_string()),

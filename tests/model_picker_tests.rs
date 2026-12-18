@@ -155,6 +155,7 @@ fn make_tg_msg(user_id: i64, msg_id: i64, text: &str) -> TgMessage {
     TgMessage {
         message_id: msg_id,
         message_thread_id: None,
+        media_group_id: None,
         from: Some(TgUser {
             id: user_id,
             username: Some("operator".to_string()),

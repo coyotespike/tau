@@ -328,6 +328,7 @@ fn make_tg_msg(chat_id: i64, user_id: i64, message_id: i64, text: &str) -> TgMes
             chat_type: "private".to_string(),
         },
         message_thread_id: None,
+        media_group_id: None,
         from: Some(TgUser {
             id: user_id,
             username: Some("tester".to_string()),
@@ -360,6 +361,7 @@ fn make_tg_cb(
                 chat_type: "private".to_string(),
             },
             message_thread_id: None,
+            media_group_id: None,
             from: None,
             text: None,
             caption: None,

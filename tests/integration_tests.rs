@@ -158,6 +158,7 @@ fn telegram_security_and_formatting() {
     let ok_msg = TgMessage {
         message_id: 1,
         message_thread_id: None,
+        media_group_id: None,
         from: Some(TgUser { id: 123456789, username: None }),
         chat: TgChat { id: 123456789, chat_type: "private".to_string() },
         text: Some("hi".to_string()),
@@ -1050,6 +1051,7 @@ turn_timeout_secs = 30
     let msg1 = TgMessage {
         message_id: 1,
         message_thread_id: None,
+        media_group_id: None,
         from: Some(TgUser { id: 123456789, username: None }),
         chat: TgChat { id: 123456789, chat_type: "private".to_string() },
         text: Some("TRIGGER_PERM".to_string()),
@@ -1082,6 +1084,7 @@ turn_timeout_secs = 30
     let msg2 = TgMessage {
         message_id: 2,
         message_thread_id: None,
+        media_group_id: None,
         from: Some(TgUser { id: 123456789, username: None }),
         chat: TgChat { id: 123456789, chat_type: "private".to_string() },
         text: Some("TRIGGER_PERM_NO_REJECT".to_string()),

@@ -144,7 +144,14 @@ pub async fn notify_card_completed(
         return;
     }
     if let Some(ref tg) = runner.tg {
-        let _ = tg.send_message(chat_id, &text, true, None).await;
+        let req = crate::outbox::OutboxEnqueueRequest::immediate(
+            runner.profile_name.clone(),
+            chat_id,
+            None,
+            "notification",
+            text,
+        );
+        let _ = crate::outbox::deliver_or_enqueue(&runner.db, Some(tg), req).await;
     }
 }
 
@@ -429,6 +436,26 @@ impl BoardBackend {
             Self::Cli(_) => Ok(()),
         }
     }
+
+    async fn verify_claim_lease(&self, card_id: &str) -> Result<bool> {
+        match self {
+            Self::Native {
+                store, worker_id, ..
+            } => {
+                let store = Arc::clone(store);
+                let id = card_id.to_string();
+                let worker_id = worker_id.clone();
+                tokio::task::spawn_blocking(move || store.verify_claim_lease(&id, &worker_id))
+                    .await
+                    .context("board verify_claim_lease task panicked")?
+            }
+            Self::Cli(cli) => Ok(cli
+                .get_card(card_id)
+                .await
+                .map(|c| c.status == "running")
+                .unwrap_or(false)),
+        }
+    }
 }
 
 pub struct KanbanDispatcher {
@@ -437,6 +464,7 @@ pub struct KanbanDispatcher {
     db: Db,
     runners: Arc<HashMap<String, Arc<ProfileRunner>>>,
     permits: Arc<Semaphore>,
+    retry_ladder: crate::retry::RetryLadder,
 }
 
 impl KanbanDispatcher {
@@ -468,6 +496,7 @@ impl KanbanDispatcher {
             db,
             runners,
             permits: Arc::new(Semaphore::new(max_workers)),
+            retry_ladder: crate::retry::RetryLadder::kanban(),
         })
     }
 
@@ -491,7 +520,14 @@ impl KanbanDispatcher {
             db,
             runners,
             permits: Arc::new(Semaphore::new(max_workers)),
+            retry_ladder: crate::retry::RetryLadder::kanban(),
         }
+    }
+
+    /// Override the Kanban transient in-place retry ladder (used by tests).
+    pub fn with_retry_ladder(mut self, ladder: crate::retry::RetryLadder) -> Self {
+        self.retry_ladder = ladder;
+        self
     }
 
     pub fn native_store(&self) -> Option<Arc<BoardStore>> {
@@ -684,25 +720,62 @@ impl KanbanDispatcher {
             let card_clone = card.clone();
             let owner_label = self.cfg.owner_label.clone();
             let notify_on_complete = self.cfg.notify_on_complete;
+            let retry_ladder = self.retry_ladder.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                let res = runner
-                    .handle_trigger(TriggerRequest {
-                        target: "isolated".to_string(),
-                        prompt,
-                        source: format!("kanban:{}", card_clone.id),
-                        respect_quiet_hours: true,
-                        suppress_no_reply: true,
-                        allow_failover: true,
-                        allow_fresh: true,
-                    })
-                    .await;
+                let mut retry_attempt = 0usize;
+                let exec_err = loop {
+                    let res = runner
+                        .handle_trigger(TriggerRequest {
+                            target: "isolated".to_string(),
+                            prompt: prompt.clone(),
+                            source: format!("kanban:{}", card_clone.id),
+                            respect_quiet_hours: true,
+                            suppress_no_reply: true,
+                            allow_failover: true,
+                            allow_fresh: true,
+                        })
+                        .await;
 
-                let exec_err = match res {
-                    Ok(_) => None,
-                    Err(err) => {
-                        warn!(card_id = %card_clone.id, error = %err, "kanban card execution failed");
-                        Some(err.to_string())
+                    match res {
+                        Ok(_) => break None,
+                        Err(err) => {
+                            let err_str = err.to_string();
+                            if crate::retry::is_transient_error(&err_str) {
+                                let ra = crate::retry::extract_retry_after_secs(&err_str);
+                                if let Some(delay) =
+                                    retry_ladder.delay_for_attempt(retry_attempt, ra)
+                                {
+                                    retry_attempt += 1;
+                                    warn!(
+                                        card_id = %card_clone.id,
+                                        attempt = retry_attempt,
+                                        delay_ms = delay.as_millis() as u64,
+                                        error = %err_str,
+                                        "kanban card hit transient error; backing off before lease-checked in-place retry"
+                                    );
+                                    tokio::time::sleep(delay).await;
+                                    let lease_valid = board
+                                        .verify_claim_lease(&card_clone.id)
+                                        .await
+                                        .unwrap_or(false);
+                                    if lease_valid {
+                                        info!(
+                                            card_id = %card_clone.id,
+                                            attempt = retry_attempt,
+                                            "kanban claim lease still valid; retrying card in place"
+                                        );
+                                        continue;
+                                    }
+                                    warn!(
+                                        card_id = %card_clone.id,
+                                        "kanban claim lease expired or reassigned during retry backoff; aborting in-place retry"
+                                    );
+                                }
+                            }
+                            warn!(card_id = %card_clone.id, error = %err_str, "kanban card execution failed");
+                            break Some(err_str);
+                        }
                     }
                 };
 

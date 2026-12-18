@@ -440,6 +440,7 @@ fn make_tg_msg(chat_id: i64, message_id: i64, text: &str) -> TgMessage {
     TgMessage {
         message_id,
         message_thread_id: None,
+        media_group_id: None,
         from: Some(TgUser {
             id: 123456789,
             username: Some("tester".into()),
@@ -933,12 +934,21 @@ async fn part_a_empty_output_guard_retries_once_on_zero_tools_and_fails_loud_aft
         .unwrap_or("")
         .contains("after retry (0 tool calls)"));
 
-    // Case 3: Empty after tool_calls > 0 -> NEVER auto-retries! Fails loud immediately!
+    // Case 3: Empty after tool_calls > 0 -> sends 1-shot warm-session summary nudge (never cold-replays
+    // original prompt); if the warm nudge also returns empty, fails loud immediately!
     let before_count = backend.recorded_prompts().await.len();
     backend
         .push_turn(ScriptedTurn::Reply {
             text: String::new(),
             tool_calls: 2,
+            stop_reason: StopReason::EndTurn,
+            write_file: None,
+        })
+        .await;
+    backend
+        .push_turn(ScriptedTurn::Reply {
+            text: String::new(),
+            tool_calls: 0,
             stop_reason: StopReason::EndTurn,
             write_file: None,
         })
@@ -968,10 +978,23 @@ async fn part_a_empty_output_guard_retries_once_on_zero_tools_and_fails_loud_aft
         .as_deref()
         .unwrap_or("")
         .contains("after 2 tool call(s)"));
+    let recorded = backend.recorded_prompts().await;
     assert_eq!(
-        backend.recorded_prompts().await.len(),
-        before_count + 1,
-        "must NEVER auto-retry when tool_calls > 0"
+        recorded.len(),
+        before_count + 2,
+        "must send exactly 1 warm summary nudge when tool_calls > 0 and fail loud if still empty"
+    );
+    assert_eq!(
+        recorded[before_count + 1].session_id,
+        recorded[before_count].session_id,
+        "follow-up must stay on the same warm session (never cold-replay on a fresh session)"
+    );
+    assert!(
+        recorded[before_count + 1]
+            .text
+            .contains("without outputting a final text summary"),
+        "follow-up must be a warm summary nudge, never a cold replay of initial prompt: {:?}",
+        recorded[before_count + 1].text
     );
 
     tg.handle.abort();

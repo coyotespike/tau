@@ -1483,18 +1483,18 @@ default_chat_id = 123456789
         .with_timezone(&chrono::Utc);
     notify_card_completed(&runner, &urgent_card, midnight_ct).await;
 
-    // Verify a deferred notification row was stored in SQLite (deliver_after > now_ct)
+    // Verify a deferred notification row was stored in SQLite outbox (deliver_after > now_ct)
     let conn = rusqlite::Connection::open(&db_path).unwrap();
     let count: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM deferred_notifications WHERE profile_name = 'worker' AND chat_id = 123456789 AND text LIKE '%CARD-URGENT-MAPPED%'",
+            "SELECT COUNT(*) FROM outbound_deliveries WHERE profile_name = 'worker' AND chat_id = 123456789 AND kind = 'deferred' AND status = 'pending' AND delivered_at IS NULL AND text LIKE '%CARD-URGENT-MAPPED%'",
             [],
             |r| r.get(0),
         )
         .unwrap();
     assert_eq!(
         count, 1,
-        "notify_card_completed during quiet hours must enqueue into deferred_notifications"
+        "notify_card_completed during quiet hours must enqueue into outbound_deliveries"
     );
 }
 
@@ -2095,7 +2095,7 @@ default_chat_id = 123456789
     let count_deferred = |pattern: &str| -> i64 {
         let conn = rusqlite::Connection::open(&state_db_path).unwrap();
         conn.query_row(
-            "SELECT COUNT(*) FROM deferred_notifications WHERE text LIKE ?1",
+            "SELECT COUNT(*) FROM outbound_deliveries WHERE kind = 'deferred' AND status = 'pending' AND delivered_at IS NULL AND text LIKE ?1",
             rusqlite::params![pattern],
             |r| r.get(0),
         )
@@ -2362,6 +2362,7 @@ fn make_tg_msg(chat_id: i64, message_id: i64, text: &str) -> TgMessage {
     TgMessage {
         message_id,
         message_thread_id: None,
+        media_group_id: None,
         from: Some(TgUser {
             id: chat_id,
             username: Some("tester".to_string()),

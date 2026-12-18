@@ -564,6 +564,26 @@ impl BoardStore {
         }
     }
 
+    /// Verify that `card_id` is still `running`, claimed by `worker_id`, and its lease has not
+    /// expired (`claim_expires_at > now`). Used to gate in-place transient retries safely.
+    pub fn verify_claim_lease(&self, id: &str, worker_id: &str) -> Result<bool> {
+        let now = unix_now();
+        let conn = self.lock_conn()?;
+        let row: Option<(String, Option<String>, Option<i64>)> = conn
+            .query_row(
+                "SELECT status, claim_worker, claim_expires_at FROM tasks WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((status, Some(owner), Some(expires_at))) => {
+                status == "running" && owner == worker_id && expires_at > now
+            }
+            _ => false,
+        })
+    }
+
     /// Mark a card `done`, enforcing `require-proof`, recording optional proof & summary,
     /// clearing claim fields, and promoting any `todo` child cards whose parents are now all `done`.
     pub fn complete(
@@ -2768,5 +2788,37 @@ mod tests {
         assert_eq!(r2.comments_imported, 0);
         assert_eq!(r2.proofs_imported, 0);
         assert_eq!(r2.links_imported, 0);
+    }
+
+    #[test]
+    fn verify_claim_lease_enforces_worker_status_and_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BoardStore::open(&dir.path().join("board.sqlite")).unwrap();
+        let card = store
+            .create(CreateTaskInput {
+                title: "Lease check task".into(),
+                status: Some("ready".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Unclaimed card -> false
+        assert!(!store.verify_claim_lease(&card.id, "worker-a").unwrap());
+
+        // Claimed by worker-a with 60s lease -> true for worker-a, false for worker-b
+        assert!(store.claim(&card.id, "worker-a", 60).unwrap());
+        assert!(store.verify_claim_lease(&card.id, "worker-a").unwrap());
+        assert!(!store.verify_claim_lease(&card.id, "worker-b").unwrap());
+
+        // Expire lease in DB -> false even for worker-a
+        {
+            let conn = rusqlite::Connection::open(dir.path().join("board.sqlite")).unwrap();
+            conn.execute(
+                "UPDATE tasks SET claim_expires_at = 1 WHERE id = ?1",
+                params![card.id],
+            )
+            .unwrap();
+        }
+        assert!(!store.verify_claim_lease(&card.id, "worker-a").unwrap());
     }
 }

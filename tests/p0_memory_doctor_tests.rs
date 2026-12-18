@@ -177,6 +177,7 @@ fn make_tg_msg(chat_id: i64, msg_id: i64, text: &str) -> TgMessage {
     TgMessage {
         message_id: msg_id,
         message_thread_id: None,
+        media_group_id: None,
         from: Some(TgUser {
             id: chat_id,
             username: None,

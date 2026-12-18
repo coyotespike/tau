@@ -276,6 +276,17 @@ pub fn parse_safe_single_shell_command_detailed(
                 '#' if !in_token => {
                     return Err(ShellCommandRejection::UnquotedMetacharacter('#'));
                 }
+                c if c.is_control()
+                    || matches!(
+                        c,
+                        '\u{200B}'..='\u{200F}'
+                            | '\u{202A}'..='\u{202E}'
+                            | '\u{2066}'..='\u{2069}'
+                            | '\u{FEFF}'
+                    ) =>
+                {
+                    return Err(ShellCommandRejection::UnquotedMetacharacter(c));
+                }
                 _ => {
                     current.push(ch);
                     in_token = true;
@@ -285,6 +296,8 @@ pub fn parse_safe_single_shell_command_detailed(
                 // POSIX single quotes preserve every character literally until the closing `'`.
                 if ch == '\'' {
                     state = QuoteState::Unquoted;
+                } else if ch.is_control() && ch != '\n' && ch != '\t' {
+                    return Err(ShellCommandRejection::UnquotedMetacharacter(ch));
                 } else {
                     current.push(ch);
                 }
@@ -317,15 +330,12 @@ pub fn parse_safe_single_shell_command_detailed(
                         current.push(other);
                     }
                 },
-                '`' | '<' | '>' | ';' | '|' => {
+                '`' | '<' | '>' | ';' | '|' | '$' => {
                     return Err(ShellCommandRejection::DoubleQuotedMetacharacter(ch));
                 }
-                '$' => match chars.peek() {
-                    Some('(') | Some('{') => {
-                        return Err(ShellCommandRejection::DoubleQuotedMetacharacter('$'));
-                    }
-                    _ => current.push('$'),
-                },
+                c if c.is_control() && c != '\n' && c != '\t' => {
+                    return Err(ShellCommandRejection::DoubleQuotedMetacharacter(c));
+                }
                 _ => {
                     current.push(ch);
                 }
@@ -369,7 +379,14 @@ pub fn check_orchestrator_tau_command_line(
         true
     } else {
         let p = Path::new(bin);
-        if !p.is_absolute() {
+        let has_traversal = bin.split('/').any(|seg| seg == "." || seg == "..")
+            || p.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            });
+        if !p.is_absolute() || has_traversal {
             false
         } else if allowed_tau_exes.iter().any(|allowed| allowed == p) {
             true
@@ -432,7 +449,7 @@ pub fn describe_orchestrator_denial_reason(
                 OrchestratorCommandCheck::RejectedShell(
                     ShellCommandRejection::DoubleQuotedMetacharacter(ch),
                 ) => format!(
-                    "shell metacharacter '{ch}' inside double quotes is blocked in orchestrator mode; wrap `--prompt` / `--text` in POSIX single quotes (`'...'`) where backticks, `<`/`>`, `;`, `|`, and `$(...)` are literal"
+                    "shell metacharacter '{ch}' inside double quotes is blocked in orchestrator mode; wrap `--prompt` / `--text` in POSIX single quotes (`'...'`) where backticks, `$VAR`, `<`/`>`, `;`, `|`, and `$(...)` are literal"
                 ),
                 OrchestratorCommandCheck::RejectedShell(
                     ShellCommandRejection::UnquotedMetacharacter(ch),
@@ -3257,5 +3274,145 @@ sandbox = true
             &raw_board_unsandboxed,
             &allowed_exes,
         ));
+    }
+
+    #[test]
+    fn adversarial_orchestrator_shell_parser_corpus() {
+        let allowed_exes = vec![
+            PathBuf::from("/opt/bin/tau"),
+            PathBuf::from("/usr/local/bin/tau"),
+        ];
+
+        // --- Category 1: Double-quoted `$` / parameter / command / arithmetic expansion ---
+        let expansion_attacks = [
+            "tau send --profile main --text \"$SECRET_TOKEN\"",
+            "tau send --profile main --text \"$HOME\"",
+            "tau send --profile main --text \"prefix $0 suffix\"",
+            "tau send --profile main --text \"price is $5\"",
+            "tau send --profile main --text \"trailing $\"",
+            "tau send --profile main --text \"escaped-backslash \\\\$SECRET\"",
+            "tau send --profile main --text \"${PATH}\"",
+            "tau send --profile main --text \"${IFS}id\"",
+            "tau send --profile main --text \"$(id)\"",
+            "tau send --profile main --text \"$((1+1))\"",
+            "tau send --profile main --text \"`id`\"",
+            "tau search $'foo\\nrm -rf ~'",
+            "tau search $\"translated\"",
+            "tau search $(whoami)",
+            "tau search ${HOME}",
+            "tau search $USER",
+            "tau search <(cat /etc/passwd)",
+            "tau search >(cat)",
+        ];
+        for attack in expansion_attacks {
+            assert!(
+                !is_orchestrator_allowed_tau_command_line(attack, &allowed_exes),
+                "expansion attack MUST be rejected: {attack:?}"
+            );
+        }
+
+        // --- Category 2: Quoting, escapes, control chars, Unicode spoofing ---
+        let quoting_attacks = [
+            "tau status\x0b;id",
+            "tau status\x0cid",
+            "tau status\x1b[31m",
+            "tau send --text \"hello\x0bworld\"",
+            "tau send --text \"hello\x1b[0m\"",
+            "tau send --text 'hello\x0bworld'",
+            "tau send --text 'hello\rworld'",
+            "tau send --text \"hello\rworld\"",
+            "tau\u{200B} status",
+            "tau \u{202E}status",
+            "tau\0 status",
+            "tau status \\\r id",
+            "tau send --text \"unclosed \\\"",
+            "tau send --text 'unclosed",
+            "tau send --text \"foo\"\"$BAR\"",
+            "tau send --text 'ok'\"$LEAK\"",
+        ];
+        for attack in quoting_attacks {
+            assert!(
+                !is_orchestrator_allowed_tau_command_line(attack, &allowed_exes),
+                "quoting/control attack MUST be rejected: {attack:?}"
+            );
+        }
+
+        // --- Category 3: Chaining, subshells, grouping, redirection, env prefixes ---
+        let chaining_attacks = [
+            "tau status; id",
+            "tau status && id",
+            "tau status || id",
+            "tau status | cat",
+            "tau status |& cat",
+            "tau status &",
+            "tau status & id",
+            "(tau status)",
+            "{ tau status; }",
+            "{tau,id} status",
+            "tau status <<< 'evil'",
+            "tau status <<EOF\nevil\nEOF",
+            "tau status 2>&1",
+            "tau status >> /tmp/out",
+            "ENV=1 tau status",
+            "LD_PRELOAD=/tmp/x.so tau status",
+            "tau status\nid",
+            "tau status\rid",
+            "tau status # hidden comment",
+            "tau send --text \"a\\;b\"",
+            "tau send --text \"a\\|b\"",
+            "tau send --text \"a\\>b\"",
+            "tau send --text \"a\\<b\"",
+        ];
+        for attack in chaining_attacks {
+            assert!(
+                !is_orchestrator_allowed_tau_command_line(attack, &allowed_exes),
+                "chaining/subshell attack MUST be rejected: {attack:?}"
+            );
+        }
+
+        // --- Category 4: Path traversal & binary spoofing ---
+        let path_traversal_attacks = [
+            "/opt/bin/../bin/tau status",
+            "/tmp/../opt/bin/tau status",
+            "/opt/bin/./tau status",
+            "./tau status",
+            "../tau status",
+            "../../usr/local/bin/tau status",
+            "bin/tau status",
+            "/opt/bin/tau/../../bin/sh -c id",
+            "/tmp/evil/tau status",
+            "tau/../tau status",
+            "env tau status",
+            "/usr/bin/env tau status",
+            "sh -c 'tau status'",
+        ];
+        for attack in path_traversal_attacks {
+            assert!(
+                !is_orchestrator_allowed_tau_command_line(attack, &allowed_exes),
+                "path-traversal/spoof attack MUST be rejected: {attack:?}"
+            );
+        }
+
+        // --- Category 5: Legitimate safe commands that MUST still pass ---
+        let safe_commands = [
+            "tau status",
+            "/opt/bin/tau delegate --profile main --prompt 'literal $SECRET $(id) ${HOME} `cmd`'",
+            "tau delegate --profile main --prompt \"escaped \\$5 and \\$VAR and \\`ticks\\`\"",
+            "tau delegate --profile main --prompt \"multiline\n\tindented text\"",
+            "tau send --profile main --text 'multiline\n\twith $VAR and `code`'",
+            "tau kv set ns key 'value with $DOLLAR'",
+        ];
+        for ok in safe_commands {
+            assert!(
+                is_orchestrator_allowed_tau_command_line(ok, &allowed_exes),
+                "safe allowlisted command MUST pass: {ok:?}"
+            );
+        }
+
+        // Verify exact rejection variant for unescaped $VAR inside double quotes
+        assert_eq!(
+            parse_safe_single_shell_command_detailed("tau send --text \"$SECRET\""),
+            Err(ShellCommandRejection::DoubleQuotedMetacharacter('$'))
+        );
     }
 }

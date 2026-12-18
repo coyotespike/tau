@@ -683,6 +683,28 @@ impl ProfileConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftPreviewMode {
+    /// Show compact live tool progress timeline (`JobProgressEvent` lines) and streamed text.
+    #[default]
+    Progress,
+    /// Legacy full-text preview with simple active-tool indicator.
+    Text,
+}
+
+fn default_inbound_batch_coalesce_ms() -> u64 {
+    300
+}
+
+fn default_inbound_batch_max_wait_ms() -> u64 {
+    1_500
+}
+
+fn default_inbound_batch_media_grace_ms() -> u64 {
+    500
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct TelegramProfileConfig {
     pub token_env: String,
@@ -698,6 +720,18 @@ pub struct TelegramProfileConfig {
     pub use_draft_streaming: bool,
     #[serde(default)]
     pub allowed_group_chat_ids: Vec<i64>,
+    /// Idle inbound burst coalesce window in milliseconds (default: 300ms; set 0 to disable).
+    #[serde(default = "default_inbound_batch_coalesce_ms")]
+    pub inbound_batch_coalesce_ms: u64,
+    /// Maximum wall-clock wait for an inbound burst batch in milliseconds (default: 1500ms).
+    #[serde(default = "default_inbound_batch_max_wait_ms")]
+    pub inbound_batch_max_wait_ms: u64,
+    /// Additional debounce grace for multi-attachment / media-group bursts (default: 500ms).
+    #[serde(default = "default_inbound_batch_media_grace_ms")]
+    pub inbound_batch_media_grace_ms: u64,
+    /// Live draft streaming preview mode (`"progress"` default | `"text"`).
+    #[serde(default)]
+    pub draft_preview_mode: DraftPreviewMode,
 }
 
 impl TelegramProfileConfig {
