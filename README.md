@@ -95,7 +95,7 @@ Every claim above maps to an automated test in [`tests/integration_tests.rs`](./
 
 - **`tau board`** — Native embedded SQLite Stigmergy Kanban board (`create`, `list`, `show`, `claim`, `complete`, `comment`, `label`, `redate`, `unblock`, `answer`, `quarantine`, `release`, `wake-due`, `reap-expired`, `stats`, `import-hermes`) with DAG dependencies, leases, proof-of-completion gates, and untrusted-origin quarantine.
 - **`tau usage` / `/usage` / `GET /usage`** — Live quota usage and active backend cooldown report (`--json` for scripts, `/usage` in Telegram, or authenticated localhost `GET /usage`).
-- **`tau send` & `tau send-media`** — Direct Telegram text (`POST /send-message`) and photo/document (`POST /send-media`) delivery with quiet-hours support, idempotency keys, and workspace path/size guards.
+- **`tau send` & `tau send-media`** — Direct Telegram text (`POST /send-message`) and photo/document/inline-video (`POST /send-media --kind photo|document|video`) delivery with quiet-hours support, idempotency keys, and workspace path/size guards.
 - **`tau watch`** — Lightweight log-file tailer with regex matching, rotation handling, and fenced prompt dispatch to localhost `POST /trigger`.
 - **`tau solveit` / `/solveit`** — `tau delegate` with a built-in captcha-authorization preamble and a Sonnet backend default (see below).
 - **`/jobs` (Interactive Live Card) & `GET /jobs`** — Mobile-friendly Telegram card listing one compact live line per active background worker (`🔄 job-xxxx · 4m · <current_activity>`) with inline **`Peek`**, **`Cancel`**, and **`Refresh`** buttons (in-place peek view with prompt preview, backend, elapsed time, recent progress events, and secret-scrubbed output tail) plus recent completed jobs below; `GET /jobs` and `GET /jobs/{id}` expose the same `current_activity` and `recent_events` fields.
@@ -162,6 +162,7 @@ require_distinct_approach = true
 - [CLAUDE_REVIEW.md](./CLAUDE_REVIEW.md) — Full adversarial principal-engineer review.
 - [config.mac.example.toml](./config.mac.example.toml) & [config.pi.example.toml](./config.pi.example.toml) — Per-host configuration templates.
 - [deploy/](./deploy/) — Parameterized macOS `launchd` templates (`com.tau.agent.plist.template`, `com.tau.timer.example.plist`, `com.tau.daily-brief.plist.example`), `sign-mac.sh`, `cutover-mac.sh` / `rollback-mac.sh`, plus Linux / Pi 5 `tau.service.template`, `setup-pi5.sh`, `cutover-pi.sh`, and `rollback-pi.sh`.
+- [skills/short-brief-video/](./skills/short-brief-video/) — Optional zero-cost vertical 9:16 Telegram Shorts skill pack (`render_short.py` with hard 900-char caption cap, `shorts_state.py` with `--key` idempotency, `action`/`consume` category split, `tau kv` opt-out, and >3/24h runaway guard). Copy into `<workspace>/.agents/skills/short-brief-video/` and run `uv sync` (optional `python3 >= 3.11` and `ffmpeg`; `tau doctor` does not require them).
 - [CONTRIBUTING.md](./CONTRIBUTING.md) • [SECURITY.md](./SECURITY.md) • [LICENSE](./LICENSE) (MIT)
 
 ## Common Commands
