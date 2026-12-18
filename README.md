@@ -1,6 +1,16 @@
-# tau ($\tau = 2\pi$)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/icon-512.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/tau-mark-light.svg">
+    <img src="assets/brand/icon-512.png" width="128" height="128" alt="tau — Forged Copper Ring">
+  </picture>
+</p>
 
-A lean, ToS-compliant Rust control plane for running autonomous multi-agent workflows over official vendor CLIs (`agy acp`, `claude -p`, `codex exec`, `pi`, and future ACP harnesses).
+<h1 align="center">tau (&tau; = 2&pi;)</h1>
+
+<p align="center">
+  A lean, ToS-compliant Rust control plane for running autonomous multi-agent workflows over official vendor CLIs (<code>agy acp</code>, <code>claude -p</code>, <code>codex exec</code>, <code>pi</code>, and future ACP harnesses).
+</p>
 
 ---
 

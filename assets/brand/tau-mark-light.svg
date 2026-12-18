@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="tau logo mark (light)">
+  <title>tau — Forged Copper Ring (Light Surface)</title>
+  <defs>
+    <!-- Machined oxidized copper-bronze ring tuned for light surfaces -->
+    <linearGradient id="copper-ring-light" x1="16%" y1="12%" x2="86%" y2="88%">
+      <stop offset="0%" stop-color="#d4844e"/>
+      <stop offset="22%" stop-color="#ae5e32"/>
+      <stop offset="48%" stop-color="#7c3e1e"/>
+      <stop offset="72%" stop-color="#5d2d16"/>
+      <stop offset="90%" stop-color="#a2572d"/>
+      <stop offset="100%" stop-color="#c97742"/>
+    </linearGradient>
+
+    <linearGradient id="ring-outer-rim-light" x1="14%" y1="14%" x2="86%" y2="86%">
+      <stop offset="0%" stop-color="#f2b866"/>
+      <stop offset="35%" stop-color="#b66432"/>
+      <stop offset="65%" stop-color="#4e2612"/>
+      <stop offset="100%" stop-color="#e39a44"/>
+    </linearGradient>
+
+    <linearGradient id="ring-inner-rim-light" x1="18%" y1="18%" x2="82%" y2="82%">
+      <stop offset="0%" stop-color="#4a2310"/>
+      <stop offset="50%" stop-color="#8c4c28"/>
+      <stop offset="100%" stop-color="#3c1b0c"/>
+    </linearGradient>
+
+    <!-- Burnished amber-gold orbital rim arcs -->
+    <linearGradient id="gold-arc-light-tl" x1="10%" y1="72%" x2="66%" y2="8%">
+      <stop offset="0%" stop-color="#c76f1c" stop-opacity="0"/>
+      <stop offset="30%" stop-color="#d98324" stop-opacity="0.88"/>
+      <stop offset="56%" stop-color="#f0a83c" stop-opacity="1"/>
+      <stop offset="82%" stop-color="#cf781e" stop-opacity="0.82"/>
+      <stop offset="100%" stop-color="#b86014" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="gold-arc-light-br" x1="88%" y1="30%" x2="40%" y2="92%">
+      <stop offset="0%" stop-color="#b86014" stop-opacity="0"/>
+      <stop offset="32%" stop-color="#d98222" stop-opacity="0.85"/>
+      <stop offset="58%" stop-color="#eda439" stop-opacity="0.98"/>
+      <stop offset="84%" stop-color="#c66e1a" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#a85510" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Left horizontal speed streaks in rich burnished amber -->
+    <linearGradient id="streak-light" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#c9721e" stop-opacity="0"/>
+      <stop offset="34%" stop-color="#de8b2c" stop-opacity="0.85"/>
+      <stop offset="56%" stop-color="#f0a93e" stop-opacity="0.98"/>
+      <stop offset="80%" stop-color="#bf6818" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#a85510" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Brushed dark titanium / slate-silver tau for high contrast on white -->
+    <linearGradient id="titanium-tau" x1="20%" y1="10%" x2="80%" y2="92%">
+      <stop offset="0%" stop-color="#5d6875"/>
+      <stop offset="24%" stop-color="#3c4552"/>
+      <stop offset="50%" stop-color="#232a34"/>
+      <stop offset="72%" stop-color="#3a4350"/>
+      <stop offset="100%" stop-color="#191f28"/>
+    </linearGradient>
+
+    <linearGradient id="titanium-edge" x1="16%" y1="8%" x2="84%" y2="92%">
+      <stop offset="0%" stop-color="#9aa5b2" stop-opacity="0.9"/>
+      <stop offset="45%" stop-color="#485260" stop-opacity="0.7"/>
+      <stop offset="100%" stop-color="#141921" stop-opacity="0.9"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Subtle warm tint inside ring so the metallic palette connects -->
+  <circle cx="256" cy="256" r="161" fill="#f8f6f3" fill-opacity="0.65"/>
+
+  <!-- Forged Copper Ring -->
+  <g>
+    <circle cx="256" cy="256" r="176" fill="none" stroke="url(#copper-ring-light)" stroke-width="30"/>
+    <circle cx="256" cy="256" r="184" fill="none" stroke="#3c1b0c" stroke-opacity="0.28" stroke-width="1.5"/>
+    <circle cx="256" cy="256" r="168" fill="none" stroke="#f0ba86" stroke-opacity="0.32" stroke-width="1.2"/>
+    <circle cx="256" cy="256" r="191" fill="none" stroke="url(#ring-outer-rim-light)" stroke-width="2.4"/>
+    <circle cx="256" cy="256" r="161" fill="none" stroke="url(#ring-inner-rim-light)" stroke-width="2.2"/>
+  </g>
+
+  <!-- Burnished amber orbital rim arcs -->
+  <path d="M 62,298 A 199,199 0 0 1 386,105" fill="none" stroke="url(#gold-arc-light-tl)" stroke-width="3.4" stroke-linecap="round"/>
+  <path d="M 451,297 A 199,199 0 0 1 194,446" fill="none" stroke="url(#gold-arc-light-br)" stroke-width="3.2" stroke-linecap="round"/>
+
+  <!-- Horizontal speed streaks -->
+  <g>
+    <rect x="20" y="227" width="166" height="3.6" rx="1.8" fill="url(#streak-light)"/>
+    <rect x="16" y="247" width="178" height="3.4" rx="1.7" fill="url(#streak-light)"/>
+    <rect x="28" y="264" width="158" height="3.2" rx="1.6" fill="url(#streak-light)"/>
+  </g>
+
+  <!-- Brushed Titanium Tau Glyph -->
+  <path
+    d="M 141,230
+       C 150,192 172,171 206,170
+       L 310,169
+       C 336,169 354,167 363,164
+       C 360,180 354,193 347,199
+       C 343,202 337,203 328,203
+       L 276,203
+       C 266,238 256,276 252,306
+       C 250,322 254,335 266,340
+       C 279,345 296,337 312,322
+       L 317,326
+       C 304,350 282,368 250,368
+       C 220,368 202,350 202,322
+       C 202,294 214,254 234,203
+       L 204,203
+       C 178,203 163,212 151,231
+       C 149,233 144,233 141,230 Z"
+    fill="url(#titanium-tau)"
+    stroke="url(#titanium-edge)"
+    stroke-width="2.2"
+    stroke-linejoin="round"/>
+</svg>

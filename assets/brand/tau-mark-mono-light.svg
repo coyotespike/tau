@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="tau monochrome logo mark (for light surfaces)">
+  <title>tau — Monochrome Mark (Light Surface)</title>
+  <defs>
+    <!-- Clean horizontal speed-streak knockout mask through left rim -->
+    <mask id="mono-ring-mask-light">
+      <rect width="512" height="512" fill="#ffffff"/>
+      <rect x="30" y="220" width="96" height="14" rx="7" fill="#000000"/>
+      <rect x="24" y="242" width="102" height="14" rx="7" fill="#000000"/>
+      <rect x="36" y="264" width="90" height="14" rx="7" fill="#000000"/>
+    </mask>
+  </defs>
+
+  <g fill="#11161d">
+    <!-- Forged ring annulus with crisp speed-line knockouts -->
+    <circle cx="256" cy="256" r="176" fill="none" stroke="#11161d" stroke-width="30" mask="url(#mono-ring-mask-light)"/>
+
+    <!-- Speed streaks re-asserted cleanly inside/outside the knockout channels -->
+    <rect x="22" y="224" width="114" height="6" rx="3"/>
+    <rect x="14" y="246" width="128" height="6" rx="3"/>
+    <rect x="30" y="268" width="108" height="6" rx="3"/>
+
+    <!-- Subtle outer orbital rim accents -->
+    <path d="M 74,174 A 202,202 0 0 1 356,80" fill="none" stroke="#11161d" stroke-width="5" stroke-linecap="round" opacity="0.72"/>
+    <path d="M 442,334 A 202,202 0 0 1 206,452" fill="none" stroke="#11161d" stroke-width="5" stroke-linecap="round" opacity="0.72"/>
+
+    <!-- Calligraphic Tau Glyph -->
+    <path
+      d="M 141,230
+         C 150,192 172,171 206,170
+         L 310,169
+         C 336,169 354,167 363,164
+         C 360,180 354,193 347,199
+         C 343,202 337,203 328,203
+         L 276,203
+         C 266,238 256,276 252,306
+         C 250,322 254,335 266,340
+         C 279,345 296,337 312,322
+         L 317,326
+         C 304,350 282,368 250,368
+         C 220,368 202,350 202,322
+         C 202,294 214,254 234,203
+         L 204,203
+         C 178,203 163,212 151,231
+         C 149,233 144,233 141,230 Z"/>
+  </g>
+</svg>

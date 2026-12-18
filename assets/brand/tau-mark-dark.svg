@@ -1,0 +1,210 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="tau logo mark (dark)">
+  <title>tau — Forged Copper Ring</title>
+  <defs>
+    <!-- Soft outer amber aura -->
+    <radialGradient id="outer-aura" cx="50%" cy="50%" r="50%">
+      <stop offset="68%" stop-color="#f3a847" stop-opacity="0"/>
+      <stop offset="76%" stop-color="#e89438" stop-opacity="0.28"/>
+      <stop offset="82%" stop-color="#d67a29" stop-opacity="0.16"/>
+      <stop offset="94%" stop-color="#9e4e18" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Deep obsidian inner medallion -->
+    <radialGradient id="obsidian-core" cx="46%" cy="44%" r="58%">
+      <stop offset="0%" stop-color="#131820"/>
+      <stop offset="65%" stop-color="#0b0e14"/>
+      <stop offset="100%" stop-color="#07090d"/>
+    </radialGradient>
+
+    <!-- Machined oxidized copper-bronze ring body -->
+    <linearGradient id="copper-ring-main" x1="18%" y1="12%" x2="86%" y2="88%">
+      <stop offset="0%" stop-color="#c98558"/>
+      <stop offset="18%" stop-color="#9b5a36"/>
+      <stop offset="44%" stop-color="#623620"/>
+      <stop offset="68%" stop-color="#412214"/>
+      <stop offset="86%" stop-color="#854a2b"/>
+      <stop offset="100%" stop-color="#b87144"/>
+    </linearGradient>
+
+    <!-- Secondary forged patina sheen across the ring -->
+    <linearGradient id="copper-ring-bevel" x1="82%" y1="14%" x2="18%" y2="86%">
+      <stop offset="0%" stop-color="#5b3421" stop-opacity="0.75"/>
+      <stop offset="32%" stop-color="#9a5c39" stop-opacity="0.3"/>
+      <stop offset="65%" stop-color="#3a1f12" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#d78c57" stop-opacity="0.45"/>
+    </linearGradient>
+
+    <!-- Inner and outer metallic bevel rims -->
+    <linearGradient id="ring-outer-rim" x1="15%" y1="15%" x2="85%" y2="85%">
+      <stop offset="0%" stop-color="#ffe4a8"/>
+      <stop offset="28%" stop-color="#d98b4c"/>
+      <stop offset="52%" stop-color="#4e2a17"/>
+      <stop offset="78%" stop-color="#e59d52"/>
+      <stop offset="100%" stop-color="#ffe09e"/>
+    </linearGradient>
+
+    <linearGradient id="ring-inner-rim" x1="20%" y1="15%" x2="80%" y2="85%">
+      <stop offset="0%" stop-color="#462516"/>
+      <stop offset="40%" stop-color="#8b5234"/>
+      <stop offset="75%" stop-color="#351b10"/>
+      <stop offset="100%" stop-color="#a8643c"/>
+    </linearGradient>
+
+    <!-- Glowing golden orbital rim arcs -->
+    <linearGradient id="gold-arc-tl" x1="10%" y1="72%" x2="66%" y2="8%">
+      <stop offset="0%" stop-color="#e0882e" stop-opacity="0"/>
+      <stop offset="28%" stop-color="#f7b955" stop-opacity="0.85"/>
+      <stop offset="56%" stop-color="#fff0c2" stop-opacity="1"/>
+      <stop offset="82%" stop-color="#f2a743" stop-opacity="0.8"/>
+      <stop offset="100%" stop-color="#d97b24" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="gold-arc-br" x1="88%" y1="30%" x2="40%" y2="92%">
+      <stop offset="0%" stop-color="#d97b24" stop-opacity="0"/>
+      <stop offset="30%" stop-color="#f4ad48" stop-opacity="0.8"/>
+      <stop offset="58%" stop-color="#ffefc0" stop-opacity="1"/>
+      <stop offset="84%" stop-color="#e99636" stop-opacity="0.7"/>
+      <stop offset="100%" stop-color="#c96e1c" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Left horizontal golden speed streaks -->
+    <linearGradient id="streak-bright" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#e89430" stop-opacity="0"/>
+      <stop offset="32%" stop-color="#f7b852" stop-opacity="0.72"/>
+      <stop offset="52%" stop-color="#fff3cc" stop-opacity="0.98"/>
+      <stop offset="74%" stop-color="#e59334" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#c97220" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="streak-soft" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#d47d28" stop-opacity="0"/>
+      <stop offset="45%" stop-color="#eb9f42" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#b8621c" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Brushed silver / titanium tau fill -->
+    <linearGradient id="silver-tau" x1="22%" y1="10%" x2="78%" y2="92%">
+      <stop offset="0%" stop-color="#f4f7fa"/>
+      <stop offset="22%" stop-color="#d4dbe3"/>
+      <stop offset="46%" stop-color="#9ca6b2"/>
+      <stop offset="62%" stop-color="#c5cdd6"/>
+      <stop offset="82%" stop-color="#7c8693"/>
+      <stop offset="100%" stop-color="#b8c1cc"/>
+    </linearGradient>
+
+    <!-- Subtle radial brushed sheen across the tau stem -->
+    <radialGradient id="silver-sheen" cx="48%" cy="49%" r="44%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.34"/>
+      <stop offset="38%" stop-color="#6d7682" stop-opacity="0.12"/>
+      <stop offset="72%" stop-color="#e8edf3" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#48505b" stop-opacity="0.22"/>
+    </radialGradient>
+
+    <!-- Crisp metallic specular edge on the tau -->
+    <linearGradient id="silver-edge" x1="18%" y1="8%" x2="82%" y2="92%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.95"/>
+      <stop offset="38%" stop-color="#bac3ce" stop-opacity="0.65"/>
+      <stop offset="72%" stop-color="#4e5662" stop-opacity="0.8"/>
+      <stop offset="100%" stop-color="#dde3ea" stop-opacity="0.85"/>
+    </linearGradient>
+
+    <filter id="warm-glow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="5.5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <filter id="tau-shadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="5" stdDeviation="6" flood-color="#000000" flood-opacity="0.65"/>
+    </filter>
+  </defs>
+
+  <!-- Outer ambient golden aura -->
+  <circle cx="256" cy="256" r="244" fill="url(#outer-aura)"/>
+
+  <!-- Inner obsidian medallion -->
+  <circle cx="256" cy="256" r="168" fill="url(#obsidian-core)"/>
+
+  <!-- Subtle background speed streaks (behind ring) -->
+  <g opacity="0.7">
+    <rect x="30" y="206" width="168" height="2" rx="1" fill="url(#streak-soft)"/>
+    <rect x="52" y="286" width="150" height="1.8" rx="0.9" fill="url(#streak-soft)"/>
+    <rect x="64" y="303" width="138" height="1.6" rx="0.8" fill="url(#streak-soft)"/>
+    <rect x="76" y="320" width="124" height="1.5" rx="0.75" fill="url(#streak-soft)"/>
+  </g>
+
+  <!-- Forged Copper Ring (machined annulus) -->
+  <g>
+    <circle cx="256" cy="256" r="176" fill="none" stroke="url(#copper-ring-main)" stroke-width="30"/>
+    <circle cx="256" cy="256" r="176" fill="none" stroke="url(#copper-ring-bevel)" stroke-width="26"/>
+    <!-- Subtle machined concentric groove lines -->
+    <circle cx="256" cy="256" r="184" fill="none" stroke="#2c170d" stroke-opacity="0.35" stroke-width="1.5"/>
+    <circle cx="256" cy="256" r="168" fill="none" stroke="#e3a16e" stroke-opacity="0.22" stroke-width="1.2"/>
+    <!-- Outer and inner machined bevel edges -->
+    <circle cx="256" cy="256" r="191" fill="none" stroke="url(#ring-outer-rim)" stroke-width="2.4"/>
+    <circle cx="256" cy="256" r="161" fill="none" stroke="url(#ring-inner-rim)" stroke-width="2.2"/>
+  </g>
+
+  <!-- Glowing golden orbital rim arcs -->
+  <g filter="url(#warm-glow)">
+    <!-- Top-left orbital highlight arc (approx 168 deg to 312 deg) -->
+    <path d="M 65,296 A 196,196 0 0 1 384,108" fill="none" stroke="url(#gold-arc-tl)" stroke-width="3.2" stroke-linecap="round"/>
+    <!-- Bottom-right orbital highlight arc (approx 12 deg to 108 deg) -->
+    <path d="M 448,295 A 196,196 0 0 1 196,443" fill="none" stroke="url(#gold-arc-br)" stroke-width="3.0" stroke-linecap="round"/>
+  </g>
+
+  <!-- Primary luminous horizontal speed streaks crossing the left rim -->
+  <g filter="url(#warm-glow)">
+    <rect x="20" y="227.5" width="168" height="3.2" rx="1.6" fill="url(#streak-bright)"/>
+    <rect x="16" y="247.5" width="180" height="3.0" rx="1.5" fill="url(#streak-bright)"/>
+    <rect x="28" y="264" width="160" height="2.8" rx="1.4" fill="url(#streak-bright)"/>
+  </g>
+
+  <!-- Brushed Silver Tau Glyph -->
+  <g filter="url(#tau-shadow)">
+    <path
+      d="M 141,230
+         C 150,192 172,171 206,170
+         L 310,169
+         C 336,169 354,167 363,164
+         C 360,180 354,193 347,199
+         C 343,202 337,203 328,203
+         L 276,203
+         C 266,238 256,276 252,306
+         C 250,322 254,335 266,340
+         C 279,345 296,337 312,322
+         L 317,326
+         C 304,350 282,368 250,368
+         C 220,368 202,350 202,322
+         C 202,294 214,254 234,203
+         L 204,203
+         C 178,203 163,212 151,231
+         C 149,233 144,233 141,230 Z"
+      fill="url(#silver-tau)"
+      stroke="url(#silver-edge)"
+      stroke-width="2.2"
+      stroke-linejoin="round"/>
+    <path
+      d="M 141,230
+         C 150,192 172,171 206,170
+         L 310,169
+         C 336,169 354,167 363,164
+         C 360,180 354,193 347,199
+         C 343,202 337,203 328,203
+         L 276,203
+         C 266,238 256,276 252,306
+         C 250,322 254,335 266,340
+         C 279,345 296,337 312,322
+         L 317,326
+         C 304,350 282,368 250,368
+         C 220,368 202,350 202,322
+         C 202,294 214,254 234,203
+         L 204,203
+         C 178,203 163,212 151,231
+         C 149,233 144,233 141,230 Z"
+      fill="url(#silver-sheen)"/>
+  </g>
+</svg>

@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" role="img" aria-label="tau favicon">
+  <title>tau</title>
+  <defs>
+    <linearGradient id="fav-ring" x1="15%" y1="12%" x2="88%" y2="88%">
+      <stop offset="0%" stop-color="#f3b664"/>
+      <stop offset="35%" stop-color="#c47442"/>
+      <stop offset="72%" stop-color="#7c4222"/>
+      <stop offset="100%" stop-color="#e39c4c"/>
+    </linearGradient>
+    <linearGradient id="fav-tau" x1="20%" y1="10%" x2="80%" y2="90%">
+      <stop offset="0%" stop-color="#f6f8fb"/>
+      <stop offset="55%" stop-color="#cbd3dc"/>
+      <stop offset="100%" stop-color="#96a1ae"/>
+    </linearGradient>
+  </defs>
+  <!-- Rounded obsidian badge for crisp tab contrast on both light & dark browser themes -->
+  <circle cx="8" cy="8" r="7.6" fill="#090c11"/>
+  <!-- High-contrast forged copper-gold ring -->
+  <circle cx="8" cy="8" r="6.6" fill="none" stroke="url(#fav-ring)" stroke-width="1.55"/>
+  <!-- Bold, optically enlarged calligraphic tau for 16px legibility -->
+  <path
+    d="M 4.1,7.1
+       C 4.4,5.7 5.2,4.9 6.5,4.85
+       L 10.6,4.8
+       C 11.4,4.8 11.9,4.7 12.2,4.55
+       C 12.1,5.2 11.8,5.8 11.3,6.05
+       L 8.95,6.05
+       C 8.5,7.4 8.1,8.9 7.95,10.05
+       C 7.88,10.65 8.1,11.05 8.55,11.2
+       C 9.05,11.35 9.65,11.05 10.25,10.45
+       L 10.55,10.7
+       C 10.0,11.65 9.1,12.25 7.85,12.25
+       C 6.65,12.25 6.0,11.55 6.0,10.45
+       C 6.0,9.35 6.45,7.9 7.2,6.05
+       L 6.3,6.05
+       C 5.35,6.05 4.85,6.4 4.45,7.15 Z"
+    fill="url(#fav-tau)"/>
+</svg>
