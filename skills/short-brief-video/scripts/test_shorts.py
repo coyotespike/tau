@@ -656,8 +656,8 @@ def test_trim_dead_air_compresses_long_sentence_gaps_and_syncs_words():
 
     # Dead air significantly tightened (lead + internal 0.50s gap + tail all trimmed)
     assert new_dur < orig_dur - 0.70
-    # Word 1 preserves >=50ms pre-speech onset safety margin (~0.055s) and Word 2 stays cleanly synced (~0.10-0.16s gap)
-    assert 0.05 <= new_words[0]["start"] <= 0.07
+    # Word 1 preserves >=80ms pre-speech onset safety margin (~0.085s) and Word 2 stays cleanly synced (~0.10-0.16s gap)
+    assert 0.08 <= new_words[0]["start"] <= 0.10
     gap_after = new_words[1]["start"] - new_words[0]["end"]
     assert 0.08 <= gap_after <= 0.18
     # Audio energy at shifted Word 2 start is non-silent (word timestamps match waveform!)
@@ -1488,8 +1488,9 @@ def test_four_non_obsidian_visual_worlds_palettes_overlays_audio_and_frames():
 
 
 def test_scene1_lead_in_pad_and_pre_speech_margin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Scene 1 prepends a 280ms lead-in pad (first word >= 0.25s, visuals at t=0.00s) and
-    trim_dead_air preserves >=50ms pre-speech onset margin so first consonants are never clipped."""
+    """Scene 1 prepends a 550ms lead-in pad (first word >= 0.50s, visuals at t=0.00s) and
+    trim_dead_air + clone_tts preserve >=80ms pre-speech onset margin so leading unvoiced
+    stop consonants (T/P/K/S) are never clipped."""
     import asyncio
     import wave
 
@@ -1498,29 +1499,67 @@ def test_scene1_lead_in_pad_and_pre_speech_margin(tmp_path: Path, monkeypatch: p
         SCENE1_LEAD_IN_S,
         build_master_audio,
     )
+    from scripts.clone_tts import (
+        EDGE_TRIM_THRESH,
+        PRE_SPEECH_MARGIN_S as CLONE_PRE_SPEECH_MARGIN_S,
+        _trim_rough_edges,
+    )
 
     sr = SAMPLE_RATE
-    # 1. Short leading silence (40ms < 55ms margin) must NOT be trimmed at all
+    assert SCENE1_LEAD_IN_S >= 0.55
+    assert PRE_SPEECH_MARGIN_S >= 0.08
+    assert CLONE_PRE_SPEECH_MARGIN_S >= 0.08
+    assert EDGE_TRIM_THRESH <= 0.004
+
+    # 1. Short leading silence (70ms < 85ms margin) must NOT be trimmed at all
     t_short = np.arange(int(0.25 * sr), dtype=np.float32) / sr
     tone = (0.30 * np.sin(2 * np.pi * 440.0 * t_short)).astype(np.float32)
-    short_lead = np.concatenate([np.zeros(int(0.04 * sr), dtype=np.float32), tone])
-    short_words = [{"text": "Start", "start": 0.04, "end": 0.29}]
+    short_lead = np.concatenate([np.zeros(int(0.07 * sr), dtype=np.float32), tone])
+    short_words = [{"text": "Start", "start": 0.07, "end": 0.32}]
     trimmed_short, words_short = trim_dead_air(short_lead, short_words, sr=sr)
     assert len(trimmed_short) == len(short_lead)
-    assert abs(words_short[0]["start"] - 0.04) < 1e-4
+    assert abs(words_short[0]["start"] - 0.07) < 1e-4
 
-    # 2. Longer leading silence (0.30s) retains >= 50ms pre-speech onset safety margin
+    # 2. Longer leading silence (0.30s) retains >= 80ms pre-speech onset safety margin
     long_lead = np.concatenate([np.zeros(int(0.30 * sr), dtype=np.float32), tone])
     long_words = [{"text": "Speech", "start": 0.30, "end": 0.55}]
     trimmed_long, words_long = trim_dead_air(long_lead, long_words, sr=sr)
-    assert PRE_SPEECH_MARGIN_S >= 0.05
-    assert words_long[0]["start"] >= 0.05
+    assert words_long[0]["start"] >= 0.08
     # Pre-speech margin audio right before the tone is intact and tone energy matches shifted timestamp
     w0_s0 = int(words_long[0]["start"] * sr)
     w0_s1 = int(words_long[0]["end"] * sr)
     assert float(np.sqrt(np.mean(trimmed_long[w0_s0:w0_s1] ** 2))) > 0.15
 
-    # 3. Full build_master_audio prepends >= 0.28s lead-in before Scene 1 speech & shifts word timings
+    # 2b. clone_tts._trim_rough_edges preserves low-energy unvoiced stop consonant (e.g. 'T' burst at 0.005)
+    sr24 = 24000
+    plosive_burst = (0.005 * np.sin(2 * np.pi * 3500.0 * (np.arange(int(0.035 * sr24), dtype=np.float32) / sr24))).astype(np.float32)
+    vowel = (0.28 * np.sin(2 * np.pi * 220.0 * (np.arange(int(0.20 * sr24), dtype=np.float32) / sr24))).astype(np.float32)
+    raw_clone = np.concatenate([
+        np.zeros(int(0.25 * sr24), dtype=np.float32),
+        plosive_burst,
+        vowel,
+        np.zeros(int(0.15 * sr24), dtype=np.float32),
+    ])
+    trimmed_clone = _trim_rough_edges(raw_clone, sr24)
+    # Plosive onset must sit >= 80ms into trimmed_clone with its 0.005 peak intact (not faded or clipped!)
+    burst_hits = np.where(np.abs(trimmed_clone) >= 0.004)[0]
+    assert len(burst_hits) > 0
+    burst_onset_s = burst_hits[0] / float(sr24)
+    assert burst_onset_s >= 0.08, f"Expected >=80ms margin before plosive burst, got {burst_onset_s:.4f}s"
+    burst_slice = trimmed_clone[burst_hits[0]: burst_hits[0] + len(plosive_burst)]
+    assert float(np.max(np.abs(burst_slice))) >= 0.0045
+
+    # 2c. trim_dead_air refuses to trim into a leading plosive even if Whisper timestamp is late
+    late_plosive = np.zeros(int(0.30 * sr), dtype=np.float32)
+    p_s0 = int(0.10 * sr)
+    late_plosive[p_s0: p_s0 + int(0.025 * sr)] = 0.045
+    late_audio = np.concatenate([late_plosive, tone])
+    late_words = [{"text": "Tau", "start": 0.30, "end": 0.55}]
+    trimmed_late, words_late = trim_dead_air(late_audio, late_words, sr=sr)
+    assert len(trimmed_late) == len(late_audio)
+    assert abs(words_late[0]["start"] - 0.30) < 1e-4
+
+    # 3. Full build_master_audio prepends >= 0.55s lead-in before Scene 1 speech & shifts word timings
     synth_wav = tmp_path / "scene1_raw.wav"
     # Raw scene WAV: 0.22s lead silence + 0.35s voiced tone + 0.10s tail
     t_v = np.arange(int(0.35 * sr), dtype=np.float32) / sr
@@ -1593,21 +1632,21 @@ def test_scene1_lead_in_pad_and_pre_speech_margin(tmp_path: Path, monkeypatch: p
     assert sc1["start"] == 0.0
     assert sc1["speech_start"] >= SCENE1_LEAD_IN_S - 1e-4
     first_word = sc1["words"][0]
-    assert first_word["start"] >= 0.25, f"Scene 1 first word must start >= 0.25s, got {first_word}"
-    assert first_word["start"] >= SCENE1_LEAD_IN_S + 0.05 - 1e-3
+    assert first_word["start"] >= 0.50, f"Scene 1 first word must start >= 0.50s, got {first_word}"
+    assert first_word["start"] >= SCENE1_LEAD_IN_S + 0.08 - 1e-3
     assert abs(first_word["rel_start"] - first_word["start"]) < 1e-4
 
-    # Verify actual mastered waveform is silent during the opening 250ms and energetic at word 1!
+    # Verify actual mastered waveform is silent during the opening 500ms and energetic at word 1!
     master_wav = Path(timeline["master_audio"])
     with wave.open(str(master_wav), "rb") as wf:
         nch = wf.getnchannels()
         pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
         mixed = pcm.reshape(-1, nch).mean(axis=1) if nch > 1 else pcm
-    lead_rms = float(np.sqrt(np.mean(mixed[: int(0.25 * sr)] ** 2)))
+    lead_rms = float(np.sqrt(np.mean(mixed[: int(0.50 * sr)] ** 2)))
     w1_s0 = int(first_word["start"] * sr)
     w1_s1 = int(first_word["end"] * sr)
     w1_rms = float(np.sqrt(np.mean(mixed[w1_s0:w1_s1] ** 2)))
-    assert lead_rms < 0.005, f"opening 250ms should be silent lead-in, got rms={lead_rms}"
+    assert lead_rms < 0.005, f"opening 500ms should be silent lead-in, got rms={lead_rms}"
     assert w1_rms > 0.05, f"first word window should contain speech energy, got rms={w1_rms}"
 
 

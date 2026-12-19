@@ -35,12 +35,12 @@ from .themes import StylePresetSpec, get_style_preset
 
 VOICE = DEFAULT_VOICE
 SAMPLE_RATE = 48000
-# Clean lead-in pad before Scene 1 speech so Telegram/iOS AAC autoplay & Bluetooth wake
-# never clip word 1 (Scene 1 visuals still animate immediately from t = 0.00s).
-SCENE1_LEAD_IN_S = 0.28
+# Clean lead-in pad before Scene 1 speech so Telegram/iOS CoreAudio & Bluetooth wake-up
+# never clip word 1 (Scene 1 visuals + soft bed still start immediately at t = 0.00s).
+SCENE1_LEAD_IN_S = 0.55
 # Minimum pre-speech onset safety margin preserved by `trim_dead_air` before every scene's
-# first consonant so soft attacks ("s", "f", "h", "th") are never clipped.
-PRE_SPEECH_MARGIN_S = 0.055
+# first consonant so soft attacks and unvoiced stops ("t", "p", "k", "s", "f", "h", "th") are never clipped.
+PRE_SPEECH_MARGIN_S = 0.085
 
 PACE_TO_EDGE_RATE = {
     "calm": "+4%",
@@ -164,13 +164,18 @@ def trim_dead_air(
     n = len(arr)
     out_words = [dict(w) for w in words]
 
-    # 1. Trim excess leading silence before first word (preserve >=50ms pre-speech onset safety margin)
+    # 1. Trim excess leading silence before first word (preserve >=85ms pre-speech onset safety margin)
     first_start = max(0.0, float(out_words[0]["start"]))
     lead_cut_s = max(0.0, first_start - PRE_SPEECH_MARGIN_S)
     lead_cut_n = int(round(lead_cut_s * sr))
     if lead_cut_n > int(0.015 * sr) and lead_cut_n < n:
-        # Verify the leading segment is actually silent before cutting
-        if float(np.sqrt(np.mean(arr[:lead_cut_n] ** 2))) < silence_rms_thresh:
+        # Verify the leading segment is actually silent before cutting (both RMS and peak guard
+        # so low-energy unvoiced stop consonants like T/P/K/S are never trimmed)
+        lead_seg = arr[:lead_cut_n]
+        if (
+            float(np.sqrt(np.mean(lead_seg ** 2))) < silence_rms_thresh
+            and float(np.max(np.abs(lead_seg))) < 0.02
+        ):
             arr = arr[lead_cut_n:]
             n = len(arr)
             actual_cut = lead_cut_n / float(sr)
@@ -1205,8 +1210,9 @@ async def build_master_audio(
         pad_before = sc.pad_before
         pad_after = sc.pad_after
 
-        # Prepend clean 280ms lead-in before Scene 1 speech (prevents Telegram/iOS first-word clip
-        # while keeping visuals live at t=0.00s) and tighten inter-scene dead air on later scenes.
+        # Prepend clean 550ms lead-in before Scene 1 speech (prevents Telegram/iOS speaker
+        # wake-up from clipping word 1 while keeping visuals + soft bed live at t=0.00s) and
+        # tighten inter-scene dead air on later scenes.
         if idx == 0:
             pad_before = max(pad_before, SCENE1_LEAD_IN_S)
         elif idx > 0 and abs(pad_before - 0.14) < 1e-6:

@@ -48,6 +48,9 @@ DEFAULT_TTS_MODEL_ID = "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit"
 DEFAULT_STT_MODEL_ID = "mlx-community/whisper-base-asr-4bit"
 DEFAULT_SAMPLE_RATE = 48000
 MAX_WHISPER_RETRIES = 2
+PRE_SPEECH_MARGIN_S = 0.085
+POST_SPEECH_MARGIN_S = 0.05
+EDGE_TRIM_THRESH = 0.003
 AUDIO_EXTENSIONS = frozenset({".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aiff", ".aif"})
 
 SETUP_GUIDANCE = (
@@ -289,18 +292,23 @@ def extract_whisper_words(
 def _trim_rough_edges(
     audio: np.ndarray,
     sr: int,
-    pre_s: float = 0.03,
-    post_s: float = 0.05,
-    thresh: float = 0.007,
+    pre_s: float = PRE_SPEECH_MARGIN_S,
+    post_s: float = POST_SPEECH_MARGIN_S,
+    thresh: float = EDGE_TRIM_THRESH,
 ) -> np.ndarray:
+    """Trim excess dead silence around clone TTS output while preserving >=85ms pre-speech
+    margin and detecting low-energy unvoiced stop consonants (`T`/`P`/`K`/`S`) without clipping."""
     x = audio.astype(np.float32).reshape(-1)
     idx = np.where(np.abs(x) >= thresh)[0]
     if len(idx) == 0:
         return x
-    i0 = max(0, int(idx[0]) - int(pre_s * sr))
-    i1 = min(len(x), int(idx[-1]) + int(post_s * sr))
+    onset = int(idx[0])
+    i0 = max(0, onset - int(round(pre_s * sr)))
+    i1 = min(len(x), int(idx[-1]) + int(round(post_s * sr)))
     seg = x[i0:i1].copy()
-    fin = min(int(0.006 * sr), len(seg) // 4)
+    # Keep anti-click fade-in strictly before the detected speech onset so an initial
+    # unvoiced stop burst is never attenuated even when speech starts near sample 0.
+    fin = min(int(0.006 * sr), max(0, onset - i0), len(seg) // 4)
     fout = min(int(0.012 * sr), len(seg) // 4)
     if fin > 1:
         seg[:fin] *= 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fin, dtype=np.float32)))
