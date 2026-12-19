@@ -1514,21 +1514,82 @@ async fn codesign_staged_binary(staging: &Path, identity: &str) -> Result<()> {
     Ok(())
 }
 
+fn is_txtbsy(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::ExecutableFileBusy
+        || matches!(err.raw_os_error(), Some(26))
+}
+
+async fn retry_txtbsy<T, F, Fut>(
+    path: &Path,
+    max_attempts: usize,
+    initial_backoff: Duration,
+    mut op: F,
+) -> std::io::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    let attempts = max_attempts.max(1);
+    let mut backoff = initial_backoff;
+    for attempt in 1..=attempts {
+        match op().await {
+            Ok(val) => return Ok(val),
+            Err(e) if is_txtbsy(&e) && attempt < attempts => {
+                debug!(
+                    path = %path.display(),
+                    attempt,
+                    delay_ms = backoff.as_millis() as u64,
+                    "retrying staged binary exec after transient ETXTBSY"
+                );
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_millis(200));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("attempts >= 1 guarantees loop returns")
+}
+
+/// Execute a freshly staged/swapped binary while retrying transient Linux `ETXTBSY`
+/// (`Text file busy`) races caused when another thread forks a child process before `execve`
+/// closes inherited `O_CLOEXEC` writable file descriptors.
+async fn run_staged_command_output(
+    program: &Path,
+    args: &[&std::ffi::OsStr],
+) -> std::io::Result<std::process::Output> {
+    const MAX_ATTEMPTS: usize = 8;
+    const INITIAL_BACKOFF: Duration = Duration::from_millis(10);
+    retry_txtbsy(program, MAX_ATTEMPTS, INITIAL_BACKOFF, || {
+        TokioCommand::new(program)
+            .args(args)
+            .kill_on_drop(true)
+            .output()
+    })
+    .await
+}
+
+fn map_staged_exec_error(staging: &Path, subcmd: &str, err: std::io::Error) -> anyhow::Error {
+    let msg = format!(
+        "failed to execute staged binary {} {subcmd}: {err}",
+        staging.display()
+    );
+    // Persistent ETXTBSY is a transient host/kernel race, never a bad release artifact —
+    // keep it unpinned so auto-update does not permanently skip a valid release tag.
+    if is_txtbsy(&err) {
+        anyhow::anyhow!(msg)
+    } else {
+        verification_err(msg)
+    }
+}
+
 async fn verify_staged_binary(
     staging: &Path,
     config_path: &Path,
     skip_config_check: bool,
 ) -> Result<String> {
-    let ver_out = TokioCommand::new(staging)
-        .arg("--version")
-        .output()
+    let ver_out = run_staged_command_output(staging, &[std::ffi::OsStr::new("--version")])
         .await
-        .map_err(|e| {
-            verification_err(format!(
-                "failed to execute staged binary {} --version: {e}",
-                staging.display()
-            ))
-        })?;
+        .map_err(|e| map_staged_exec_error(staging, "--version", e))?;
     if !ver_out.status.success() {
         let stderr = String::from_utf8_lossy(&ver_out.stderr);
         return Err(verification_err(format!(
@@ -1545,18 +1606,16 @@ async fn verify_staged_binary(
     }
 
     if !skip_config_check && config_path.is_file() {
-        let cfg_out = TokioCommand::new(staging)
-            .arg("--config")
-            .arg(config_path)
-            .arg("check-config")
-            .output()
-            .await
-            .map_err(|e| {
-                verification_err(format!(
-                    "failed to execute staged binary {} check-config: {e}",
-                    staging.display()
-                ))
-            })?;
+        let cfg_out = run_staged_command_output(
+            staging,
+            &[
+                std::ffi::OsStr::new("--config"),
+                config_path.as_os_str(),
+                std::ffi::OsStr::new("check-config"),
+            ],
+        )
+        .await
+        .map_err(|e| map_staged_exec_error(staging, "check-config", e))?;
         if !cfg_out.status.success() {
             let stderr = String::from_utf8_lossy(&cfg_out.stderr);
             let stdout = String::from_utf8_lossy(&cfg_out.stdout);
@@ -2769,12 +2828,14 @@ async fn run_update_with_runtime_inner(
         if should_sync_now {
             let sync_via_new_bin = tokio::time::timeout(
                 Duration::from_secs(10),
-                tokio::process::Command::new(&install_path)
-                    .arg("--config")
-                    .arg(&expanded_config_path)
-                    .arg("sync-docs")
-                    .kill_on_drop(true)
-                    .output(),
+                run_staged_command_output(
+                    &install_path,
+                    &[
+                        std::ffi::OsStr::new("--config"),
+                        expanded_config_path.as_os_str(),
+                        std::ffi::OsStr::new("sync-docs"),
+                    ],
+                ),
             )
             .await;
             let synced_ok = matches!(sync_via_new_bin, Ok(Ok(ref o)) if o.status.success());
@@ -4421,5 +4482,70 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn retry_txtbsy_recovers_transient_busy_and_does_not_retry_other_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Two transient ETXTBSY errors followed by Ok -> succeeds on attempt 3
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let res = retry_txtbsy(Path::new("/tmp/fake-tau"), 5, Duration::from_millis(1), move || {
+            let calls = calls_ref.clone();
+            async move {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if n < 3 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::ExecutableFileBusy,
+                        "Text file busy",
+                    ))
+                } else {
+                    Ok("tau 0.6.6")
+                }
+            }
+        })
+        .await;
+        assert_eq!(res.unwrap(), "tau 0.6.6");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // 2. Non-ETXTBSY error fails immediately on attempt 1 without retrying
+        let perm_calls = Arc::new(AtomicUsize::new(0));
+        let perm_ref = perm_calls.clone();
+        let err = retry_txtbsy(Path::new("/tmp/fake-tau"), 5, Duration::from_millis(1), move || {
+            let perm_calls = perm_ref.clone();
+            async move {
+                perm_calls.fetch_add(1, Ordering::SeqCst);
+                Err::<(), _>(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "permission denied",
+                ))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(perm_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Classification: exhausted ETXTBSY stays transient (never pins release tag),
+        //    whereas non-ETXTBSY spawn errors are permanent Verification failures.
+        let txtbsy_err = map_staged_exec_error(
+            Path::new("/tmp/fake-tau"),
+            "--version",
+            std::io::Error::new(std::io::ErrorKind::ExecutableFileBusy, "Text file busy"),
+        );
+        assert!(
+            !is_verification_failure(&txtbsy_err),
+            "transient ETXTBSY must not be classified as a pinned verification failure"
+        );
+        let bad_bin_err = map_staged_exec_error(
+            Path::new("/tmp/fake-tau"),
+            "--version",
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied"),
+        );
+        assert!(
+            is_verification_failure(&bad_bin_err),
+            "non-ETXTBSY exec failures must remain pinned verification failures"
+        );
     }
 }
