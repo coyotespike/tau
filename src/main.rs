@@ -23,7 +23,7 @@ use tau::board::{
     format_board_health_text, record_trigger_outcome_and_escalate, BoardCard, BoardStore,
     CreateTaskInput,
 };
-use tau::chat_update::{set_daemon_config_path, validate_update_source_dir};
+use tau::chat_update::{daemon_config_path, set_daemon_config_path, validate_update_source_dir};
 use tau::config::{expand_tilde, expand_tilde_str, BackendKind, KanbanMode, ResolvedConfig};
 use tau::db::{unix_now, Db, ScheduleRow, StandingIntentRow};
 use tau::doctor::{collect_insights, format_doctor_report, format_insights_report, run_doctor};
@@ -50,9 +50,16 @@ use tau::session::ProfileRunner;
 use tau::skills_audit::{audit_skill_roots, format_skills_audit_report};
 use tau::solveit::{build_solveit_prompt, default_solveit_backend};
 use tau::telegram::TelegramClient;
-use tau::update::{run_update, UpdateOptions, UpdateStatus};
+use tau::update::{
+    auto_update_target_minute_of_day, format_minute_of_day, run_auto_update_loop, run_update,
+    UpdateOptions, UpdateStatus, AUTO_UPDATE_KV_LAST_CHECKED_DATE, AUTO_UPDATE_KV_LAST_FAILED_TAG,
+};
 use tau::usage::{collect_usage_report, format_usage_telegram};
 use tau::usage_card::render_usage_card_png;
+use tau::builtin_skills::{
+    skill_dir_for_workspace, sync_all_builtin_skills, try_prewarm_skill_venv, venv_setup_command,
+    SHORT_BRIEF_VIDEO_SKILL_NAME,
+};
 use tau::watch::{render_watch_prompt, run_watch, validate_watch_path, WatchConfig};
 use tau::workspace_docs::sync_all_workspace_docs;
 
@@ -1232,6 +1239,34 @@ async fn main() -> Result<()> {
                 println!("  {}", p.display());
             }
         }
+        if !summary.synced_builtin_skills.is_empty() {
+            println!("Synced built-in Tau skills:");
+            for p in &summary.synced_builtin_skills {
+                println!("  {}", p.display());
+            }
+        }
+        let shorts_dir =
+            skill_dir_for_workspace(&summary.workspace_dir, SHORT_BRIEF_VIDEO_SKILL_NAME);
+        if let Some(warning) = summary.shorts_prereqs.warning_line() {
+            println!("Warning: {warning}");
+        } else if !summary.shorts_venv_ready {
+            if let Some(ref uv_path) = summary.shorts_prereqs.uv_path {
+                match try_prewarm_skill_venv(&shorts_dir, uv_path) {
+                    Ok(true) => {
+                        println!(
+                            "Pre-warmed built-in skill environment: {}",
+                            shorts_dir.join(".venv").display()
+                        );
+                    }
+                    Ok(false) | Err(_) => {
+                        println!(
+                            "Note: initialize short-brief-video environment with: {}",
+                            venv_setup_command(&shorts_dir)
+                        );
+                    }
+                }
+            }
+        }
 
         println!("\nNext steps:");
         println!(
@@ -1328,8 +1363,10 @@ async fn main() -> Result<()> {
             if let Ok(expanded) = expand_tilde(&cli.config) {
                 if let Ok(cfg) = ResolvedConfig::load(&expanded) {
                     let sync_report = sync_all_workspace_docs(&cfg, None, false);
+                    let skill_report = sync_all_builtin_skills(&cfg, None, false);
                     if !as_json {
                         println!("{}\n", sync_report.format_human());
+                        println!("{}\n", skill_report.format_human());
                     }
                 }
             }
@@ -1457,6 +1494,12 @@ async fn main() -> Result<()> {
                 }
                 if let Some(ref svc) = outcome.service_action {
                     println!("  service:   {svc}");
+                }
+                if let Some(ref skills_note) = outcome.builtin_skills_synced {
+                    println!("  skills:    {skills_note}");
+                }
+                if let Some(ref warn_line) = outcome.builtin_skills_warning {
+                    println!("  warning:   {warn_line}");
                 }
             }
         }
@@ -2261,11 +2304,48 @@ async fn main() -> Result<()> {
             let db = Db::open(&cfg.state_db_path)?;
             let paused = db.is_paused().await?;
             let cooldowns = db.list_active_cooldowns().await?;
+            let auto_update_summary = if !cfg.raw.hub.auto_update {
+                "off".to_string()
+            } else if cfg
+                .raw
+                .hub
+                .update_repo
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                "on(idle:no_repo)".to_string()
+            } else {
+                let target_hhmm = format_minute_of_day(auto_update_target_minute_of_day(
+                    cfg.raw.hub.auto_update_hour,
+                    &cfg.raw.hub.name,
+                    cfg.raw.hub.auto_update_jitter_mins,
+                ));
+                let last_checked = db
+                    .get_kv(AUTO_UPDATE_KV_LAST_CHECKED_DATE.to_string())
+                    .await?
+                    .unwrap_or_else(|| "never".to_string());
+                let last_failed = db
+                    .get_kv(AUTO_UPDATE_KV_LAST_FAILED_TAG.to_string())
+                    .await?;
+                match last_failed {
+                    Some(tag) if !tag.trim().is_empty() => format!(
+                        "on({target_hhmm} {},last={last_checked},failed={tag})",
+                        cfg.raw.hub.timezone
+                    ),
+                    _ => format!(
+                        "on({target_hhmm} {},last={last_checked})",
+                        cfg.raw.hub.timezone
+                    ),
+                }
+            };
             println!(
-                "hub={} paused={} cooldowns={} db={}",
+                "hub={} paused={} cooldowns={} auto_update={} db={}",
                 cfg.raw.hub.name,
                 paused,
                 cooldowns.len(),
+                auto_update_summary,
                 cfg.state_db_path.display()
             );
             Ok(())
@@ -2418,10 +2498,32 @@ async fn main() -> Result<()> {
                 }
             }
             let report = sync_all_workspace_docs(&cfg, profile.as_deref(), dry_run);
+            let skill_report = sync_all_builtin_skills(&cfg, profile.as_deref(), dry_run);
+            if !dry_run {
+                let prereqs = tau::builtin_skills::check_shorts_prereqs();
+                if let Some(ref uv_path) = prereqs.uv_path {
+                    for dir in skill_report.synced_skill_dirs() {
+                        if tau::builtin_skills::is_skill_venv_stale(&dir) {
+                            let _ = try_prewarm_skill_venv(&dir, uv_path);
+                        }
+                    }
+                }
+            }
             if as_json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                #[derive(serde::Serialize)]
+                struct CombinedSyncReport {
+                    #[serde(flatten)]
+                    docs: tau::workspace_docs::WorkspaceDocsSyncReport,
+                    builtin_skills: tau::builtin_skills::BuiltinSkillsSyncReport,
+                }
+                let combined = CombinedSyncReport {
+                    docs: report,
+                    builtin_skills: skill_report,
+                };
+                println!("{}", serde_json::to_string_pretty(&combined)?);
             } else {
                 println!("{}", report.format_human());
+                println!("\n{}", skill_report.format_human());
             }
             Ok(())
         }
@@ -4403,6 +4505,20 @@ async fn run_daemon(cfg: Arc<ResolvedConfig>) -> Result<()> {
         "synchronized workspace instruction docs on startup"
     );
 
+    // Sync built-in Tau skills (e.g. short-brief-video) into enabled profile workspaces (`.agents/skills/`).
+    // Preserves locally modified files without clobbering and never blocks startup.
+    let skill_sync = sync_all_builtin_skills(&cfg, None, false);
+    info!(
+        version = %skill_sync.version,
+        created = skill_sync.created_count(),
+        updated = skill_sync.updated_count(),
+        unchanged = skill_sync.unchanged_count(),
+        preserved = skill_sync.modified_preserved_count(),
+        skipped = skill_sync.skipped_count(),
+        warnings = skill_sync.warning_count(),
+        "synchronized built-in Tau skills on startup"
+    );
+
     // Build all configured backends (ACP + HeadlessCli)
     let mut backend_map: HashMap<String, Arc<dyn AgentBackend>> = HashMap::new();
     for (id, bcfg) in &cfg.raw.backends {
@@ -4545,6 +4661,16 @@ async fn run_daemon(cfg: Arc<ResolvedConfig>) -> Result<()> {
         Arc::clone(&cfg),
         db.clone(),
         Arc::clone(&runners),
+        shutdown_rx.clone(),
+    )));
+
+    // Built-in daily 0-LLM auto-update loop (always reconciles any pending restart marker on boot)
+    handles.push(tokio::spawn(run_auto_update_loop(
+        Arc::clone(&cfg),
+        db.clone(),
+        Arc::clone(&runners),
+        Arc::clone(&job_manager),
+        daemon_config_path(),
         shutdown_rx.clone(),
     )));
 

@@ -717,7 +717,7 @@ impl ProfileRunner {
                     session_scope: scope_key.clone(),
                     is_private_chat,
                     reply_to: None,
-                    origin: "telegram".to_string(),
+                    origin: "job_completion".to_string(),
                     turn_key: TurnKey::Interactive(target),
                     process_key: None,
                     preferred_backend: None,
@@ -767,16 +767,16 @@ impl ProfileRunner {
                         .await;
                     SyntheticTurnOutcome::FallbackDirect { delivered }
                 } else if is_no_reply(&reply_text) {
-                    let has_alert_job = self
-                        .synthetic_batch_has_failure_alert(&item.job_ids, &item.text)
+                    let allow_suppress = self
+                        .synthetic_batch_allows_no_reply_suppression(&item.job_ids, &item.text)
                         .await;
-                    if has_alert_job {
+                    if !allow_suppress {
                         warn!(
                             profile = %self.profile_name,
                             chat_id,
                             thread_id = ?thread_id,
                             jobs = ?item.job_ids,
-                            "overriding NO_REPLY from synthetic turn because batch contains failed/timed_out/interrupted job; posting direct Telegram alert"
+                            "overriding NO_REPLY from synthetic turn (fail-closed: not every job in batch has status=completed); posting direct Telegram alert"
                         );
                         let delivered = self
                             .send_direct_job_fallbacks(
@@ -899,23 +899,37 @@ impl ProfileRunner {
         }
     }
 
-    async fn synthetic_batch_has_failure_alert(&self, job_ids: &[String], synthetic_text: &str) -> bool {
+    /// Fail-closed gate for suppressing `NO_REPLY` on synthetic job-completion wakeups:
+    /// returns `true` ONLY when `job_ids` is non-empty, EVERY job row exists in SQLite with
+    /// `status == "completed"`, AND the synthetic header text contains no failure/interruption
+    /// indicator (secondary veto). Any unknown/non-completed status (e.g. `failed`, `timed_out`,
+    /// `interrupted`, `cancelled`, future statuses) or missing/unreadable DB row fails closed.
+    async fn synthetic_batch_allows_no_reply_suppression(
+        &self,
+        job_ids: &[String],
+        synthetic_text: &str,
+    ) -> bool {
+        if job_ids.is_empty() {
+            return false;
+        }
         for jid in job_ids {
-            if let Ok(Some(row)) = self.db.get_background_job(jid.clone()).await {
-                if matches!(row.status.as_str(), "failed" | "timed_out" | "interrupted") {
-                    return true;
-                }
+            match self.db.get_background_job(jid.clone()).await {
+                Ok(Some(row)) if row.status == "completed" => {}
+                _ => return false,
             }
         }
-        // Fallback header scan for tests or synthetic turns whose DB row wasn't pre-inserted.
-        synthetic_text.lines().any(|line| {
+        // Secondary veto: header scan rejects any failure/timeout/interrupted/cancelled line.
+        let header_has_failure = synthetic_text.lines().any(|line| {
             let trimmed = line.trim();
             trimmed.starts_with("[Background job ")
                 && (trimmed.contains(" failed in ")
                     || trimmed.contains(" timed_out in ")
                     || trimmed.contains(" interrupted]")
-                    || trimmed.contains(" interrupted in "))
-        })
+                    || trimmed.contains(" interrupted in ")
+                    || trimmed.contains(" cancelled in ")
+                    || trimmed.contains(" cancelled]"))
+        });
+        !header_has_failure
     }
 
     async fn send_direct_job_fallbacks(

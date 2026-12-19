@@ -34,6 +34,8 @@ if __package__ in (None, ""):
     )
     from scripts.themes import (
         Scaler,
+        build_atmosphere_overlay,
+        build_background_base,
         build_background_texture,
         ease_in_out,
         ease_out_cubic,
@@ -54,6 +56,8 @@ else:
     )
     from .themes import (
         Scaler,
+        build_atmosphere_overlay,
+        build_background_base,
         build_background_texture,
         ease_in_out,
         ease_out_cubic,
@@ -101,7 +105,7 @@ def render_short(
 
     sb = Storyboard.from_file(storyboard_path)
     preset = get_style_preset(sb.style_preset)
-    theme = get_theme(sb.style.theme)
+    theme = get_theme(sb.style.theme, preset=preset)
 
     out_mp4 = out_mp4.resolve()
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
@@ -125,20 +129,25 @@ def render_short(
         scenes = timeline["scenes"]
         master_audio = timeline["master_audio"]
 
+        bg_base = build_background_base(sc, theme, preset=preset)
         bg_tex = build_background_texture(sc, theme, preset=preset)
+        atmosphere_ov = build_atmosphere_overlay(sc, theme, preset=preset)
         assets = build_scene_assets(sb, timeline, sc, theme, preset=preset)
-        cap_max_w = 3 if preset.kinetic_captions else 4
-        cap_max_c = 20 if preset.kinetic_captions else 24
+        is_pop_caps = preset.kinetic_captions or preset.neon_captions or preset.caption_style == "beast_pop"
+        cap_max_w = 3 if is_pop_caps else 4
+        cap_max_c = 16 if preset.caption_style == "beast_pop" else (18 if preset.neon_captions else (20 if preset.kinetic_captions else 24))
         chunks_by_scene = {s["id"]: build_caption_chunks(s["words"], max_words=cap_max_w, max_chars=cap_max_c) for s in scenes}
 
         glow_orbs = {}
-        for s in scenes:
-            sid = s["id"]
-            c1, c2 = assets[sid]["accent"], assets[sid]["accent2"]
-            glow_orbs[sid] = (
-                make_glow_orb(sc.sz(1080), c1, theme.glow_alpha_1),
-                make_glow_orb(sc.sz(920), c2, theme.glow_alpha_2),
-            )
+        use_orbs = theme.glow_alpha_1 > 0.001 or theme.glow_alpha_2 > 0.001
+        if use_orbs:
+            for s in scenes:
+                sid = s["id"]
+                c1, c2 = assets[sid]["accent"], assets[sid]["accent2"]
+                glow_orbs[sid] = (
+                    make_glow_orb(sc.sz(1080), c1, theme.glow_alpha_1),
+                    make_glow_orb(sc.sz(920), c2, theme.glow_alpha_2),
+                )
 
         # Pick cover frame index & QA sample frame indices (1 per scene at peak reveal)
         if sb.template == "victory_clip":
@@ -186,7 +195,7 @@ def render_short(
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
         assert proc.stdin is not None
 
-        trans_dur = 0.16 if preset.transition == "snap" else (0.24 if preset.transition == "wipe_left" else 0.22)
+        trans_dur = 0.14 if preset.neon_captions else (0.16 if preset.transition == "snap" else (0.24 if preset.transition == "wipe_left" else 0.22))
         cover_saved = False
         qa_frames: list[tuple[str, Image.Image]] = []
         base_bg_rgba = (*theme.bg, 255)
@@ -204,21 +213,24 @@ def render_short(
             lt = t - sc_t["start"]
             c1 = assets[sid]["accent"]
 
-            canvas = Image.new("RGBA", (w, h), base_bg_rgba)
+            canvas = bg_base.copy() if bg_base is not None else Image.new("RGBA", (w, h), base_bg_rgba)
 
-            # Drifting radial glow orbs (smooth multi-color atmospheric depth)
-            orb1, orb2 = glow_orbs[sid]
-            ox1 = sc.px(-140 + 110 * math.sin(t * 0.55 + active_idx))
-            oy1 = sc.px(-160 + 85 * math.cos(t * 0.42 + active_idx))
-            ox2 = sc.px(280 + 100 * math.cos(t * 0.48 + active_idx * 1.3))
-            oy2 = sc.px(1020 + 95 * math.sin(t * 0.51 + active_idx))
-            safe_composite(canvas, orb1, ox1, oy1)
-            safe_composite(canvas, orb2, ox2, oy2)
+            # Drifting radial glow orbs (smooth multi-color atmospheric depth; skipped on flat Swiss poster)
+            if use_orbs:
+                orb1, orb2 = glow_orbs[sid]
+                ox1 = sc.px(-140 + 110 * math.sin(t * 0.55 + active_idx))
+                oy1 = sc.px(-160 + 85 * math.cos(t * 0.42 + active_idx))
+                ox2 = sc.px(280 + 100 * math.cos(t * 0.48 + active_idx * 1.3))
+                oy2 = sc.px(1020 + 95 * math.sin(t * 0.51 + active_idx))
+                safe_composite(canvas, orb1, ox1, oy1)
+                safe_composite(canvas, orb2, ox2, oy2)
 
-            # Subtle drifting grid / paper grain
+            # Subtle drifting grid / paper grain + optional static atmosphere finish
             drift_x = int(round(-pad_px + sc.px(20) * math.sin(t * 0.32)))
             drift_y = int(round(-pad_px - ((t * sc.px(12)) % max(1, pad_px))))
             safe_composite(canvas, bg_tex, drift_x, drift_y)
+            if atmosphere_ov is not None:
+                canvas.alpha_composite(atmosphere_ov)
 
             # Foreground scene content with preset-appropriate transition at chapter cuts
             if active_idx > 0 and lt < trans_dur:
@@ -241,7 +253,7 @@ def render_short(
                 draw_scene_content(canvas, sc_t, assets, sc, theme, lt)
 
             # Karaoke captions + chrome
-            draw_captions(canvas, chunks_by_scene[sid], t, c1, sc, theme, kinetic=preset.kinetic_captions)
+            draw_captions(canvas, chunks_by_scene[sid], t, c1, sc, theme, kinetic=preset.kinetic_captions, preset=preset)
             draw_chrome(canvas, sb, timeline, t, active_idx, c1, sc, theme, preset=preset)
 
             rgb = canvas.convert("RGB")

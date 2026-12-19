@@ -9,11 +9,20 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from .config import PORTABLE_DEFAULT_VOICE, resolve_default_voice
 from .themes import STYLE_PRESETS
 
-DEFAULT_VOICE = "en-US-AvaMultilingualNeural"
+DEFAULT_VOICE = PORTABLE_DEFAULT_VOICE
 
 StylePresetName = Literal[
+    "forged_copper",
+    "cyber_blueprint",
+    "neon_kinetic",
+    "noir_cinema",
+    "beast_pop",
+    "cozy_core",
+    "swiss_bold",
+    "retro_terminal",
     "kinetic_word_pop",
     "before_shock_doc",
     "blueprint_checklist",
@@ -192,16 +201,16 @@ class StyleConfig(BaseModel):
     pace: Literal["calm", "normal", "brisk"] = "normal"
     music: bool = True
     opener_move: Literal["number", "question", "photo", "quote", "verb"] = "number"
-    voice: str = Field(default=DEFAULT_VOICE, min_length=1, max_length=256)
+    voice: str = Field(default_factory=resolve_default_voice, min_length=1, max_length=256)
 
     @field_validator("voice", mode="before")
     @classmethod
     def default_voice_if_blank(cls, v: Any) -> str:
         if v is None:
-            return DEFAULT_VOICE
+            return resolve_default_voice()
         s = str(v).strip()
         if not s:
-            return DEFAULT_VOICE
+            return resolve_default_voice()
         if s.startswith("clone:") and not s[len("clone:"):].strip():
             raise ValueError("clone: voice must specify a voice name or path to a reference audio file")
         return s

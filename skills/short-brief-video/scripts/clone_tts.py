@@ -30,6 +30,19 @@ from typing import Any
 
 import numpy as np
 
+try:
+    from .config import resolve_configured_clone_python, resolve_configured_voices_dir
+except ImportError:
+    def resolve_configured_voices_dir(explicit: str | Path | None = None) -> str:
+        if explicit is not None:
+            return str(explicit).strip()
+        return os.environ.get("TAU_SHORTS_VOICES_DIR", "").strip()
+
+    def resolve_configured_clone_python(explicit: str | None = None) -> str:
+        if explicit is not None:
+            return str(explicit).strip()
+        return os.environ.get("TAU_SHORTS_CLONE_PYTHON", "").strip()
+
 CLONE_PREFIX = "clone:"
 DEFAULT_TTS_MODEL_ID = "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit"
 DEFAULT_STT_MODEL_ID = "mlx-community/whisper-base-asr-4bit"
@@ -115,10 +128,10 @@ def resolve_clone_voice(
             f"Invalid clone voice name {spec!r}; use [A-Za-z0-9._-] or an explicit file path."
         )
 
-    raw_dir = str(voices_dir) if voices_dir is not None else os.environ.get("TAU_SHORTS_VOICES_DIR", "").strip()
+    raw_dir = resolve_configured_voices_dir(explicit=voices_dir)
     if not raw_dir:
         raise RuntimeError(
-            f"Named voice `clone:{spec}` requires `TAU_SHORTS_VOICES_DIR` to be set.\n{SETUP_GUIDANCE}"
+            f"Named voice `clone:{spec}` requires `TAU_SHORTS_VOICES_DIR` (or `voices_dir` in shorts-config.json) to be set.\n{SETUP_GUIDANCE}"
         )
 
     base_dir = Path(raw_dir).expanduser().resolve()
@@ -177,7 +190,7 @@ def resolve_clone_python(explicit: str | None = None) -> str:
     2. Current interpreter (`sys.executable`) if `mlx_audio` is importable in-process.
     3. `python3` on `PATH` (if present), else `sys.executable`.
     """
-    env_py = (explicit if explicit is not None else os.environ.get("TAU_SHORTS_CLONE_PYTHON", "")).strip()
+    env_py = resolve_configured_clone_python(explicit=explicit)
     if env_py:
         expanded = str(Path(env_py).expanduser())
         if Path(expanded).is_file() or shutil.which(expanded):

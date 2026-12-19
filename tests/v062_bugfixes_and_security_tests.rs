@@ -171,6 +171,8 @@ fn build_resolved_config(
 name = "test-hub"
 state_db = "{}"
 timezone = "UTC"
+quiet_hours_start = "00:00"
+quiet_hours_end = "00:00"
 
 [security]
 allowed_telegram_user_ids = [10001]

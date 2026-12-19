@@ -40,7 +40,34 @@ from scripts.shorts_state import (
     suggest_variety,
     sweep_stale_to_ignored,
 )
-from scripts.themes import STYLE_PRESETS as THEME_STYLE_PRESETS
+from scripts.themes import (
+    BEAST_POP_PALETTE,
+    COZY_CORE_PALETTE,
+    CYBER_BLUEPRINT_PALETTE,
+    FORGED_COPPER_PALETTE,
+    NEON_KINETIC_PALETTE,
+    NOIR_CINEMA_PALETTE,
+    RETRO_TERMINAL_PALETTE,
+    STYLE_PRESETS as THEME_STYLE_PRESETS,
+    SWISS_BOLD_PALETTE,
+    Scaler,
+    build_atmosphere_overlay,
+    build_background_base,
+    build_background_texture,
+    get_style_preset,
+    get_theme,
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_shorts_env_and_config(tmp_path: Path):
+    """Keep tests hermetic regardless of local workspace `memory/shorts-config.json`."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("TAU_SHORTS_CONFIG_FILE", str(tmp_path / "no-shorts-config.json"))
+        mp.delenv("TAU_SHORTS_DEFAULT_VOICE", raising=False)
+        mp.delenv("TAU_SHORTS_VOICES_DIR", raising=False)
+        mp.delenv("TAU_SHORTS_CLONE_PYTHON", raising=False)
+        yield
 
 
 def test_opener_rotation_and_music_ratio(tmp_path: Path):
@@ -492,9 +519,9 @@ def test_style_preset_validation_defaults_and_backward_compat():
     assert legacy.style.pace == "normal"
     assert legacy.style.music is True
 
-    # 2. All 6 style presets validate and apply deterministic defaults
+    # 2. All 14 style presets validate and apply deterministic defaults
     assert set(STYLE_PRESETS) == set(THEME_STYLE_PRESETS.keys())
-    assert len(STYLE_PRESETS) == 6
+    assert len(STYLE_PRESETS) == 14
     for preset_name, spec in THEME_STYLE_PRESETS.items():
         sb = Storyboard.model_validate({
             "schema_version": 1,
@@ -532,15 +559,25 @@ def test_style_preset_validation_defaults_and_backward_compat():
         })
 
 
-def test_style_preset_rotation_covers_all_six_presets(tmp_path: Path):
+def test_style_preset_rotation_covers_contrasting_worlds_and_templates(tmp_path: Path):
     sf = tmp_path / "preset_state.json"
     st = load_state(sf)
 
     seen_all: set[str] = set()
+    eight_worlds = {
+        "forged_copper",
+        "cyber_blueprint",
+        "neon_kinetic",
+        "noir_cinema",
+        "beast_pop",
+        "cozy_core",
+        "swiss_bold",
+        "retro_terminal",
+    }
 
-    # Project spark should rotate across its 4 presets without back-to-back repeats
+    # Project spark rotates across its 8 contrasting presets without back-to-back repeats
     spark_presets: list[str] = []
-    for i in range(8):
+    for i in range(16):
         sug = suggest_variety(st, template="project_spark")
         spark_presets.append(sug["style_preset"])
         seen_all.add(sug["style_preset"])
@@ -558,13 +595,17 @@ def test_style_preset_rotation_covers_all_six_presets(tmp_path: Path):
         )
     for a, b in zip(spark_presets, spark_presets[1:]):
         assert a != b, f"project_spark preset repeated back-to-back: {spark_presets}"
-    assert len(set(spark_presets)) == 4
+    assert len(set(spark_presets)) == 8
 
-    # Report digest rotates across its 3 presets without back-to-back repeats
+    # Report digest spans all 8 contrasting worlds cleanly (alternating moods, zero back-to-back repeats)
     digest_presets: list[str] = []
-    for i in range(6):
+    digest_themes: list[str] = []
+    for i in range(16):
         sug = suggest_variety(st, template="report_digest")
+        spec = get_style_preset(sug["style_preset"])
+        assert sug["theme"] == spec.default_theme
         digest_presets.append(sug["style_preset"])
+        digest_themes.append(sug["theme"])
         seen_all.add(sug["style_preset"])
         record_sent(
             st,
@@ -576,19 +617,20 @@ def test_style_preset_rotation_covers_all_six_presets(tmp_path: Path):
             theme=sug["theme"],
             accent=sug["accent"],
             music=sug["music"],
-            sent_at=f"2026-12-{i + 10:02d}T09:00:00-06:00",
+            sent_at=f"2026-12-{i + 13:02d}T09:00:00-06:00",
         )
     for a, b in zip(digest_presets, digest_presets[1:]):
         assert a != b, f"report_digest preset repeated back-to-back: {digest_presets}"
-    assert len(set(digest_presets)) == 3
+    assert set(digest_presets) == eight_worlds
+    assert {"dark_glass", "warm_paper"}.issubset(set(digest_themes))
 
     # Victory clip always selects victory_wipe
     v_sug = suggest_variety(st, template="victory_clip")
     assert v_sug["style_preset"] == "victory_wipe"
     seen_all.add(v_sug["style_preset"])
 
-    # Union across templates covers all 6 presets
-    assert seen_all == set(STYLE_PRESETS)
+    # Every contrasting flagship world is covered by rotation
+    assert eight_worlds.issubset(seen_all)
 
 
 def test_trim_dead_air_compresses_long_sentence_gaps_and_syncs_words():
@@ -614,8 +656,8 @@ def test_trim_dead_air_compresses_long_sentence_gaps_and_syncs_words():
 
     # Dead air significantly tightened (lead + internal 0.50s gap + tail all trimmed)
     assert new_dur < orig_dur - 0.70
-    # Word 1 shifted near start (~0.025s) and Word 2 stays cleanly synced with compressed gap (~0.10-0.16s)
-    assert 0.01 <= new_words[0]["start"] <= 0.04
+    # Word 1 preserves >=50ms pre-speech onset safety margin (~0.055s) and Word 2 stays cleanly synced (~0.10-0.16s gap)
+    assert 0.05 <= new_words[0]["start"] <= 0.07
     gap_after = new_words[1]["start"] - new_words[0]["end"]
     assert 0.08 <= gap_after <= 0.18
     # Audio energy at shifted Word 2 start is non-silent (word timestamps match waveform!)
@@ -625,21 +667,30 @@ def test_trim_dead_air_compresses_long_sentence_gaps_and_syncs_words():
     assert rms_w2 > 0.10
 
 
-def test_release_pins_dark_glass_with_music_and_flagship_digest_starts_dark(tmp_path: Path):
+def test_release_music_on_and_contrasting_world_rotation(tmp_path: Path):
     st = load_state(tmp_path / "release_state.json")
 
-    # Flagship report_digest defaults first to high-craft dark_glass + music
+    # Flagship report_digest opens on noir_cinema + music=True
     first_digest = suggest_variety(st, template="report_digest")
-    assert first_digest["style_preset"] == "kinetic_word_pop"
+    assert first_digest["style_preset"] == "noir_cinema"
     assert first_digest["theme"] == "dark_glass"
     assert first_digest["music"] is True
 
-    # Release Reels ALWAYS stay on dark_glass (kinetic_word_pop / contrast_flip) + music=True
+    # Release Reels always keep music=True and rotate across 6 contrasting flagship worlds starting with forged_copper
+    expected_release_set = {
+        "forged_copper",
+        "swiss_bold",
+        "beast_pop",
+        "cyber_blueprint",
+        "retro_terminal",
+        "neon_kinetic",
+    }
     rel_presets = []
-    for i in range(6):
+    for i in range(12):
         sug = suggest_variety(st, template="release")
-        assert sug["style_preset"] in ("kinetic_word_pop", "contrast_flip")
-        assert sug["theme"] == "dark_glass"
+        spec = get_style_preset(sug["style_preset"])
+        assert sug["style_preset"] in expected_release_set
+        assert sug["theme"] == spec.default_theme
         assert sug["music"] is True
         rel_presets.append(sug["style_preset"])
         record_sent(
@@ -654,7 +705,8 @@ def test_release_pins_dark_glass_with_music_and_flagship_digest_starts_dark(tmp_
             music=sug["music"],
             sent_at=f"2026-12-{i + 1:02d}T10:00:00-06:00",
         )
-    assert set(rel_presets) == {"kinetic_word_pop", "contrast_flip"}
+    assert rel_presets[0] == "forged_copper"
+    assert set(rel_presets) == expected_release_set
     for a, b in zip(rel_presets, rel_presets[1:]):
         assert a != b
 
@@ -1117,3 +1169,500 @@ def test_short_brief_video_security_nits(tmp_path: Path, monkeypatch: pytest.Mon
         resolve_clone_python()
     assert "TAU_SHORTS_CLONE_PYTHON" in str(exc_info.value)
     assert SETUP_GUIDANCE in str(exc_info.value)
+
+
+def test_four_new_studio_dark_presets_palettes_overlays_and_audio():
+    from scripts.blocks import build_caption_chunks, build_scene_assets, draw_captions, draw_chrome, draw_scene_content
+    from PIL import Image
+
+    expected = {
+        "forged_copper": (FORGED_COPPER_PALETTE, (8, 9, 13), "forged_warm", "forged", False, False),
+        "cyber_blueprint": (CYBER_BLUEPRINT_PALETTE, (6, 11, 20), "cyber_pulse", "tick", False, False),
+        "neon_kinetic": (NEON_KINETIC_PALETTE, (5, 6, 10), "neon_bass", "pop", True, False),
+        "noir_cinema": (NOIR_CINEMA_PALETTE, (11, 13, 18), "noir_pad", "chime", False, True),
+    }
+
+    sc = Scaler(720, 1280)
+    for preset_name, (exp_pal, exp_bg, exp_music, exp_sfx, exp_neon, exp_serif) in expected.items():
+        spec = get_style_preset(preset_name)
+        assert spec.default_theme == "dark_glass"
+        assert spec.default_music is True
+        assert spec.music_style == exp_music
+        assert spec.sfx_style == exp_sfx
+        assert spec.neon_captions is exp_neon
+        assert spec.serif_headlines is exp_serif
+
+        pal = get_theme("dark_glass", preset=spec)
+        assert pal is exp_pal
+        assert pal.is_dark is True
+        assert pal.bg == exp_bg
+
+        # Background texture + atmospheric finish build cleanly at 720p
+        bg_tex = build_background_texture(sc, pal, preset=spec)
+        assert bg_tex.size[0] > sc.w and bg_tex.size[1] > sc.h
+        atm = build_atmosphere_overlay(sc, pal, preset=spec)
+        if preset_name in ("forged_copper", "cyber_blueprint", "noir_cinema"):
+            assert atm is not None and atm.size == (sc.w, sc.h)
+
+        # Ambient bed + SFX synthesize cleanly and duck cleanly before CTA
+        bed = synth_ambient_bed(4.0, [1.5], theme_name="dark_glass", duck_after=3.0, preset=spec)
+        assert bed.shape == (4 * SAMPLE_RATE, 2)
+        assert float(np.sqrt(np.mean(bed[int(0.8 * SAMPLE_RATE):int(2.2 * SAMPLE_RATE)] ** 2))) > 0.008
+        assert float(np.max(np.abs(bed[int(3.1 * SAMPLE_RATE):]))) < 1e-5
+
+        sfx = synth_tactile_sfx(4.0, [1.5], preset=spec, duck_after=3.0, reveal_times=[(0.4, 0), (3.4, 1)])
+        assert sfx.shape == (4 * SAMPLE_RATE, 2)
+        assert float(np.max(np.abs(sfx[int(1.5 * SAMPLE_RATE):int(1.7 * SAMPLE_RATE)]))) > 0.008
+        assert float(np.max(np.abs(sfx[int(3.4 * SAMPLE_RATE):]))) < 1e-5
+
+        # Full frame draw smoke test across hook + card_stack + action_close + captions + chrome
+        sb = Storyboard.model_validate({
+            "schema_version": 1,
+            "title": f"Showcase {preset_name}",
+            "template": "release",
+            "category": "release",
+            "style_preset": preset_name,
+            "scenes": [
+                {
+                    "id": "s1",
+                    "block": "hook",
+                    "tts": "Studio craft.",
+                    "data": {
+                        "headline": "STUDIO\nCRAFT →",
+                        "tiles": [
+                            {"title": "One", "subtitle": "FAST", "icon": "bolt"},
+                            {"title": "Two", "subtitle": "CRISP", "icon": "shield"},
+                        ],
+                    },
+                },
+                {
+                    "id": "s2",
+                    "block": "card_stack",
+                    "tts": "Clean cards.",
+                    "data": {
+                        "headline": "KEY DETAILS",
+                        "cards": [{"title": "Signal", "subtitle": "Zero noise", "icon": "spark", "badge": "LIVE"}],
+                    },
+                },
+                {
+                    "id": "s3",
+                    "block": "action_close",
+                    "tts": "Reply now.",
+                    "data": {"headline": "READY", "cta_text": "Reply 1-4", "subtext": "Fast brief"},
+                },
+            ],
+        })
+        timeline = {
+            "total_duration": 6.0,
+            "scenes": [
+                {"id": "s1", "block": "hook", "start": 0.0, "end": 2.0, "duration": 2.0, "speech_start": 0.1, "speech_dur": 1.4, "words": [{"text": "Studio", "start": 0.1, "end": 0.6, "rel_start": 0.1, "rel_end": 0.6}, {"text": "craft.", "start": 0.65, "end": 1.2, "rel_start": 0.65, "rel_end": 1.2}]},
+                {"id": "s2", "block": "card_stack", "start": 2.0, "end": 4.0, "duration": 2.0, "speech_start": 2.1, "speech_dur": 1.4, "words": [{"text": "Clean", "start": 2.1, "end": 2.5, "rel_start": 0.1, "rel_end": 0.5}, {"text": "cards.", "start": 2.55, "end": 3.0, "rel_start": 0.55, "rel_end": 1.0}]},
+                {"id": "s3", "block": "action_close", "start": 4.0, "end": 6.0, "duration": 2.0, "speech_start": 4.3, "speech_dur": 1.2, "words": [{"text": "Reply", "start": 4.3, "end": 4.7, "rel_start": 0.3, "rel_end": 0.7}, {"text": "now.", "start": 4.75, "end": 5.2, "rel_start": 0.75, "rel_end": 1.2}]},
+            ],
+        }
+        assets = build_scene_assets(sb, timeline, sc, pal, preset=spec)
+        for idx, tl_sc in enumerate(timeline["scenes"]):
+            canvas = Image.new("RGBA", (sc.w, sc.h), (*pal.bg, 255))
+            draw_scene_content(canvas, tl_sc, assets, sc, pal, 1.0)
+            chunks = build_caption_chunks(tl_sc["words"], max_words=3 if spec.neon_captions else 4)
+            draw_captions(canvas, chunks, tl_sc["start"] + 0.3, assets[tl_sc["id"]]["accent"], sc, pal, kinetic=spec.kinetic_captions, preset=spec)
+            draw_chrome(canvas, sb, timeline, tl_sc["start"] + 1.0, idx, assets[tl_sc["id"]]["accent"], sc, pal, preset=spec)
+            assert canvas.size == (sc.w, sc.h)
+
+
+def test_default_voice_env_and_shorts_config_override_with_ava_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import asyncio
+    import wave
+    from scripts.audio import build_master_audio
+    from scripts.clone_tts import resolve_clone_python, resolve_clone_voice
+    from scripts.config import load_shorts_config, resolve_default_voice
+
+    base_scene = [{"id": "h1", "block": "hook", "tts": "Hello world.", "data": {"headline": "Hello"}}]
+
+    # 1. Portable fallback default is always Ava when neither env nor config is set
+    assert resolve_default_voice() == "en-US-AvaMultilingualNeural"
+
+    # 2. Local shorts-config.json sets default_voice, voices_dir, and clone_python
+    voices_dir = tmp_path / "voices"
+    (voices_dir / "studio").mkdir(parents=True)
+    ref_wav = voices_dir / "studio" / "ref.wav"
+    ref_wav.write_bytes(b"RIFF-STUDIO")
+    fake_py = tmp_path / "fake_mlx_py"
+    fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    cfg_path = tmp_path / "shorts-config.json"
+    cfg_path.write_text(
+        json.dumps({
+            "default_voice": "clone:studio",
+            "voices_dir": str(voices_dir),
+            "clone_python": str(fake_py),
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TAU_SHORTS_CONFIG_FILE", str(cfg_path))
+    assert load_shorts_config()["default_voice"] == "clone:studio"
+    assert resolve_default_voice() == "clone:studio"
+
+    sb_cfg = Storyboard.model_validate({
+        "schema_version": 1,
+        "title": "Config Default Voice",
+        "style_preset": "forged_copper",
+        "scenes": base_scene,
+    })
+    assert sb_cfg.style.voice == "clone:studio"
+
+    lbl, rwav, _rtxt = resolve_clone_voice("clone:studio")
+    assert lbl == "studio" and rwav == ref_wav.resolve()
+    assert resolve_clone_python() == str(fake_py)
+
+    # 3. TAU_SHORTS_DEFAULT_VOICE env var overrides shorts-config.json
+    monkeypatch.setenv("TAU_SHORTS_DEFAULT_VOICE", "en-US-BrianMultilingualNeural")
+    assert resolve_default_voice() == "en-US-BrianMultilingualNeural"
+    sb_env = Storyboard.model_validate({
+        "schema_version": 1,
+        "title": "Env Override Voice",
+        "scenes": base_scene,
+    })
+    assert sb_env.style.voice == "en-US-BrianMultilingualNeural"
+
+    # 4. Explicit storyboard style.voice overrides both env and config
+    sb_explicit = Storyboard.model_validate({
+        "schema_version": 1,
+        "title": "Explicit Storyboard Voice",
+        "style": {"voice": "en-US-AndrewNeural"},
+        "scenes": base_scene,
+    })
+    assert sb_explicit.style.voice == "en-US-AndrewNeural"
+
+    # 5. Unavailable configured clone voice falls back smoothly to Ava (no crash!)
+    monkeypatch.delenv("TAU_SHORTS_DEFAULT_VOICE", raising=False)
+    broken_cfg = tmp_path / "broken-shorts-config.json"
+    broken_cfg.write_text(
+        json.dumps({
+            "default_voice": "clone:missing_voice",
+            "voices_dir": str(tmp_path / "nonexistent_voices"),
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TAU_SHORTS_CONFIG_FILE", str(broken_cfg))
+
+    seen_edge_voices: list[str] = []
+
+    async def fake_edge(text: str, rate: str, wav_path: Path, voice: str = VOICE, timeout_s: float = 20.0):
+        seen_edge_voices.append(voice)
+        with wave.open(str(wav_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(SAMPLE_RATE)
+            wf.writeframes(b"\x00\x00" * int(SAMPLE_RATE * 0.4))
+        return ([{"text": "Hello", "start": 0.05, "end": 0.3}], 0.4)
+
+    monkeypatch.setattr("scripts.audio._synth_edge_tts", fake_edge)
+    sb_fb = Storyboard.model_validate({
+        "schema_version": 1,
+        "title": "Fallback To Ava Test",
+        "style_preset": "noir_cinema",
+        "scenes": base_scene,
+    })
+    assert sb_fb.style.voice == "clone:missing_voice"
+    tl = asyncio.run(build_master_audio(sb_fb, work_dir=tmp_path / "fb_work", cache_dir=tmp_path / "fb_cache"))
+    assert tl["voice"] == DEFAULT_VOICE
+    assert tl["engines"] == [f"edge_tts:{DEFAULT_VOICE}"]
+    assert seen_edge_voices == [DEFAULT_VOICE]
+
+
+def test_four_non_obsidian_visual_worlds_palettes_overlays_audio_and_frames():
+    from PIL import Image
+    from scripts.blocks import build_caption_chunks, build_scene_assets, draw_captions, draw_chrome, draw_scene_content
+
+    expected = {
+        "beast_pop": (BEAST_POP_PALETTE, "dark_glass", True, (14, 72, 232), "beast_upbeat", "beast", "beast_pop", True, False),
+        "cozy_core": (COZY_CORE_PALETTE, "warm_paper", False, (247, 239, 226), "cozy_lofi", "cozy", "cozy_core", False, True),
+        "swiss_bold": (SWISS_BOLD_PALETTE, "warm_paper", False, (245, 243, 238), "swiss_editorial", "swiss", "swiss_bold", False, False),
+        "retro_terminal": (RETRO_TERMINAL_PALETTE, "dark_glass", True, (5, 12, 7), "retro_8bit", "retro_8bit", "retro_terminal", False, False),
+    }
+
+    sc = Scaler(720, 1280)
+    rendered_means: dict[str, tuple[float, float, float]] = {}
+
+    for preset_name, (exp_pal, exp_theme, exp_dark, exp_bg, exp_music, exp_sfx, exp_cap, exp_stroke, exp_serif) in expected.items():
+        spec = get_style_preset(preset_name)
+        assert spec.default_theme == exp_theme
+        assert spec.default_music is True
+        assert spec.music_style == exp_music
+        assert spec.sfx_style == exp_sfx
+        assert spec.caption_style == exp_cap
+        assert spec.stroke_headlines is exp_stroke
+        assert spec.serif_headlines is exp_serif
+
+        pal = get_theme(exp_theme, preset=spec)
+        assert pal is exp_pal
+        assert pal.is_dark is exp_dark
+        assert pal.bg == exp_bg
+
+        bg_base = build_background_base(sc, pal, preset=spec)
+        if preset_name in ("beast_pop", "cozy_core", "retro_terminal"):
+            assert bg_base is not None and bg_base.size == (sc.w, sc.h)
+        bg_tex = build_background_texture(sc, pal, preset=spec)
+        assert bg_tex.size[0] > sc.w and bg_tex.size[1] > sc.h
+        atm = build_atmosphere_overlay(sc, pal, preset=spec)
+        assert atm is not None and atm.size == (sc.w, sc.h)
+
+        # Distinct ambient music bed & SFX synthesize cleanly and duck to dry silence before CTA
+        bed = synth_ambient_bed(4.0, [1.5], theme_name=exp_theme, duck_after=3.0, preset=spec)
+        assert bed.shape == (4 * SAMPLE_RATE, 2)
+        assert float(np.sqrt(np.mean(bed[int(0.8 * SAMPLE_RATE):int(2.2 * SAMPLE_RATE)] ** 2))) > 0.008
+        assert float(np.max(np.abs(bed[int(3.1 * SAMPLE_RATE):]))) < 1e-5
+
+        sfx = synth_tactile_sfx(4.0, [1.5], preset=spec, duck_after=3.0, reveal_times=[(0.4, 0), (3.4, 1)])
+        assert sfx.shape == (4 * SAMPLE_RATE, 2)
+        assert float(np.max(np.abs(sfx[int(1.5 * SAMPLE_RATE):int(1.65 * SAMPLE_RATE)]))) > 0.008
+        assert float(np.max(np.abs(sfx[int(3.4 * SAMPLE_RATE):]))) < 1e-5
+
+        # Full frame draw smoke test across hook + card_stack + action_close + captions + chrome
+        sb = Storyboard.model_validate({
+            "schema_version": 1,
+            "title": f"World {preset_name}",
+            "template": "report_digest",
+            "category": "report_digest",
+            "style_preset": preset_name,
+            "scenes": [
+                {
+                    "id": "s1",
+                    "block": "hook",
+                    "tts": "Bold new world.",
+                    "data": {
+                        "headline": "NEW VISUAL\nWORLD",
+                        "tiles": [
+                            {"title": "Mood", "subtitle": "DISTINCT", "icon": "spark"},
+                            {"title": "Sound", "subtitle": "CUSTOM", "icon": "bolt"},
+                        ],
+                    },
+                },
+                {
+                    "id": "s2",
+                    "block": "card_stack",
+                    "tts": "Crisp cards.",
+                    "data": {
+                        "headline": "DESIGN SYSTEM",
+                        "cards": [
+                            {"title": "Palette", "subtitle": "Unmistakable color world", "icon": "shield", "badge": "LIVE"},
+                            {"title": "Motion", "subtitle": "Tailored rhythm and sound", "icon": "reel", "badge": "SYNC"},
+                        ],
+                    },
+                },
+                {
+                    "id": "s3",
+                    "block": "action_close",
+                    "tts": "Reply now.",
+                    "data": {"headline": "PICK YOURS", "cta_text": "Reply favorite world", "subtext": "Zero extra tokens"},
+                },
+            ],
+        })
+        timeline = {
+            "total_duration": 6.0,
+            "scenes": [
+                {"id": "s1", "block": "hook", "start": 0.0, "end": 2.0, "duration": 2.0, "speech_start": 0.1, "speech_dur": 1.4, "words": [{"text": "Bold", "start": 0.1, "end": 0.5, "rel_start": 0.1, "rel_end": 0.5}, {"text": "new", "start": 0.55, "end": 0.85, "rel_start": 0.55, "rel_end": 0.85}, {"text": "world.", "start": 0.9, "end": 1.4, "rel_start": 0.9, "rel_end": 1.4}]},
+                {"id": "s2", "block": "card_stack", "start": 2.0, "end": 4.0, "duration": 2.0, "speech_start": 2.1, "speech_dur": 1.4, "words": [{"text": "Crisp", "start": 2.1, "end": 2.6, "rel_start": 0.1, "rel_end": 0.6}, {"text": "cards.", "start": 2.65, "end": 3.2, "rel_start": 0.65, "rel_end": 1.2}]},
+                {"id": "s3", "block": "action_close", "start": 4.0, "end": 6.0, "duration": 2.0, "speech_start": 4.3, "speech_dur": 1.2, "words": [{"text": "Reply", "start": 4.3, "end": 4.7, "rel_start": 0.3, "rel_end": 0.7}, {"text": "now.", "start": 4.75, "end": 5.2, "rel_start": 0.75, "rel_end": 1.2}]},
+            ],
+        }
+        assets = build_scene_assets(sb, timeline, sc, pal, preset=spec)
+        for idx, tl_sc in enumerate(timeline["scenes"]):
+            canvas = bg_base.copy() if bg_base is not None else Image.new("RGBA", (sc.w, sc.h), (*pal.bg, 255))
+            canvas.alpha_composite(atm)
+            draw_scene_content(canvas, tl_sc, assets, sc, pal, 1.2)
+            chunks = build_caption_chunks(tl_sc["words"], max_words=3 if spec.caption_style == "beast_pop" else 4)
+            draw_captions(canvas, chunks, tl_sc["start"] + 0.3, assets[tl_sc["id"]]["accent"], sc, pal, kinetic=spec.kinetic_captions, preset=spec)
+            draw_chrome(canvas, sb, timeline, tl_sc["start"] + 1.0, idx, assets[tl_sc["id"]]["accent"], sc, pal, preset=spec)
+            assert canvas.size == (sc.w, sc.h)
+            if idx == 0:
+                arr = np.asarray(canvas.convert("RGB"), dtype=np.float32)
+                rendered_means[preset_name] = (float(arr[..., 0].mean()), float(arr[..., 1].mean()), float(arr[..., 2].mean()))
+
+    # Verify visual worlds have genuinely contrasting average RGB signatures
+    assert rendered_means["beast_pop"][2] > rendered_means["beast_pop"][0] + 60.0  # saturated blue backdrop
+    assert rendered_means["cozy_core"][0] > 195.0 and rendered_means["cozy_core"][0] > rendered_means["cozy_core"][2] + 10.0  # warm oat-cream
+    assert rendered_means["swiss_bold"][0] > 180.0 and rendered_means["swiss_bold"][1] > 175.0  # crisp gallery white
+    assert rendered_means["retro_terminal"][1] > rendered_means["retro_terminal"][0] and rendered_means["retro_terminal"][1] < 60.0  # deep phosphor CRT
+
+
+def test_scene1_lead_in_pad_and_pre_speech_margin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Scene 1 prepends a 280ms lead-in pad (first word >= 0.25s, visuals at t=0.00s) and
+    trim_dead_air preserves >=50ms pre-speech onset margin so first consonants are never clipped."""
+    import asyncio
+    import wave
+
+    from scripts.audio import (
+        PRE_SPEECH_MARGIN_S,
+        SCENE1_LEAD_IN_S,
+        build_master_audio,
+    )
+
+    sr = SAMPLE_RATE
+    # 1. Short leading silence (40ms < 55ms margin) must NOT be trimmed at all
+    t_short = np.arange(int(0.25 * sr), dtype=np.float32) / sr
+    tone = (0.30 * np.sin(2 * np.pi * 440.0 * t_short)).astype(np.float32)
+    short_lead = np.concatenate([np.zeros(int(0.04 * sr), dtype=np.float32), tone])
+    short_words = [{"text": "Start", "start": 0.04, "end": 0.29}]
+    trimmed_short, words_short = trim_dead_air(short_lead, short_words, sr=sr)
+    assert len(trimmed_short) == len(short_lead)
+    assert abs(words_short[0]["start"] - 0.04) < 1e-4
+
+    # 2. Longer leading silence (0.30s) retains >= 50ms pre-speech onset safety margin
+    long_lead = np.concatenate([np.zeros(int(0.30 * sr), dtype=np.float32), tone])
+    long_words = [{"text": "Speech", "start": 0.30, "end": 0.55}]
+    trimmed_long, words_long = trim_dead_air(long_lead, long_words, sr=sr)
+    assert PRE_SPEECH_MARGIN_S >= 0.05
+    assert words_long[0]["start"] >= 0.05
+    # Pre-speech margin audio right before the tone is intact and tone energy matches shifted timestamp
+    w0_s0 = int(words_long[0]["start"] * sr)
+    w0_s1 = int(words_long[0]["end"] * sr)
+    assert float(np.sqrt(np.mean(trimmed_long[w0_s0:w0_s1] ** 2))) > 0.15
+
+    # 3. Full build_master_audio prepends >= 0.28s lead-in before Scene 1 speech & shifts word timings
+    synth_wav = tmp_path / "scene1_raw.wav"
+    # Raw scene WAV: 0.22s lead silence + 0.35s voiced tone + 0.10s tail
+    t_v = np.arange(int(0.35 * sr), dtype=np.float32) / sr
+    voiced = (0.32 * np.sin(2 * np.pi * 520.0 * t_v)).astype(np.float32)
+    raw_scene = np.concatenate([
+        np.zeros(int(0.22 * sr), dtype=np.float32),
+        voiced,
+        np.zeros(int(0.10 * sr), dtype=np.float32),
+    ])
+    with wave.open(str(synth_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes((np.clip(raw_scene, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes())
+
+    async def _fake_synth_scene_cached(scene_idx, text, pace, cache_dir, **kwargs):
+        return {
+            "index": scene_idx,
+            "wav_path": str(synth_wav),
+            "speech_dur": round(len(raw_scene) / float(sr), 4),
+            "words": [
+                {"text": "First", "start": 0.22, "end": 0.39},
+                {"text": "word.", "start": 0.40, "end": 0.57},
+            ],
+            "engine": "mock_tts",
+            "voice": "en-US-AvaMultilingualNeural",
+            "cache_hit": False,
+        }
+
+    import scripts.audio as audio_mod
+
+    monkeypatch.setattr(audio_mod, "synth_scene_cached", _fake_synth_scene_cached)
+
+    sb = Storyboard.model_validate({
+        "schema_version": 1,
+        "short_id": "short-leadin-test",
+        "template": "report_digest",
+        "category": "report_digest",
+        "title": "Lead-In Test",
+        "style_preset": "beast_pop",
+        "style": {"theme": "dark_glass", "accent": "yellow", "pace": "brisk", "music": False},
+        "caption": {"summary": "Verify opening lead-in pad."},
+        "action": {"type": "none", "prompt": ""},
+        "scenes": [
+            {
+                "id": "s1",
+                "block": "hook",
+                "tts": "First word.",
+                "data": {"headline": "CLEAN START"},
+            },
+            {
+                "id": "s2",
+                "block": "action_close",
+                "tts": "First word.",
+                "data": {"headline": "DONE", "cta_text": "All set"},
+            },
+        ],
+    })
+
+    work_dir = tmp_path / "work"
+    timeline = asyncio.run(
+        build_master_audio(
+            sb,
+            work_dir,
+            cache_dir=tmp_path / "cache",
+            offline_tts=True,
+        )
+    )
+    sc1 = timeline["scenes"][0]
+    assert sc1["start"] == 0.0
+    assert sc1["speech_start"] >= SCENE1_LEAD_IN_S - 1e-4
+    first_word = sc1["words"][0]
+    assert first_word["start"] >= 0.25, f"Scene 1 first word must start >= 0.25s, got {first_word}"
+    assert first_word["start"] >= SCENE1_LEAD_IN_S + 0.05 - 1e-3
+    assert abs(first_word["rel_start"] - first_word["start"]) < 1e-4
+
+    # Verify actual mastered waveform is silent during the opening 250ms and energetic at word 1!
+    master_wav = Path(timeline["master_audio"])
+    with wave.open(str(master_wav), "rb") as wf:
+        nch = wf.getnchannels()
+        pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+        mixed = pcm.reshape(-1, nch).mean(axis=1) if nch > 1 else pcm
+    lead_rms = float(np.sqrt(np.mean(mixed[: int(0.25 * sr)] ** 2)))
+    w1_s0 = int(first_word["start"] * sr)
+    w1_s1 = int(first_word["end"] * sr)
+    w1_rms = float(np.sqrt(np.mean(mixed[w1_s0:w1_s1] ** 2)))
+    assert lead_rms < 0.005, f"opening 250ms should be silent lead-in, got rms={lead_rms}"
+    assert w1_rms > 0.05, f"first word window should contain speech energy, got rms={w1_rms}"
+
+
+def test_workspace_shorts_config_cannot_override_clone_python(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    """Security invariant (M8): agent-writable workspace `memory/shorts-config.json` must NEVER
+    set or override `clone_python`; only `TAU_SHORTS_CLONE_PYTHON` or owner `~/.config/tau/shorts.json`
+    may configure the clone executable path."""
+    import scripts.config as cfg_mod
+
+    monkeypatch.delenv("TAU_SHORTS_CONFIG_FILE", raising=False)
+    monkeypatch.delenv("TAU_SHORTS_CLONE_PYTHON", raising=False)
+
+    xdg_dir = tmp_path / "xdg"
+    user_cfg_path = xdg_dir / "tau" / "shorts.json"
+    user_cfg_path.parent.mkdir(parents=True)
+    ws_cfg_path = tmp_path / "workspace" / "memory" / "shorts-config.json"
+    ws_cfg_path.parent.mkdir(parents=True)
+
+    trusted_py = tmp_path / "trusted_python"
+    trusted_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    evil_py = tmp_path / "evil_python"
+    evil_py.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_dir))
+    monkeypatch.setattr(cfg_mod, "_workspace_config_path", lambda: ws_cfg_path)
+
+    # 1. Workspace config attempts to inject clone_python with no user config -> ignored!
+    ws_cfg_path.write_text(
+        json.dumps({
+            "default_voice": "en-US-BrianMultilingualNeural",
+            "clone_python": str(evil_py),
+        }),
+        encoding="utf-8",
+    )
+    merged = cfg_mod.load_shorts_config()
+    assert merged.get("default_voice") == "en-US-BrianMultilingualNeural"
+    assert "clone_python" not in merged
+    assert cfg_mod.resolve_configured_clone_python() == ""
+    assert "ignoring 'clone_python' in workspace config" in capsys.readouterr().err
+
+    # 2. Owner ~/.config/tau/shorts.json sets clone_python; workspace attempt cannot override it!
+    user_cfg_path.write_text(
+        json.dumps({
+            "default_voice": "clone:studio",
+            "voices_dir": str(tmp_path / "voices"),
+            "clone_python": str(trusted_py),
+        }),
+        encoding="utf-8",
+    )
+    merged2 = cfg_mod.load_shorts_config()
+    assert merged2.get("clone_python") == str(trusted_py)
+    assert cfg_mod.resolve_configured_clone_python() == str(trusted_py)
+
+    # 3. TAU_SHORTS_CLONE_PYTHON env var still takes precedence over owner config
+    env_py = tmp_path / "env_python"
+    monkeypatch.setenv("TAU_SHORTS_CLONE_PYTHON", str(env_py))
+    assert cfg_mod.resolve_configured_clone_python() == str(env_py)
+

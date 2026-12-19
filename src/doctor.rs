@@ -8,6 +8,10 @@ use anyhow::Result;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
+use crate::builtin_skills::{
+    audit_builtin_skills, check_shorts_prereqs, venv_setup_command, BuiltinSkillProfileAudit,
+    ShortsPrereqStatus,
+};
 use crate::config::{
     check_workspace_not_forbidden, expand_tilde, expand_tilde_str, ResolvedConfig,
 };
@@ -146,6 +150,9 @@ pub async fn run_doctor(config_path: &Path) -> DoctorReport {
     // 3b. Managed workspace instruction blocks (GEMINI.md / CLAUDE.md) version & capability freshness
     checks.push(check_workspace_docs(&cfg));
 
+    // 3c. Built-in Tau skills (short-brief-video) sync state & uv/ffmpeg/.venv readiness
+    checks.push(check_builtin_skills(&cfg));
+
     // 4. Vendor CLI binaries reachable (agy, claude, codex as configured)
     checks.push(check_backend_binaries(&cfg));
 
@@ -195,6 +202,11 @@ pub async fn run_doctor(config_path: &Path) -> DoctorReport {
     // 10. Optional [peers.*] token presence check (non-blocking WARN if env missing; never prints values)
     if !cfg.raw.peers.is_empty() {
         checks.push(check_peers(&cfg));
+    }
+
+    // 11. Optional built-in daily auto-update configuration & state check (only when auto_update = true)
+    if cfg.raw.hub.auto_update {
+        checks.push(check_auto_update(&cfg));
     }
 
     DoctorReport::from_checks(checks)
@@ -392,6 +404,97 @@ fn check_workspace_docs(cfg: &ResolvedConfig) -> DoctorCheck {
             detail: format!(
                 "{ok_count} workspace instruction target(s) up to date (v{})",
                 env!("CARGO_PKG_VERSION")
+            ),
+        }
+    }
+}
+
+fn check_builtin_skills(cfg: &ResolvedConfig) -> DoctorCheck {
+    let any_enabled = cfg
+        .raw
+        .profiles
+        .values()
+        .any(|p| p.enabled && p.sync_builtin_skills);
+    let audits = audit_builtin_skills(cfg);
+    let prereqs = check_shorts_prereqs();
+    evaluate_builtin_skills_check(&audits, &prereqs, !any_enabled)
+}
+
+/// Pure, unit-testable evaluator for the `builtin_skills` doctor check.
+pub fn evaluate_builtin_skills_check(
+    audits: &[BuiltinSkillProfileAudit],
+    prereqs: &ShortsPrereqStatus,
+    all_opted_out: bool,
+) -> DoctorCheck {
+    if all_opted_out {
+        return DoctorCheck {
+            name: "builtin_skills".to_string(),
+            status: CheckStatus::Pass,
+            detail: "skipped (sync_builtin_skills = false on all enabled profiles)".to_string(),
+        };
+    }
+    if audits.is_empty() {
+        return DoctorCheck {
+            name: "builtin_skills".to_string(),
+            status: CheckStatus::Pass,
+            detail: "no active built-in skill workspaces to check".to_string(),
+        };
+    }
+
+    let mut warns: Vec<String> = Vec::new();
+    let mut synced_ok = 0usize;
+    let mut customized_total = 0usize;
+    let mut missing_venv_dirs: Vec<PathBuf> = Vec::new();
+
+    for a in audits {
+        customized_total += a.modified_files;
+        if a.symlink_violations > 0 {
+            warns.push(format!(
+                "{}: {} has {} symlink violation(s) under .agents/skills",
+                a.profile, a.skill, a.symlink_violations
+            ));
+        } else if a.missing_files > 0 || a.outdated_managed_files > 0 {
+            warns.push(format!(
+                "{}: {} out of sync ({} missing, {} outdated; run `tau sync-docs` or `tau doctor --sync-docs`)",
+                a.profile, a.skill, a.missing_files, a.outdated_managed_files
+            ));
+        } else {
+            synced_ok += 1;
+        }
+        if !a.venv_ready {
+            missing_venv_dirs.push(a.skill_dir.clone());
+        }
+    }
+
+    if let Some(hint) = prereqs.install_hint.as_deref() {
+        let missing = prereqs.missing_tools().join(" and ");
+        warns.push(format!("missing {missing} (install: `{hint}`)"));
+    } else if !missing_venv_dirs.is_empty() {
+        let first_cmd = venv_setup_command(&missing_venv_dirs[0]);
+        warns.push(format!(
+            "{} skill .venv not initialized (run `{first_cmd}`)",
+            missing_venv_dirs.len()
+        ));
+    }
+
+    let custom_note = if customized_total > 0 {
+        format!(", {customized_total} locally modified file(s) preserved")
+    } else {
+        String::new()
+    };
+
+    if !warns.is_empty() {
+        DoctorCheck {
+            name: "builtin_skills".to_string(),
+            status: CheckStatus::Warn,
+            detail: format!("{}{custom_note}", warns.join("; ")),
+        }
+    } else {
+        DoctorCheck {
+            name: "builtin_skills".to_string(),
+            status: CheckStatus::Pass,
+            detail: format!(
+                "{synced_ok} built-in skill workspace(s) synced; uv, ffmpeg, and .venv ready{custom_note}"
             ),
         }
     }
@@ -753,6 +856,76 @@ fn check_peers(cfg: &ResolvedConfig) -> DoctorCheck {
     }
 }
 
+fn check_auto_update(cfg: &ResolvedConfig) -> DoctorCheck {
+    let target_hhmm = crate::update::format_minute_of_day(
+        crate::update::auto_update_target_minute_of_day(
+            cfg.raw.hub.auto_update_hour,
+            &cfg.raw.hub.name,
+            cfg.raw.hub.auto_update_jitter_mins,
+        ),
+    );
+    let tz = &cfg.raw.hub.timezone;
+    let Some(repo) = cfg
+        .raw
+        .hub
+        .update_repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return DoctorCheck {
+            name: "auto_update".to_string(),
+            status: CheckStatus::Warn,
+            detail: format!(
+                "enabled ({target_hhmm} {tz}) but hub.update_repo is not set (will skip until configured)"
+            ),
+        };
+    };
+
+    let (last_checked, last_failed) = read_auto_update_kv_readonly(&cfg.state_db_path);
+    let checked_str = last_checked.as_deref().unwrap_or("never");
+    if let Some(failed_tag) = last_failed.filter(|s| !s.trim().is_empty()) {
+        DoctorCheck {
+            name: "auto_update".to_string(),
+            status: CheckStatus::Warn,
+            detail: format!(
+                "enabled ({target_hhmm} {tz}, repo={repo}, last_checked={checked_str}) — pinned skip on failed tag '{failed_tag}' until a newer release or manual `tau update`"
+            ),
+        }
+    } else {
+        DoctorCheck {
+            name: "auto_update".to_string(),
+            status: CheckStatus::Pass,
+            detail: format!(
+                "enabled ({target_hhmm} {tz}, repo={repo}, last_checked={checked_str})"
+            ),
+        }
+    }
+}
+
+fn read_auto_update_kv_readonly(state_db_path: &Path) -> (Option<String>, Option<String>) {
+    if !state_db_path.is_file() {
+        return (None, None);
+    }
+    let Ok(conn) = Connection::open_with_flags(
+        state_db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return (None, None);
+    };
+    let _ = conn.pragma_update(None, "busy_timeout", 2000);
+    let read_key = |k: &str| -> Option<String> {
+        conn.query_row("SELECT value FROM hub_kv WHERE key = ?1", [k], |r| {
+            r.get::<_, String>(0)
+        })
+        .ok()
+    };
+    (
+        read_key(crate::update::AUTO_UPDATE_KV_LAST_CHECKED_DATE),
+        read_key(crate::update::AUTO_UPDATE_KV_LAST_FAILED_TAG),
+    )
+}
+
 pub fn format_doctor_report(report: &DoctorReport) -> String {
     let mut out = String::from("tau doctor\n");
     for c in &report.checks {
@@ -973,6 +1146,7 @@ allowed_origins = ["telegram"]
 enabled = true
 workspace = {:?}
 primary_backend = "mock_backend"
+sync_builtin_skills = false
 "#,
             state_db.display().to_string(),
             secrets_path.display().to_string(),

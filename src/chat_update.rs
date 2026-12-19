@@ -1433,6 +1433,8 @@ mod tests {
             sha256: Some("12".repeat(32)),
             installed_sha256: Some("12".repeat(32)),
             service_action: None,
+            builtin_skills_synced: None,
+            builtin_skills_warning: None,
         }
     }
 
@@ -1609,6 +1611,8 @@ mod tests {
             sha256: Some(tarball_sha.clone()),
             installed_sha256: Some(binary_sha.clone()),
             service_action: None,
+            builtin_skills_synced: None,
+            builtin_skills_warning: None,
         };
         let end = finish_after_install(&req1, &outcome1, &svc1, &notifier1).await;
         assert_eq!(end, ChatUpdateEnd::RestartScheduled);

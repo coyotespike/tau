@@ -217,6 +217,17 @@ pub struct HubConfig {
     pub service_name: Option<String>,
     #[serde(default)]
     pub codesign_identity: Option<String>,
+    /// Enable built-in daily 0-LLM auto-update from `hub.update_repo` (default: `false` on
+    /// existing configs; `tau init` sets `true`).
+    #[serde(default)]
+    pub auto_update: bool,
+    /// Local hour (`0..=23` in `hub.timezone`) for the daily auto-update check (default: `4`).
+    #[serde(default = "default_auto_update_hour")]
+    pub auto_update_hour: u8,
+    /// Deterministic per-hub stagger window in minutes (`0..=720`, default: `15`), seeded from
+    /// `hub.name` so sibling hubs on a fleet naturally stagger updates.
+    #[serde(default = "default_auto_update_jitter_mins")]
+    pub auto_update_jitter_mins: u16,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -400,6 +411,7 @@ impl BackendConfig {
     /// Returns `true` when `allowed_origins` permits the given logical turn `origin`.
     ///
     /// - `"delegate"` is permitted by `"delegate"` or `"trigger"`.
+    /// - `"job_completion"` is permitted by `"telegram"` or exact match.
     /// - `"memory_flush"` and `"self_review"` are permitted by `"telegram"`, `"trigger"`, or exact match.
     /// - All other origins require an exact entry in `allowed_origins`.
     pub fn allows_origin(&self, origin: &str) -> bool {
@@ -407,6 +419,10 @@ impl BackendConfig {
             self.allowed_origins
                 .iter()
                 .any(|o| o == "delegate" || o == "trigger")
+        } else if origin == "job_completion" {
+            self.allowed_origins
+                .iter()
+                .any(|o| o == "telegram" || o == origin)
         } else if origin == "memory_flush" || origin == "self_review" {
             self.allowed_origins
                 .iter()
@@ -561,6 +577,11 @@ pub struct ProfileConfig {
     /// Set to `false` for profiles whose workspace is a git repo where you do not want auto-edits.
     #[serde(default = "default_true")]
     pub sync_instruction_docs: bool,
+    /// Automatically install/sync built-in Tau skills (e.g. `short-brief-video`) into
+    /// `<workspace>/.agents/skills/` on `tau init`, daemon startup, `tau sync-docs`, and post-update
+    /// (default: `true`). Locally modified files are never clobbered.
+    #[serde(default = "default_true")]
+    pub sync_builtin_skills: bool,
 }
 
 impl ProfileConfig {
@@ -789,6 +810,26 @@ impl ResolvedConfig {
         let state_db_path = expand_tilde_str(&raw.hub.state_db)?;
         if !state_db_path.is_absolute() {
             bail!("hub.state_db must be an absolute path (got {})", raw.hub.state_db);
+        }
+
+        if raw.hub.auto_update_hour > 23 {
+            bail!(
+                "hub.auto_update_hour must be in 0..=23 (got {})",
+                raw.hub.auto_update_hour
+            );
+        }
+        if raw.hub.auto_update_jitter_mins > 720 {
+            bail!(
+                "hub.auto_update_jitter_mins must be <= 720 (got {})",
+                raw.hub.auto_update_jitter_mins
+            );
+        }
+        if let Some(ref repo) = raw.hub.update_repo {
+            let trimmed = repo.trim();
+            if !trimmed.is_empty() {
+                crate::update::validate_github_repo(trimmed)
+                    .with_context(|| "invalid hub.update_repo")?;
+            }
         }
 
         let memory_db_path = match raw.memory.db_path.as_deref() {
@@ -1320,6 +1361,12 @@ fn default_idle_ttl() -> u64 {
 fn default_update_job_wait_secs() -> u64 {
     600
 }
+fn default_auto_update_hour() -> u8 {
+    4
+}
+fn default_auto_update_jitter_mins() -> u16 {
+    15
+}
 fn default_max_background_workers() -> usize {
     2
 }
@@ -1548,6 +1595,83 @@ extra_dirs = ["/tmp/tau-orch-code"]
         assert!(
             err2.to_string().contains("worker_permissions"),
             "expected worker_permissions path error, got: {err2}"
+        );
+    }
+
+    #[test]
+    fn auto_update_config_defaults_parsing_and_validation() {
+        let base_toml = r#"
+[hub]
+name = "auto-update-test"
+state_db = "/tmp/tau-au-cfg/tau.sqlite"
+[security]
+allowed_telegram_user_ids = [123456789]
+[backends.cli]
+kind = "headless_cli"
+command = "/usr/local/bin/claude"
+[profiles.main]
+enabled = true
+workspace = "/tmp/tau-au-ws"
+primary_backend = "cli"
+"#;
+        // Defaults when omitted: safe off-by-default for existing configs, hour=4, jitter=15
+        let raw: TauConfig = toml::from_str(base_toml).expect("valid TOML");
+        let resolved = ResolvedConfig::from_raw(raw).expect("valid defaults");
+        assert!(!resolved.raw.hub.auto_update);
+        assert_eq!(resolved.raw.hub.auto_update_hour, 4);
+        assert_eq!(resolved.raw.hub.auto_update_jitter_mins, 15);
+
+        // Explicit valid settings including boundary values (hour=0, hour=23, jitter=0)
+        for (hour, jitter) in [(0u8, 0u16), (4, 15), (23, 60)] {
+            let custom = base_toml.replace(
+                "state_db = \"/tmp/tau-au-cfg/tau.sqlite\"",
+                &format!(
+                    "state_db = \"/tmp/tau-au-cfg/tau.sqlite\"\nauto_update = true\nauto_update_hour = {hour}\nauto_update_jitter_mins = {jitter}\nupdate_repo = \"owner/tau\""
+                ),
+            );
+            let r: TauConfig = toml::from_str(&custom).unwrap();
+            let res = ResolvedConfig::from_raw(r).unwrap();
+            assert!(res.raw.hub.auto_update);
+            assert_eq!(res.raw.hub.auto_update_hour, hour);
+            assert_eq!(res.raw.hub.auto_update_jitter_mins, jitter);
+        }
+
+        // Reject auto_update_hour > 23
+        for bad_hour in [24u8, 25, 255] {
+            let bad = base_toml.replace(
+                "state_db = \"/tmp/tau-au-cfg/tau.sqlite\"",
+                &format!("state_db = \"/tmp/tau-au-cfg/tau.sqlite\"\nauto_update_hour = {bad_hour}"),
+            );
+            let r: TauConfig = toml::from_str(&bad).unwrap();
+            let err = ResolvedConfig::from_raw(r).unwrap_err();
+            assert!(
+                err.to_string().contains("auto_update_hour"),
+                "expected auto_update_hour error for {bad_hour}, got: {err}"
+            );
+        }
+
+        // Reject auto_update_jitter_mins > 720
+        let bad_jitter = base_toml.replace(
+            "state_db = \"/tmp/tau-au-cfg/tau.sqlite\"",
+            "state_db = \"/tmp/tau-au-cfg/tau.sqlite\"\nauto_update_jitter_mins = 721",
+        );
+        let r_bad_jitter: TauConfig = toml::from_str(&bad_jitter).unwrap();
+        let err_jitter = ResolvedConfig::from_raw(r_bad_jitter).unwrap_err();
+        assert!(
+            err_jitter.to_string().contains("auto_update_jitter_mins"),
+            "expected auto_update_jitter_mins error, got: {err_jitter}"
+        );
+
+        // Reject invalid update_repo slug
+        let bad_repo = base_toml.replace(
+            "state_db = \"/tmp/tau-au-cfg/tau.sqlite\"",
+            "state_db = \"/tmp/tau-au-cfg/tau.sqlite\"\nupdate_repo = \"https://github.com/owner/tau\"",
+        );
+        let r_bad_repo: TauConfig = toml::from_str(&bad_repo).unwrap();
+        let err_repo = ResolvedConfig::from_raw(r_bad_repo).unwrap_err();
+        assert!(
+            err_repo.to_string().contains("update_repo"),
+            "expected update_repo error, got: {err_repo}"
         );
     }
 }

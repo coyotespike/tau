@@ -13,22 +13,33 @@
 //! verification and automatic rollback on failure.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
-use serde::Deserialize;
+use chrono::{DateTime, Timelike, Utc};
+use chrono_tz::Tz;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::process::Command as TokioCommand;
-use tracing::{info, warn};
+use tokio::sync::watch;
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::config::expand_tilde;
+use crate::chat_update::{UpdateLock, CHAT_UPDATE_LOCK};
+use crate::config::{expand_tilde, ResolvedConfig};
+use crate::db::Db;
+use crate::http::quiet_hours_defer_until;
+use crate::jobs::JobManager;
+use crate::outbox::{deliver_or_enqueue, OutboxEnqueueRequest, OUTBOX_MAX_ATTEMPTS};
+use crate::session::ProfileRunner;
 
 pub const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 /// Env var the tau daemon sets (to its own PID) on every spawned backend/agent child so a nested
@@ -44,6 +55,105 @@ const DEFAULT_HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(500);
 pub const DEFAULT_JOB_WAIT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Default poll interval while waiting for active background jobs to drain.
 pub const DEFAULT_JOB_WAIT_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// Cross-process lock file inside `<install_dir>` preventing concurrent CLI/daemon swaps from
+/// clobbering `.tau.prev`.
+pub const UPDATE_LOCK_FILENAME: &str = ".tau-update.lock";
+/// Watchdog verdict file inside the state directory (`"ok"` vs `"rolled_back"`).
+pub const AUTO_UPDATE_VERDICT_FILENAME: &str = "auto_update.verdict";
+/// Grace window added to `health_timeout_secs` before `reconcile_pending_auto_update` falls back
+/// to SHA comparison when no explicit watchdog verdict file exists yet.
+pub const AUTO_UPDATE_VERDICT_GRACE_SECS: i64 = 60;
+
+/// Classification of update failures so daily auto-update only pins `last_failed_tag` on
+/// integrity/verification defects rather than transient network/disk/keychain hiccups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateFailureKind {
+    /// Checksum missing/mismatched, archive corrupt, `--version` failed, or `check-config` failed.
+    Verification,
+    /// Network, disk, keychain/codesign, or other transient environment errors.
+    Transient,
+}
+
+/// Typed update error carried inside `anyhow::Error` for `is_verification_failure` inspection.
+#[derive(Debug, Clone)]
+pub struct UpdateError {
+    pub kind: UpdateFailureKind,
+    pub message: String,
+}
+
+impl std::fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for UpdateError {}
+
+fn verification_err(msg: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(UpdateError {
+        kind: UpdateFailureKind::Verification,
+        message: msg.into(),
+    })
+}
+
+/// Returns `true` when `err` (or any cause in its chain) represents a release integrity or
+/// pre-swap verification failure (checksum, manifest, archive, `--version`, or `check-config`).
+pub fn is_verification_failure(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<UpdateError>()
+            .is_some_and(|u| u.kind == UpdateFailureKind::Verification)
+    })
+}
+
+/// Cross-process exclusive file lock (`flock`) protecting `<install_dir>` during binary staging,
+/// `.tau.prev` backup, atomic swap, and service restart.
+pub struct ProcessUpdateLock {
+    _file: File,
+    pub path: PathBuf,
+}
+
+impl ProcessUpdateLock {
+    /// Try to acquire an exclusive non-blocking lock on `<install_dir>/.tau.update.lock`.
+    /// Returns `Ok(None)` if another process currently holds the lock.
+    pub fn try_acquire(install_dir: &Path) -> Result<Option<Self>> {
+        fs::create_dir_all(install_dir).with_context(|| {
+            format!(
+                "failed to create install directory {} for update lock",
+                install_dir.display()
+            )
+        })?;
+        let lock_path = install_dir.join(UPDATE_LOCK_FILENAME);
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts
+            .open(&lock_path)
+            .with_context(|| format!("failed to open update lock {}", lock_path.display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self {
+                _file: file,
+                path: lock_path,
+            })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(err)) => Err(err).with_context(|| {
+                format!("failed to acquire exclusive lock on {}", lock_path.display())
+            }),
+        }
+    }
+}
+
+/// Resolve the auto-update watchdog verdict file path next to `state_db_path`.
+pub fn auto_update_verdict_path(state_db_path: &Path) -> PathBuf {
+    state_db_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(AUTO_UPDATE_VERDICT_FILENAME)
+}
 
 /// CLI / programmatic options for `tau update`.
 #[derive(Debug, Clone)]
@@ -170,6 +280,25 @@ pub struct UpdateOutcome {
     /// SHA-256 of the actual extracted/staged binary installed at `install_path` (after codesign).
     pub installed_sha256: Option<String>,
     pub service_action: Option<String>,
+    /// Optional post-update built-in skill sync summary (when synced directly by `tau update`).
+    pub builtin_skills_synced: Option<String>,
+    /// Optional non-fatal warning when built-in skill prerequisites (`uv`/`ffmpeg`) are missing.
+    pub builtin_skills_warning: Option<String>,
+}
+
+/// Parameters for a detached service restart with post-restart `/health` verification and
+/// automatic rollback from `.tau.prev` if the new binary fails to become healthy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetachedRollbackPlan {
+    pub install_path: PathBuf,
+    pub backup_path: PathBuf,
+    pub health_url: String,
+    pub health_timeout_secs: u64,
+    /// Optional path where the detached watchdog atomically writes `"ok"` or `"rolled_back"`.
+    pub verdict_path: Option<PathBuf>,
+    /// When `true` (auto-update), fail synchronously if Linux `systemd-run --user` is unavailable
+    /// so the caller can immediately restore `.tau.prev` instead of risking an unguarded restart.
+    pub strict_watchdog: bool,
 }
 
 /// Abstraction over OS background service management (macOS launchd / Linux systemd --user).
@@ -181,6 +310,12 @@ pub trait ServiceManager: Send + Sync {
     /// Best-effort main PID of the running service (None when unknown / not running).
     async fn main_pid(&self) -> Option<u32> {
         None
+    }
+    /// Schedule a detached restart that verifies `/health` and automatically restores
+    /// `plan.backup_path` (`.tau.prev`) over `plan.install_path` and restarts again if the
+    /// upgraded daemon fails to become healthy. Defaults to plain `self.restart(true)`.
+    async fn restart_detached_with_rollback(&self, _plan: &DetachedRollbackPlan) -> Result<()> {
+        self.restart(true).await
     }
 }
 
@@ -1002,12 +1137,14 @@ pub fn sha256_file(path: &Path) -> Result<String> {
 }
 
 fn verify_sha256_eq(expected_hex: &str, actual_hex: &str, label: &str) -> Result<()> {
-    let expected = validate_sha256_hex(expected_hex)?;
-    let actual = validate_sha256_hex(actual_hex)?;
+    let expected = validate_sha256_hex(expected_hex)
+        .map_err(|e| verification_err(e.to_string()))?;
+    let actual = validate_sha256_hex(actual_hex)
+        .map_err(|e| verification_err(e.to_string()))?;
     if !bool::from(expected.as_bytes().ct_eq(actual.as_bytes())) {
-        bail!(
+        return Err(verification_err(format!(
             "SHA-256 verification failed for '{label}': expected {expected}, got {actual}"
-        );
+        )));
     }
     Ok(())
 }
@@ -1026,7 +1163,7 @@ pub fn parse_sha256_manifest(manifest: &str, asset_name: &str) -> Result<String>
         .collect();
 
     if active_lines.is_empty() {
-        bail!("checksum manifest is empty");
+        return Err(verification_err("checksum manifest is empty"));
     }
 
     for line in &active_lines {
@@ -1034,7 +1171,8 @@ pub fn parse_sha256_manifest(manifest: &str, asset_name: &str) -> Result<String>
         if let Some(rest) = line.strip_prefix("SHA256 (") {
             if let Some((fname, right)) = rest.split_once(") = ") {
                 if filename_matches_asset(fname.trim(), asset_name) {
-                    return validate_sha256_hex(right.trim());
+                    return validate_sha256_hex(right.trim())
+                        .map_err(|e| verification_err(e.to_string()));
                 }
             }
             continue;
@@ -1048,18 +1186,23 @@ pub fn parse_sha256_manifest(manifest: &str, asset_name: &str) -> Result<String>
             let fname = rest.strip_prefix('*').unwrap_or(rest).trim();
             if filename_matches_asset(fname, asset_name) {
                 return validate_sha256_hex(first)
-                    .with_context(|| format!("malformed SHA-256 entry for '{asset_name}'"));
+                    .map_err(|e| {
+                        verification_err(format!("malformed SHA-256 entry for '{asset_name}': {e}"))
+                    });
             }
         }
     }
 
     // Bare 64-hex format (allowed ONLY when the manifest is a single digest line with no filename)
     if active_lines.len() == 1 && !active_lines[0].contains(char::is_whitespace) {
-        return validate_sha256_hex(active_lines[0])
-            .with_context(|| format!("invalid bare SHA-256 digest for '{asset_name}'"));
+        return validate_sha256_hex(active_lines[0]).map_err(|e| {
+            verification_err(format!("invalid bare SHA-256 digest for '{asset_name}': {e}"))
+        });
     }
 
-    bail!("no SHA-256 checksum entry found for asset '{asset_name}'")
+    Err(verification_err(format!(
+        "no SHA-256 checksum entry found for asset '{asset_name}'"
+    )))
 }
 
 fn filename_matches_asset(entry: &str, asset_name: &str) -> bool {
@@ -1289,12 +1432,12 @@ async fn extract_tau_from_tar_gz(archive_path: &Path, extract_dir: &Path) -> Res
         .with_context(|| format!("failed to invoke {tar_bin} to extract {}", archive_path.display()))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!(
+        return Err(verification_err(format!(
             "tar extraction failed for {} (status {}): {}",
             archive_path.display(),
             out.status,
             stderr.trim()
-        );
+        )));
     }
 
     let extract_canon = fs::canonicalize(extract_dir)
@@ -1328,10 +1471,10 @@ async fn extract_tau_from_tar_gz(archive_path: &Path, extract_dir: &Path) -> Res
         }
     }
 
-    bail!(
+    Err(verification_err(format!(
         "archive {} extracted cleanly but contained no regular 'tau' binary",
         archive_path.display()
-    )
+    )))
 }
 
 #[cfg(target_os = "macos")]
@@ -1380,20 +1523,25 @@ async fn verify_staged_binary(
         .arg("--version")
         .output()
         .await
-        .with_context(|| format!("failed to execute staged binary {} --version", staging.display()))?;
+        .map_err(|e| {
+            verification_err(format!(
+                "failed to execute staged binary {} --version: {e}",
+                staging.display()
+            ))
+        })?;
     if !ver_out.status.success() {
         let stderr = String::from_utf8_lossy(&ver_out.stderr);
-        bail!(
+        return Err(verification_err(format!(
             "staged binary --version check failed (status {}): {}",
             ver_out.status,
             stderr.trim()
-        );
+        )));
     }
     let version_line = String::from_utf8_lossy(&ver_out.stdout).trim().to_string();
     if !version_line.starts_with("tau ") {
-        bail!(
+        return Err(verification_err(format!(
             "staged binary --version returned unexpected output (expected 'tau ...', got '{version_line}')"
-        );
+        )));
     }
 
     if !skip_config_check && config_path.is_file() {
@@ -1403,11 +1551,11 @@ async fn verify_staged_binary(
             .arg("check-config")
             .output()
             .await
-            .with_context(|| {
-                format!(
-                    "failed to execute staged binary {} check-config",
+            .map_err(|e| {
+                verification_err(format!(
+                    "failed to execute staged binary {} check-config: {e}",
                     staging.display()
-                )
+                ))
             })?;
         if !cfg_out.status.success() {
             let stderr = String::from_utf8_lossy(&cfg_out.stderr);
@@ -1417,12 +1565,12 @@ async fn verify_staged_binary(
             } else {
                 stdout.trim().to_string()
             };
-            bail!(
+            return Err(verification_err(format!(
                 "staged binary check-config failed against {} (status {}): {}",
                 config_path.display(),
                 cfg_out.status,
                 detail
-            );
+            )));
         }
     }
 
@@ -1573,16 +1721,88 @@ fn current_uid_string() -> Result<String> {
     Ok(uid)
 }
 
+/// Validate that a health-check URL targets loopback only (`127.0.0.1`, `localhost`, or `::1`)
+/// over `http://` or `https://` with no control characters.
+pub fn validate_loopback_health_url(url: &str) -> Result<()> {
+    if url.is_empty() || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("invalid health URL (empty or contains whitespace/control characters)");
+    }
+    let parsed = reqwest::Url::parse(url).with_context(|| format!("invalid health URL '{url}'"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        bail!("health URL must use http:// or https:// (got '{}')", parsed.scheme());
+    }
+    let host = parsed
+        .host_str()
+        .map(|h| h.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        bail!("detached rollback health URL must target loopback (got host '{host}')");
+    }
+    Ok(())
+}
+
+/// Normalize a local `http.bind` address (e.g. `0.0.0.0:7780` -> `127.0.0.1:7780`) into a loopback
+/// `/health` URL suitable for local probes.
+fn local_health_url_for_bind(bind: &str, allowed_hosts: &[String]) -> Option<String> {
+    let trimmed = bind.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate_host = if let Some(port) = trimmed.strip_prefix("0.0.0.0:") {
+        format!("127.0.0.1:{port}")
+    } else if let Some(port) = trimmed.strip_prefix("[::]:") {
+        format!("[::1]:{port}")
+    } else {
+        trimmed.to_string()
+    };
+
+    // If allowed_hosts is explicitly configured and does not contain candidate_host, prefer any
+    // loopback entry in allowed_hosts so `check_host_header` never rejects the local probe.
+    let effective_host = if !allowed_hosts.is_empty()
+        && !allowed_hosts
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(&candidate_host))
+    {
+        allowed_hosts
+            .iter()
+            .find(|h| {
+                let lower = h.trim().to_ascii_lowercase();
+                lower.starts_with("127.0.0.1:")
+                    || lower.starts_with("localhost:")
+                    || lower.starts_with("[::1]:")
+            })
+            .cloned()
+            .unwrap_or(candidate_host)
+    } else {
+        candidate_host
+    };
+
+    let url = format!("http://{effective_host}/health");
+    validate_loopback_health_url(&url).ok()?;
+    Some(url)
+}
+
+/// Resolve the local loopback `/health` URL for a loaded `ResolvedConfig`, if HTTP is enabled.
+pub fn resolve_local_health_url(cfg: &ResolvedConfig) -> Option<String> {
+    let http = cfg.raw.http.as_ref().filter(|h| h.enabled)?;
+    local_health_url_for_bind(&http.bind, &http.allowed_hosts)
+}
+
 #[cfg(unix)]
 fn spawn_detached_shell(script: &str, arg1: &str) -> Result<()> {
+    spawn_detached_shell_args(script, &[arg1])
+}
+
+#[cfg(unix)]
+fn spawn_detached_shell_args(script: &str, args: &[&str]) -> Result<()> {
     use std::os::unix::process::CommandExt;
 
     let mut cmd = StdCommand::new("/bin/sh");
-    cmd.arg("-c")
-        .arg(script)
-        .arg("_")
-        .arg(arg1)
-        .stdin(Stdio::null())
+    cmd.arg("-c").arg(script).arg("_");
+    for a in args {
+        cmd.arg(a);
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
@@ -1599,6 +1819,156 @@ fn spawn_detached_shell(script: &str, arg1: &str) -> Result<()> {
         .spawn()
         .context("failed to spawn detached restart helper")?;
     Ok(())
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const DETACHED_ROLLBACK_SCRIPT_MACOS: &str = r#"
+target="$1"
+health_url="$2"
+backup="$3"
+install="$4"
+timeout="$5"
+verdict="$6"
+write_verdict() {
+  [ -n "$verdict" ] || return 0
+  vtmp="${verdict}.$$.tmp"
+  if printf '%s\n' "$1" > "$vtmp"; then
+    mv -f "$vtmp" "$verdict" || rm -f "$vtmp"
+  else
+    rm -f "$vtmp"
+  fi
+}
+sleep 2
+launchctl kickstart -k "$target" || true
+command -v curl >/dev/null 2>&1 || exit 0
+sleep 2
+start_ts=$(date +%s 2>/dev/null || echo 0)
+deadline=$((start_ts + timeout))
+i=0
+while :; do
+  body=$(curl -fsS --max-time 3 "$health_url" 2>/dev/null || true)
+  case "$body" in
+    *'"ok":true'*|*'"ok": true'*) write_verdict ok; exit 0 ;;
+  esac
+  now_ts=$(date +%s 2>/dev/null || echo 0)
+  if [ "$start_ts" -gt 0 ] && [ "$now_ts" -ge "$deadline" ]; then
+    break
+  fi
+  if [ "$i" -ge "$timeout" ]; then
+    break
+  fi
+  sleep 1
+  i=$((i + 1))
+done
+if [ ! -L "$backup" ] && [ -f "$backup" ]; then
+  tmp="${install}.rollback.$$.tmp"
+  rm -f "$tmp"
+  if cp "$backup" "$tmp" && chmod 0755 "$tmp" && mv -f "$tmp" "$install"; then
+    write_verdict rolled_back
+    launchctl kickstart -k "$target" || true
+  else
+    rm -f "$tmp"
+  fi
+fi
+"#;
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const DETACHED_ROLLBACK_SCRIPT_LINUX: &str = r#"
+target="$1"
+health_url="$2"
+backup="$3"
+install="$4"
+timeout="$5"
+verdict="$6"
+write_verdict() {
+  [ -n "$verdict" ] || return 0
+  vtmp="${verdict}.$$.tmp"
+  if printf '%s\n' "$1" > "$vtmp"; then
+    mv -f "$vtmp" "$verdict" || rm -f "$vtmp"
+  else
+    rm -f "$vtmp"
+  fi
+}
+sleep 2
+systemctl --user restart "$target" || true
+command -v curl >/dev/null 2>&1 || exit 0
+sleep 2
+start_ts=$(date +%s 2>/dev/null || echo 0)
+deadline=$((start_ts + timeout))
+i=0
+while :; do
+  body=$(curl -fsS --max-time 3 "$health_url" 2>/dev/null || true)
+  case "$body" in
+    *'"ok":true'*|*'"ok": true'*) write_verdict ok; exit 0 ;;
+  esac
+  now_ts=$(date +%s 2>/dev/null || echo 0)
+  if [ "$start_ts" -gt 0 ] && [ "$now_ts" -ge "$deadline" ]; then
+    break
+  fi
+  if [ "$i" -ge "$timeout" ]; then
+    break
+  fi
+  sleep 1
+  i=$((i + 1))
+done
+if [ ! -L "$backup" ] && [ -f "$backup" ]; then
+  tmp="${install}.rollback.$$.tmp"
+  rm -f "$tmp"
+  if cp "$backup" "$tmp" && chmod 0755 "$tmp" && mv -f "$tmp" "$install"; then
+    write_verdict rolled_back
+    systemctl --user restart "$target" || true
+  else
+    rm -f "$tmp"
+  fi
+fi
+"#;
+
+/// Build the `systemd-run --user` argument vector that launches the Linux rollback watchdog in its
+/// own transient unit outside `tau.service`'s cgroup so `systemctl --user restart tau.service`
+/// (`KillMode=control-group`) cannot kill its own rollback guard.
+pub fn build_linux_systemd_run_args(
+    unit_name: &str,
+    service_name: &str,
+    plan: &DetachedRollbackPlan,
+) -> Result<Vec<String>> {
+    validate_loopback_health_url(&plan.health_url)?;
+    if !plan.install_path.is_absolute() || !plan.backup_path.is_absolute() {
+        bail!("detached rollback plan requires absolute install_path and backup_path");
+    }
+    let backup_str = plan
+        .backup_path
+        .to_str()
+        .context("backup_path is not valid UTF-8")?;
+    let install_str = plan
+        .install_path
+        .to_str()
+        .context("install_path is not valid UTF-8")?;
+    let verdict_str = match plan.verdict_path.as_deref() {
+        Some(p) => {
+            if !p.is_absolute() {
+                bail!("detached rollback verdict_path must be absolute");
+            }
+            p.to_str().context("verdict_path is not valid UTF-8")?
+        }
+        None => "",
+    };
+    let timeout_str = plan.health_timeout_secs.clamp(5, 120).to_string();
+    Ok(vec![
+        "--user".to_string(),
+        "--collect".to_string(),
+        "--quiet".to_string(),
+        format!("--unit={unit_name}"),
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        DETACHED_ROLLBACK_SCRIPT_LINUX.to_string(),
+        "_".to_string(),
+        service_name.to_string(),
+        plan.health_url.clone(),
+        backup_str.to_string(),
+        install_str.to_string(),
+        timeout_str,
+        verdict_str.to_string(),
+    ])
 }
 
 #[async_trait]
@@ -1716,6 +2086,99 @@ impl ServiceManager for OsServiceManager {
         }
     }
 
+    async fn restart_detached_with_rollback(&self, plan: &DetachedRollbackPlan) -> Result<()> {
+        validate_loopback_health_url(&plan.health_url)?;
+        if !plan.install_path.is_absolute() || !plan.backup_path.is_absolute() {
+            bail!("detached rollback plan requires absolute install_path and backup_path");
+        }
+        let backup_str = plan
+            .backup_path
+            .to_str()
+            .context("backup_path is not valid UTF-8")?;
+        let install_str = plan
+            .install_path
+            .to_str()
+            .context("install_path is not valid UTF-8")?;
+        let verdict_str = match plan.verdict_path.as_deref() {
+            Some(p) => {
+                if !p.is_absolute() {
+                    bail!("detached rollback verdict_path must be absolute");
+                }
+                p.to_str().context("verdict_path is not valid UTF-8")?
+            }
+            None => "",
+        };
+        let timeout_str = plan.health_timeout_secs.clamp(5, 120).to_string();
+
+        #[cfg(target_os = "macos")]
+        {
+            let uid = current_uid_string()?;
+            let target = format!("gui/{uid}/{}", self.service_name);
+            spawn_detached_shell_args(
+                DETACHED_ROLLBACK_SCRIPT_MACOS,
+                &[
+                    &target,
+                    &plan.health_url,
+                    backup_str,
+                    install_str,
+                    &timeout_str,
+                    verdict_str,
+                ],
+            )?;
+            Ok(())
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let _ = (backup_str, install_str, verdict_str, timeout_str);
+            let unit_name = format!("tau-update-guard-{}", Uuid::new_v4().simple());
+            let args = build_linux_systemd_run_args(&unit_name, &self.service_name, plan)?;
+            let run_res = tokio::time::timeout(
+                Duration::from_secs(10),
+                TokioCommand::new("systemd-run")
+                    .args(&args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await;
+
+            match run_res {
+                Ok(Ok(out)) if out.status.success() => Ok(()),
+                other => {
+                    let detail = match other {
+                        Ok(Ok(out)) => format!(
+                            "systemd-run exited with {}: {}",
+                            out.status,
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        ),
+                        Ok(Err(err)) => format!("failed to spawn systemd-run: {err}"),
+                        Err(_) => "systemd-run timed out after 10s".to_string(),
+                    };
+                    if plan.strict_watchdog {
+                        bail!(
+                            "cannot launch cgroup-isolated Linux rollback watchdog via systemd-run --user ({detail})"
+                        );
+                    }
+                    warn!(
+                        service = %self.service_name,
+                        detail = %detail,
+                        "systemd-run --user unavailable for detached rollback watchdog; falling back to plain detached restart"
+                    );
+                    self.restart(true).await
+                }
+            }
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = (backup_str, install_str, verdict_str, timeout_str);
+            self.restart(true).await
+        }
+    }
+
     async fn main_pid(&self) -> Option<u32> {
         #[cfg(target_os = "macos")]
         {
@@ -1792,6 +2255,15 @@ pub async fn run_update_with_runtime(
     runtime: &UpdateRuntime,
     service: &dyn ServiceManager,
 ) -> Result<UpdateOutcome> {
+    run_update_with_runtime_inner(opts, runtime, service, false).await
+}
+
+async fn run_update_with_runtime_inner(
+    opts: &UpdateOptions,
+    runtime: &UpdateRuntime,
+    service: &dyn ServiceManager,
+    caller_holds_process_lock: bool,
+) -> Result<UpdateOutcome> {
     // Reject conflicting source flags
     if opts.from_source.is_some() && opts.from_binary.is_some() {
         bail!("cannot specify both --from-source and --from-binary");
@@ -1851,6 +2323,8 @@ pub async fn run_update_with_runtime(
                 sha256: Some(actual_digest),
                 installed_sha256: None,
                 service_action: None,
+                builtin_skills_synced: None,
+                builtin_skills_warning: None,
             });
         }
         candidate_path = expanded.clone();
@@ -1959,6 +2433,8 @@ pub async fn run_update_with_runtime(
                 sha256: None,
                 installed_sha256: None,
                 service_action: None,
+                builtin_skills_synced: None,
+                builtin_skills_warning: None,
             });
         }
 
@@ -1975,16 +2451,18 @@ pub async fn run_update_with_runtime(
                 sha256: None,
                 installed_sha256: None,
                 service_action: None,
+                builtin_skills_synced: None,
+                builtin_skills_warning: None,
             });
         }
 
         // Fail-closed SHA-256 verification: checksum asset is REQUIRED.
         let checksum_asset = select_checksum_asset(&release.assets, &selected_asset.name)
-            .with_context(|| {
-                format!(
+            .ok_or_else(|| {
+                verification_err(format!(
                     "refusing to install: release '{}' has no checksum asset (expected '{}.sha256', 'SHA256SUMS', or 'SHA256SUMS.txt')",
                     release.tag_name, selected_asset.name
-                )
+                ))
             })?
             .clone();
 
@@ -2041,6 +2519,22 @@ pub async fn run_update_with_runtime(
         .context("install_path has no parent directory")?;
     fs::create_dir_all(install_dir)
         .with_context(|| format!("failed to create install directory {}", install_dir.display()))?;
+
+    // Acquire cross-process exclusive lock (`flock`) across staging, `.tau.prev` backup,
+    // atomic swap, and service restart so concurrent CLI/daemon updates cannot clobber `.tau.prev`.
+    let _process_lock = if caller_holds_process_lock {
+        None
+    } else {
+        match ProcessUpdateLock::try_acquire(install_dir)? {
+            Some(lock) => Some(lock),
+            None => {
+                bail!(
+                    "another tau update is already in progress (lock held on {})",
+                    install_dir.join(UPDATE_LOCK_FILENAME).display()
+                );
+            }
+        }
+    };
 
     // Stage into <install_dir>/.tau.update.<pid>.tmp (same filesystem for atomic rename(2))
     let staging_path = install_dir.join(format!(".tau.update.{}.tmp", std::process::id()));
@@ -2156,11 +2650,44 @@ pub async fn run_update_with_runtime(
             };
 
             if opts.detach_restart {
-                service.restart(true).await?;
-                Some(append_drain(format!(
-                    "scheduled detached restart for {} (2s delay)",
-                    service.describe()
-                )))
+                let detached_health_url = runtime.health_url_override.clone().or_else(|| {
+                    partial
+                        .http
+                        .as_ref()
+                        .filter(|h| h.enabled)
+                        .and_then(|h| local_health_url_for_bind(&h.bind, &[]))
+                });
+                if had_previous && backup_path.exists() {
+                    if let Some(health_url) = detached_health_url
+                        .filter(|u| validate_loopback_health_url(u).is_ok())
+                    {
+                        let plan = DetachedRollbackPlan {
+                            install_path: install_path.clone(),
+                            backup_path: backup_path.clone(),
+                            health_url,
+                            health_timeout_secs: runtime.health_timeout.as_secs().clamp(5, 120),
+                            verdict_path: None,
+                            strict_watchdog: false,
+                        };
+                        service.restart_detached_with_rollback(&plan).await?;
+                        Some(append_drain(format!(
+                            "scheduled detached restart with /health rollback guard for {} (2s delay)",
+                            service.describe()
+                        )))
+                    } else {
+                        service.restart(true).await?;
+                        Some(append_drain(format!(
+                            "scheduled detached restart for {} (2s delay)",
+                            service.describe()
+                        )))
+                    }
+                } else {
+                    service.restart(true).await?;
+                    Some(append_drain(format!(
+                        "scheduled detached restart for {} (2s delay)",
+                        service.describe()
+                    )))
+                }
             } else {
                 let health_url = runtime.health_url_override.clone().or_else(|| {
                     partial
@@ -2231,6 +2758,44 @@ pub async fn run_update_with_runtime(
         Some("skipped (--no-restart)".to_string())
     };
 
+    // Best-effort post-update built-in skills sync & prerequisite check (NEVER fail `update`!).
+    let mut builtin_skills_synced: Option<String> = None;
+    if expanded_config_path.is_file() {
+        let should_sync_now = opts.no_restart
+            || service_action
+                .as_deref()
+                .map(|s| s.contains("not active"))
+                .unwrap_or(false);
+        if should_sync_now {
+            let sync_via_new_bin = tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::process::Command::new(&install_path)
+                    .arg("--config")
+                    .arg(&expanded_config_path)
+                    .arg("sync-docs")
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await;
+            let synced_ok = matches!(sync_via_new_bin, Ok(Ok(ref o)) if o.status.success());
+            if synced_ok {
+                builtin_skills_synced =
+                    Some("synced workspace docs & built-in skills via updated binary".to_string());
+            } else if let Ok(cfg) = crate::config::ResolvedConfig::load(&expanded_config_path) {
+                let rep = crate::builtin_skills::sync_all_builtin_skills(&cfg, None, false);
+                if rep.created_count() > 0 || rep.updated_count() > 0 {
+                    builtin_skills_synced = Some(format!(
+                        "{} created, {} updated, {} preserved",
+                        rep.created_count(),
+                        rep.updated_count(),
+                        rep.modified_preserved_count()
+                    ));
+                }
+            }
+        }
+    }
+    let builtin_skills_warning = crate::builtin_skills::check_shorts_prereqs().warning_line();
+
     Ok(UpdateOutcome {
         status: UpdateStatus::Updated,
         current_version: runtime.current_version.clone(),
@@ -2242,6 +2807,8 @@ pub async fn run_update_with_runtime(
         sha256: verified_sha256,
         installed_sha256,
         service_action,
+        builtin_skills_synced,
+        builtin_skills_warning,
     })
 }
 
@@ -2303,6 +2870,1017 @@ async fn download_file_and_hash(
     file.sync_all()
         .with_context(|| format!("failed to sync {}", dest.display()))?;
     Ok(digest)
+}
+
+// =================================================================================================
+// Built-in daily auto-update daemon loop
+// =================================================================================================
+
+/// `hub_kv` key tracking the last calendar date (`YYYY-MM-DD` in `hub.timezone`) checked by daily
+/// auto-update so it runs at most once per calendar day.
+pub const AUTO_UPDATE_KV_LAST_CHECKED_DATE: &str = "auto_update:last_checked_date";
+/// `hub_kv` key pinning the most recently failed/rolled-back release tag so daily auto-update
+/// never retry-loops on a broken release.
+pub const AUTO_UPDATE_KV_LAST_FAILED_TAG: &str = "auto_update:last_failed_tag";
+/// `hub_kv` key recording a scheduled auto-update restart so the restarted daemon can verify
+/// whether the upgraded binary or `.tau.prev` rollback came back online and enqueue one concise
+/// outbox notice.
+pub const AUTO_UPDATE_KV_PENDING: &str = "auto_update:pending";
+/// Daily maintenance window length (minutes) starting at `auto_update_hour:jitter_offset`.
+/// 60 minutes survives brief restarts, 60s poll ticks, and Spring-Forward DST skipped hours
+/// without ever triggering an unexpected midday restart.
+pub const AUTO_UPDATE_WINDOW_MINS: u32 = 60;
+/// Background wakeup interval for the daemon auto-update loop.
+pub const AUTO_UPDATE_POLL_INTERVAL: Duration = Duration::from_secs(60);
+/// Maximum age of an `auto_update:pending` marker before it is discarded as stale on boot.
+pub const AUTO_UPDATE_PENDING_MAX_AGE_SECS: i64 = 30 * 60;
+/// Hold window after scheduling a detached restart so a second update cannot race service exit.
+const AUTO_UPDATE_RESTART_LOCK_HOLD: Duration = Duration::from_secs(60);
+
+/// Deterministic per-hub minute offset in `0..jitter_mins` seeded from `hub_name` via SHA-256
+/// (stable across Rust versions, restarts, and CPU architectures).
+pub fn deterministic_auto_update_jitter_mins(hub_name: &str, jitter_mins: u16) -> u16 {
+    if jitter_mins <= 1 {
+        return 0;
+    }
+    let digest = Sha256::digest(hub_name.as_bytes());
+    let n = u64::from_be_bytes(digest[..8].try_into().expect("sha256 digest is 32 bytes"));
+    (n % (jitter_mins as u64)) as u16
+}
+
+/// Target minute-of-day (`0..=1435`) for a hub's daily auto-update window start.
+pub fn auto_update_target_minute_of_day(
+    auto_update_hour: u8,
+    hub_name: &str,
+    jitter_mins: u16,
+) -> u32 {
+    let hour = (auto_update_hour as u32).min(23);
+    let offset = deterministic_auto_update_jitter_mins(hub_name, jitter_mins) as u32;
+    (hour * 60 + offset).min(23 * 60 + 55)
+}
+
+/// Format a minute-of-day (`0..=1439`) as `HH:MM`.
+pub fn format_minute_of_day(minute_of_day: u32) -> String {
+    let clamped = minute_of_day.min(23 * 60 + 59);
+    format!("{:02}:{:02}", clamped / 60, clamped % 60)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoUpdateScheduleSlot {
+    pub local_date: String,
+    pub target_minute_of_day: u32,
+    pub current_minute_of_day: u32,
+    pub in_window: bool,
+}
+
+/// Evaluate whether `now_utc` falls inside the hub's daily auto-update maintenance window in
+/// `tz_name` (falling back safely to `UTC` if `tz_name` cannot be parsed).
+pub fn evaluate_auto_update_window(
+    tz_name: &str,
+    auto_update_hour: u8,
+    hub_name: &str,
+    jitter_mins: u16,
+    now_utc: DateTime<Utc>,
+) -> AutoUpdateScheduleSlot {
+    let tz: Tz = tz_name.trim().parse().unwrap_or_else(|_| {
+        warn!(timezone = %tz_name, "invalid hub.timezone for auto-update; falling back to UTC");
+        chrono_tz::UTC
+    });
+    let local = now_utc.with_timezone(&tz);
+    let local_date = local.format("%Y-%m-%d").to_string();
+    let current_minute_of_day = local.hour() * 60 + local.minute();
+    let target_minute_of_day =
+        auto_update_target_minute_of_day(auto_update_hour, hub_name, jitter_mins);
+    let window_end = target_minute_of_day.saturating_add(AUTO_UPDATE_WINDOW_MINS);
+    let in_window =
+        current_minute_of_day >= target_minute_of_day && current_minute_of_day <= window_end;
+
+    AutoUpdateScheduleSlot {
+        local_date,
+        target_minute_of_day,
+        current_minute_of_day,
+        in_window,
+    }
+}
+
+fn normalize_display_version(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix("tau ").unwrap_or(trimmed).trim();
+    if stripped.starts_with('v') || stripped.starts_with('V') {
+        stripped.to_string()
+    } else if stripped.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        format!("v{stripped}")
+    } else {
+        stripped.to_string()
+    }
+}
+
+/// Select the primary Telegram `(profile_name, chat_id)` target for hub-level auto-update notices
+/// (first enabled Telegram profile in deterministic sorted order whose `default_chat_id` is allowlisted).
+pub fn select_auto_update_notify_target(cfg: &ResolvedConfig) -> Option<(String, i64)> {
+    let mut names: Vec<&String> = cfg.raw.profiles.keys().collect();
+    names.sort();
+    for name in names {
+        let pcfg = &cfg.raw.profiles[name];
+        if !pcfg.enabled {
+            continue;
+        }
+        let Some(ref tg) = pcfg.telegram else {
+            continue;
+        };
+        let Some(chat_id) = tg.default_chat_id else {
+            continue;
+        };
+        if cfg.allowed_users.contains(&chat_id) {
+            return Some((name.clone(), chat_id));
+        }
+    }
+    None
+}
+
+async fn enqueue_auto_update_notice(
+    cfg: &ResolvedConfig,
+    db: &Db,
+    runners: Option<&HashMap<String, Arc<ProfileRunner>>>,
+    now_utc: DateTime<Utc>,
+    text: String,
+) -> Result<bool> {
+    let Some((profile_name, chat_id)) = select_auto_update_notify_target(cfg) else {
+        debug!("no allowlisted Telegram profile with default_chat_id for auto-update notice");
+        return Ok(false);
+    };
+
+    let req = match quiet_hours_defer_until(
+        &cfg.raw.hub.timezone,
+        &cfg.raw.hub.quiet_hours_start,
+        &cfg.raw.hub.quiet_hours_end,
+        now_utc,
+    ) {
+        Some(deliver_after) => OutboxEnqueueRequest {
+            profile_name: profile_name.clone(),
+            chat_id,
+            thread_id: None,
+            reply_to: None,
+            edit_message_id: None,
+            kind: "auto_update".to_string(),
+            text,
+            deliver_after,
+            max_attempts: OUTBOX_MAX_ATTEMPTS,
+        },
+        None => OutboxEnqueueRequest::immediate(
+            profile_name.clone(),
+            chat_id,
+            None,
+            "auto_update",
+            text,
+        ),
+    };
+
+    let tg_client = runners
+        .and_then(|map| map.get(&profile_name))
+        .and_then(|r| r.tg.as_deref());
+    let _ = deliver_or_enqueue(db, tg_client, req).await?;
+    Ok(true)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingAutoUpdate {
+    pub from_version: String,
+    pub target_tag: String,
+    #[serde(default)]
+    pub installed_sha256: Option<String>,
+    pub created_at: i64,
+    #[serde(default)]
+    pub health_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub verdict_path: Option<String>,
+    #[serde(default)]
+    pub phase: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoUpdateReconcileOutcome {
+    None,
+    /// Watchdog has not written a verdict file yet and marker is still inside
+    /// `health_timeout_secs + AUTO_UPDATE_VERDICT_GRACE_SECS`. Marker is left intact.
+    Pending,
+    StaleDropped,
+    Succeeded {
+        from_version: String,
+        to_version: String,
+        notified: bool,
+    },
+    RolledBack {
+        target_tag: String,
+        running_version: String,
+        notified: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchdogVerdict {
+    Ok,
+    RolledBack,
+}
+
+fn read_watchdog_verdict(path: &Path) -> Option<WatchdogVerdict> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    match raw.trim() {
+        "ok" => Some(WatchdogVerdict::Ok),
+        "rolled_back" => Some(WatchdogVerdict::RolledBack),
+        _ => None,
+    }
+}
+
+/// Startup & loop-tick reconciliation hook for built-in daily auto-update.
+///
+/// Trusts the detached rollback watchdog's explicit verdict file (`"ok"` vs `"rolled_back"`)
+/// before declaring victory. While no verdict exists and the marker is still younger than
+/// `health_timeout_secs + AUTO_UPDATE_VERDICT_GRACE_SECS`, leaves `auto_update:pending` intact
+/// and returns [`AutoUpdateReconcileOutcome::Pending`] so a broken new binary can NEVER declare
+/// itself a success before `/health` has passed.
+pub async fn reconcile_pending_auto_update(
+    cfg: &ResolvedConfig,
+    db: &Db,
+    runners: Option<&HashMap<String, Arc<ProfileRunner>>>,
+    running_version: &str,
+    running_sha: Option<&str>,
+    now_utc: DateTime<Utc>,
+) -> Result<AutoUpdateReconcileOutcome> {
+    let Some(raw) = db.get_kv(AUTO_UPDATE_KV_PENDING.to_string()).await? else {
+        return Ok(AutoUpdateReconcileOutcome::None);
+    };
+
+    let pending: PendingAutoUpdate = match serde_json::from_str(&raw) {
+        Ok(p) => p,
+        Err(err) => {
+            warn!(error = %err, "ignoring corrupt auto_update:pending marker");
+            let _ = db.delete_kv(AUTO_UPDATE_KV_PENDING.to_string()).await;
+            return Ok(AutoUpdateReconcileOutcome::StaleDropped);
+        }
+    };
+
+    let verdict_path = pending
+        .verdict_path
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| auto_update_verdict_path(&cfg.state_db_path));
+
+    let now_ts = now_utc.timestamp();
+    if now_ts.saturating_sub(pending.created_at) > AUTO_UPDATE_PENDING_MAX_AGE_SECS
+        || pending.created_at > now_ts.saturating_add(300)
+    {
+        info!(
+            created_at = pending.created_at,
+            target_tag = %pending.target_tag,
+            "dropping stale auto_update:pending marker"
+        );
+        let _ = db.delete_kv(AUTO_UPDATE_KV_PENDING.to_string()).await;
+        let _ = fs::remove_file(&verdict_path);
+        return Ok(AutoUpdateReconcileOutcome::StaleDropped);
+    }
+
+    let verdict = read_watchdog_verdict(&verdict_path);
+    let succeeded = match verdict {
+        Some(WatchdogVerdict::Ok) => true,
+        Some(WatchdogVerdict::RolledBack) => false,
+        None => {
+            let health_secs = pending
+                .health_timeout_secs
+                .unwrap_or(DEFAULT_HEALTH_TIMEOUT.as_secs())
+                .clamp(5, 120) as i64;
+            let grace_deadline = health_secs + AUTO_UPDATE_VERDICT_GRACE_SECS;
+            let age_secs = now_ts.saturating_sub(pending.created_at);
+            if age_secs < grace_deadline {
+                debug!(
+                    target_tag = %pending.target_tag,
+                    age_secs,
+                    grace_deadline,
+                    verdict_path = %verdict_path.display(),
+                    "auto_update:pending awaiting watchdog verdict file; keeping marker intact"
+                );
+                return Ok(AutoUpdateReconcileOutcome::Pending);
+            }
+            // Past `health_timeout + grace` without a verdict file (e.g. legacy marker or
+            // plain restart when HTTP `/health` is disabled): fall back to SHA / version check.
+            match (running_sha, pending.installed_sha256.as_deref()) {
+                (Some(run), Some(exp)) => run.eq_ignore_ascii_case(exp),
+                _ => compare_semver(&pending.from_version, running_version) == Ordering::Less,
+            }
+        }
+    };
+
+    // Verdict resolved (or grace window elapsed): consume marker + verdict file.
+    let _ = db.delete_kv(AUTO_UPDATE_KV_PENDING.to_string()).await;
+    let _ = fs::remove_file(&verdict_path);
+
+    let from_disp = normalize_display_version(&pending.from_version);
+    let hub_name = &cfg.raw.hub.name;
+    if succeeded {
+        let to_disp = normalize_display_version(running_version);
+        let _ = db
+            .delete_kv(AUTO_UPDATE_KV_LAST_FAILED_TAG.to_string())
+            .await;
+        let notice = format!("✅ tau auto-updated: {from_disp} → {to_disp} ({hub_name})");
+        let notified = enqueue_auto_update_notice(cfg, db, runners, now_utc, notice).await?;
+        info!(
+            from = %from_disp,
+            to = %to_disp,
+            verdict = ?verdict,
+            notified,
+            "confirmed daily auto-update after restart"
+        );
+        Ok(AutoUpdateReconcileOutcome::Succeeded {
+            from_version: from_disp,
+            to_version: to_disp,
+            notified,
+        })
+    } else {
+        let target_disp = normalize_display_version(&pending.target_tag);
+        let running_disp = normalize_display_version(running_version);
+        db.set_kv(
+            AUTO_UPDATE_KV_LAST_FAILED_TAG.to_string(),
+            pending.target_tag.clone(),
+        )
+        .await?;
+        let notice = format!(
+            "⚠️ tau auto-update to {target_disp} rolled back to {running_disp} ({hub_name})"
+        );
+        let notified = enqueue_auto_update_notice(cfg, db, runners, now_utc, notice).await?;
+        warn!(
+            target_tag = %pending.target_tag,
+            running = %running_disp,
+            verdict = ?verdict,
+            notified,
+            "detected daily auto-update rollback after restart; pinned last_failed_tag"
+        );
+        Ok(AutoUpdateReconcileOutcome::RolledBack {
+            target_tag: pending.target_tag,
+            running_version: running_disp,
+            notified,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AutoUpdateTickOptions {
+    pub config_path: PathBuf,
+    pub install_path: Option<PathBuf>,
+    pub target: Option<String>,
+    pub drain_timeout_override: Option<Duration>,
+}
+
+impl AutoUpdateTickOptions {
+    pub fn with_config(config_path: PathBuf) -> Self {
+        Self {
+            config_path,
+            install_path: None,
+            target: None,
+            drain_timeout_override: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoUpdateTickOutcome {
+    Disabled,
+    SkippedPaused,
+    SkippedNoRepo,
+    SkippedNotService,
+    NotDue {
+        local_date: String,
+        target_hhmm: String,
+    },
+    SkippedAlreadyChecked {
+        local_date: String,
+    },
+    SkippedBusy,
+    CheckFailed {
+        error: String,
+    },
+    UpToDate {
+        current_version: String,
+        latest_tag: String,
+    },
+    SkippedFailedTag {
+        tag: String,
+    },
+    SkippedActiveJobsTimeout {
+        tag: String,
+        remaining_jobs: usize,
+    },
+    InstallFailed {
+        tag: String,
+        error: String,
+        pinned: bool,
+    },
+    RolledBack {
+        tag: String,
+        error: String,
+    },
+    RestartScheduled {
+        from_version: String,
+        target_tag: String,
+    },
+}
+
+/// Execute a single daily auto-update evaluation/install tick using existing `src/update.rs`
+/// primitives (`run_update_with_runtime`, `wait_for_active_jobs_to_drain`, `ServiceManager`,
+/// `ProcessUpdateLock`, and `atomic_restore_backup`).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_auto_update_tick_with<F, Fut>(
+    cfg: &ResolvedConfig,
+    db: &Db,
+    runners: Option<&HashMap<String, Arc<ProfileRunner>>>,
+    opts: &AutoUpdateTickOptions,
+    runtime: &UpdateRuntime,
+    service: &dyn ServiceManager,
+    update_lock: &UpdateLock,
+    now_utc: DateTime<Utc>,
+    active_jobs_probe: F,
+) -> Result<AutoUpdateTickOutcome>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<ActiveJobInfo>>>,
+{
+    if !cfg.raw.hub.auto_update {
+        return Ok(AutoUpdateTickOutcome::Disabled);
+    }
+
+    // Fail closed if DB cannot be read for pause status.
+    if db.is_paused().await.unwrap_or(true) {
+        debug!("daily auto-update skipped: hub is paused (or pause state unreadable)");
+        return Ok(AutoUpdateTickOutcome::SkippedPaused);
+    }
+
+    let Some(repo) = cfg
+        .raw
+        .hub
+        .update_repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        debug!("daily auto-update skipped: hub.update_repo is empty");
+        return Ok(AutoUpdateTickOutcome::SkippedNoRepo);
+    };
+
+    let slot = evaluate_auto_update_window(
+        &cfg.raw.hub.timezone,
+        cfg.raw.hub.auto_update_hour,
+        &cfg.raw.hub.name,
+        cfg.raw.hub.auto_update_jitter_mins,
+        now_utc,
+    );
+    if !slot.in_window {
+        return Ok(AutoUpdateTickOutcome::NotDue {
+            local_date: slot.local_date,
+            target_hhmm: format_minute_of_day(slot.target_minute_of_day),
+        });
+    }
+
+    if db
+        .get_kv(AUTO_UPDATE_KV_LAST_CHECKED_DATE.to_string())
+        .await?
+        .as_deref()
+        == Some(slot.local_date.as_str())
+    {
+        return Ok(AutoUpdateTickOutcome::SkippedAlreadyChecked {
+            local_date: slot.local_date,
+        });
+    }
+
+    let Some(_lock_guard) = update_lock.try_acquire() else {
+        debug!("daily auto-update skipped: another update is already in progress");
+        return Ok(AutoUpdateTickOutcome::SkippedBusy);
+    };
+
+    // M2: Verify the daemon is running under an active OS service BEFORE hitting GitHub,
+    // draining jobs, or swapping the binary (protects foreground/dev daemons from overwrite).
+    match service.is_active().await {
+        Ok(true) => {}
+        Ok(false) => {
+            debug!(
+                service = %service.describe(),
+                "daily auto-update skipped: background service is not active"
+            );
+            db.set_kv(
+                AUTO_UPDATE_KV_LAST_CHECKED_DATE.to_string(),
+                slot.local_date,
+            )
+            .await?;
+            return Ok(AutoUpdateTickOutcome::SkippedNotService);
+        }
+        Err(err) => {
+            warn!(
+                service = %service.describe(),
+                error = %err,
+                "daily auto-update skipped: failed to query service status"
+            );
+            db.set_kv(
+                AUTO_UPDATE_KV_LAST_CHECKED_DATE.to_string(),
+                slot.local_date,
+            )
+            .await?;
+            return Ok(AutoUpdateTickOutcome::SkippedNotService);
+        }
+    }
+
+    // 1. 0-LLM release metadata check first (zero binary download when already up to date).
+    let mut check_opts = UpdateOptions::default_with_config(opts.config_path.clone());
+    check_opts.repo = Some(repo.to_string());
+    check_opts.target = opts.target.clone();
+    check_opts.check = true;
+    check_opts.no_restart = true;
+    check_opts.no_auto_detach = true;
+
+    let check_outcome = match run_update_with_runtime(&check_opts, runtime, service).await {
+        Ok(o) => o,
+        Err(err) => {
+            let msg = format!("{err:#}");
+            warn!(repo, error = %msg, "daily auto-update check failed; will retry next calendar day");
+            db.set_kv(
+                AUTO_UPDATE_KV_LAST_CHECKED_DATE.to_string(),
+                slot.local_date,
+            )
+            .await?;
+            return Ok(AutoUpdateTickOutcome::CheckFailed { error: msg });
+        }
+    };
+
+    let latest_tag = check_outcome.target_version.clone().unwrap_or_default();
+    match check_outcome.status {
+        UpdateStatus::CheckUpToDate | UpdateStatus::UpToDate => {
+            db.set_kv(
+                AUTO_UPDATE_KV_LAST_CHECKED_DATE.to_string(),
+                slot.local_date,
+            )
+            .await?;
+            debug!(
+                current = %check_outcome.current_version,
+                latest = %latest_tag,
+                repo,
+                "daily auto-update check: already up to date"
+            );
+            return Ok(AutoUpdateTickOutcome::UpToDate {
+                current_version: check_outcome.current_version,
+                latest_tag,
+            });
+        }
+        UpdateStatus::CheckUpdateAvailable => {}
+        UpdateStatus::Updated => {
+            db.set_kv(
+                AUTO_UPDATE_KV_LAST_CHECKED_DATE.to_string(),
+                slot.local_date,
+            )
+            .await?;
+            return Ok(AutoUpdateTickOutcome::UpToDate {
+                current_version: check_outcome.current_version,
+                latest_tag,
+            });
+        }
+    }
+
+    if latest_tag.is_empty() {
+        db.set_kv(
+            AUTO_UPDATE_KV_LAST_CHECKED_DATE.to_string(),
+            slot.local_date,
+        )
+        .await?;
+        return Ok(AutoUpdateTickOutcome::CheckFailed {
+            error: "release check succeeded without a target version tag".to_string(),
+        });
+    }
+
+    // 2. Anti-loop guard: never retry a previously failed / rolled-back release tag.
+    if db
+        .get_kv(AUTO_UPDATE_KV_LAST_FAILED_TAG.to_string())
+        .await?
+        .as_deref()
+        == Some(latest_tag.as_str())
+    {
+        db.set_kv(
+            AUTO_UPDATE_KV_LAST_CHECKED_DATE.to_string(),
+            slot.local_date,
+        )
+        .await?;
+        info!(
+            tag = %latest_tag,
+            repo,
+            "daily auto-update skipping previously failed release tag"
+        );
+        return Ok(AutoUpdateTickOutcome::SkippedFailedTag { tag: latest_tag });
+    }
+
+    // 3. Drain active background jobs BEFORE modifying the live binary or scheduling a restart.
+    let drain_timeout = opts
+        .drain_timeout_override
+        .unwrap_or_else(|| Duration::from_secs(cfg.raw.hub.update_job_wait_secs));
+    match wait_for_active_jobs_to_drain(
+        drain_timeout,
+        runtime.job_wait_poll_interval,
+        None,
+        active_jobs_probe,
+        |msg| async move {
+            info!(source = "auto_update", "{msg}");
+        },
+    )
+    .await
+    {
+        DrainWaitOutcome::NoActiveJobs | DrainWaitOutcome::Drained { .. } => {}
+        DrainWaitOutcome::TimedOut { remaining, .. } => {
+            warn!(
+                tag = %latest_tag,
+                remaining = remaining.len(),
+                "daily auto-update skipped: active background jobs did not drain before timeout"
+            );
+            db.set_kv(
+                AUTO_UPDATE_KV_LAST_CHECKED_DATE.to_string(),
+                slot.local_date,
+            )
+            .await?;
+            return Ok(AutoUpdateTickOutcome::SkippedActiveJobsTimeout {
+                tag: latest_tag,
+                remaining_jobs: remaining.len(),
+            });
+        }
+    }
+
+    // Re-check pause state in case operator paused while waiting for active jobs to drain.
+    if db.is_paused().await.unwrap_or(true) {
+        info!(
+            tag = %latest_tag,
+            "daily auto-update aborted: hub was paused during job drain"
+        );
+        return Ok(AutoUpdateTickOutcome::SkippedPaused);
+    }
+
+    // M5: Acquire cross-process flock across binary install AND detached restart scheduling so a
+    // concurrent CLI `tau update` cannot overwrite `.tau.prev` mid-swap.
+    let resolved_install_path = match opts.install_path {
+        Some(ref p) => expand_tilde(p)?,
+        None => std::env::current_exe().context("failed to resolve current executable path")?,
+    };
+    let resolved_install_dir = resolved_install_path
+        .parent()
+        .context("install_path has no parent directory")?;
+    let Some(_process_lock) = ProcessUpdateLock::try_acquire(resolved_install_dir)? else {
+        debug!(
+            dir = %resolved_install_dir.display(),
+            "daily auto-update skipped: cross-process update lock is held"
+        );
+        return Ok(AutoUpdateTickOutcome::SkippedBusy);
+    };
+
+    // Clear any stale watchdog verdict file from an earlier update and record the pending marker
+    // in `installing` phase BEFORE touching the live binary (M6).
+    let verdict_path = auto_update_verdict_path(&cfg.state_db_path);
+    let _ = fs::remove_file(&verdict_path);
+    let health_timeout_secs = runtime.health_timeout.as_secs().clamp(5, 120);
+    let pre_pending = PendingAutoUpdate {
+        from_version: runtime.current_version.clone(),
+        target_tag: latest_tag.clone(),
+        installed_sha256: None,
+        created_at: now_utc.timestamp(),
+        health_timeout_secs: Some(health_timeout_secs),
+        verdict_path: Some(verdict_path.display().to_string()),
+        phase: Some("installing".to_string()),
+    };
+    db.set_kv(
+        AUTO_UPDATE_KV_PENDING.to_string(),
+        serde_json::to_string(&pre_pending).context("failed to serialize auto_update:pending")?,
+    )
+    .await?;
+
+    // 4. Download, SHA-256 verify, extract, codesign, verify `--version` + `check-config`,
+    //    back up `.tau.prev`, and atomically swap binary via existing `run_update_with_runtime_inner`.
+    let mut install_opts = UpdateOptions::default_with_config(opts.config_path.clone());
+    install_opts.repo = Some(repo.to_string());
+    install_opts.target = opts.target.clone();
+    install_opts.install_path = Some(resolved_install_path);
+    install_opts.no_restart = true;
+    install_opts.no_auto_detach = true;
+    install_opts.no_wait_jobs = true;
+
+    let install_out =
+        match run_update_with_runtime_inner(&install_opts, runtime, service, true).await {
+            Ok(o) => o,
+            Err(err) => {
+                let _ = db.delete_kv(AUTO_UPDATE_KV_PENDING.to_string()).await;
+                let msg = format!("{err:#}");
+                let pinned = is_verification_failure(&err);
+                db.set_kv(
+                    AUTO_UPDATE_KV_LAST_CHECKED_DATE.to_string(),
+                    slot.local_date,
+                )
+                .await?;
+                if pinned {
+                    warn!(
+                        tag = %latest_tag,
+                        repo,
+                        error = %msg,
+                        "daily auto-update failed integrity/verification; pinning last_failed_tag"
+                    );
+                    db.set_kv(
+                        AUTO_UPDATE_KV_LAST_FAILED_TAG.to_string(),
+                        latest_tag.clone(),
+                    )
+                    .await?;
+                    let target_disp = normalize_display_version(&latest_tag);
+                    let notice = format!(
+                        "⚠️ tau auto-update to {target_disp} failed verification and was skipped ({})",
+                        cfg.raw.hub.name
+                    );
+                    let _ = enqueue_auto_update_notice(cfg, db, runners, now_utc, notice).await?;
+                } else {
+                    warn!(
+                        tag = %latest_tag,
+                        repo,
+                        error = %msg,
+                        "daily auto-update hit transient install error; will retry next calendar day without pinning tag"
+                    );
+                }
+                return Ok(AutoUpdateTickOutcome::InstallFailed {
+                    tag: latest_tag,
+                    error: msg,
+                    pinned,
+                });
+            }
+        };
+
+    if install_out.status != UpdateStatus::Updated {
+        let _ = db.delete_kv(AUTO_UPDATE_KV_PENDING.to_string()).await;
+        db.set_kv(
+            AUTO_UPDATE_KV_LAST_CHECKED_DATE.to_string(),
+            slot.local_date,
+        )
+        .await?;
+        return Ok(AutoUpdateTickOutcome::UpToDate {
+            current_version: install_out.current_version,
+            latest_tag: install_out.target_version.unwrap_or(latest_tag),
+        });
+    }
+
+    let installed_tag = install_out
+        .target_version
+        .clone()
+        .unwrap_or_else(|| latest_tag.clone());
+    let from_disp = normalize_display_version(&install_out.current_version);
+    let target_disp = normalize_display_version(&installed_tag);
+
+    // 5. Persist date + `restarting` pending marker BEFORE scheduling the detached restart so the
+    //    restarted daemon waits for the watchdog's explicit verdict file.
+    let pending = PendingAutoUpdate {
+        from_version: install_out.current_version.clone(),
+        target_tag: installed_tag.clone(),
+        installed_sha256: install_out.installed_sha256.clone(),
+        created_at: now_utc.timestamp(),
+        health_timeout_secs: Some(health_timeout_secs),
+        verdict_path: Some(verdict_path.display().to_string()),
+        phase: Some("restarting".to_string()),
+    };
+    db.set_kv(
+        AUTO_UPDATE_KV_LAST_CHECKED_DATE.to_string(),
+        slot.local_date,
+    )
+    .await?;
+    db.set_kv(
+        AUTO_UPDATE_KV_PENDING.to_string(),
+        serde_json::to_string(&pending).context("failed to serialize auto_update:pending")?,
+    )
+    .await?;
+
+    let health_url = runtime
+        .health_url_override
+        .clone()
+        .or_else(|| resolve_local_health_url(cfg))
+        .filter(|u| validate_loopback_health_url(u).is_ok());
+
+    let restart_res = match (
+        install_out.install_path.as_ref(),
+        install_out.backup_path.as_ref(),
+        health_url,
+    ) {
+        (Some(install_path), Some(backup_path), Some(url)) if backup_path.exists() => {
+            let plan = DetachedRollbackPlan {
+                install_path: install_path.clone(),
+                backup_path: backup_path.clone(),
+                health_url: url,
+                health_timeout_secs,
+                verdict_path: Some(verdict_path.clone()),
+                strict_watchdog: true,
+            };
+            service.restart_detached_with_rollback(&plan).await
+        }
+        _ => service.restart(true).await,
+    };
+
+    if let Err(restart_err) = restart_res {
+        let err_msg = format!("{restart_err:#}");
+        warn!(
+            tag = %installed_tag,
+            error = %err_msg,
+            "daily auto-update failed to schedule detached restart; rolling back to .tau.prev"
+        );
+        let _ = db.delete_kv(AUTO_UPDATE_KV_PENDING.to_string()).await;
+        let _ = fs::remove_file(&verdict_path);
+        if let (Some(install_path), Some(backup_path)) = (
+            install_out.install_path.as_ref(),
+            install_out.backup_path.as_ref(),
+        ) {
+            if backup_path.exists() {
+                if let Err(rb_err) = atomic_restore_backup(backup_path, install_path) {
+                    warn!(error = %rb_err, "failed to restore .tau.prev backup after restart failure");
+                }
+            }
+        }
+        db.set_kv(
+            AUTO_UPDATE_KV_LAST_FAILED_TAG.to_string(),
+            installed_tag.clone(),
+        )
+        .await?;
+        let notice = format!(
+            "⚠️ tau auto-update to {target_disp} rolled back to {from_disp} ({})",
+            cfg.raw.hub.name
+        );
+        let _ = enqueue_auto_update_notice(cfg, db, runners, now_utc, notice).await?;
+        return Ok(AutoUpdateTickOutcome::RolledBack {
+            tag: installed_tag,
+            error: err_msg,
+        });
+    }
+
+    info!(
+        from = %from_disp,
+        to = %target_disp,
+        service = %service.describe(),
+        "daily auto-update installed and scheduled detached restart with rollback guard"
+    );
+    Ok(AutoUpdateTickOutcome::RestartScheduled {
+        from_version: from_disp,
+        target_tag: installed_tag,
+    })
+}
+
+/// Built-in daemon auto-update background task.
+///
+/// Always reconciles any `auto_update:pending` restart marker on startup (waiting cleanly for
+/// the detached watchdog verdict file without declaring premature victory), then exits when
+/// `hub.auto_update == false` or enters a shutdown-interruptible 60-second check loop when
+/// `hub.auto_update == true`.
+pub async fn run_auto_update_loop(
+    cfg: Arc<ResolvedConfig>,
+    db: Db,
+    runners: Arc<HashMap<String, Arc<ProfileRunner>>>,
+    jobs: Arc<JobManager>,
+    config_path: PathBuf,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let running_sha = tokio::task::spawn_blocking(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| sha256_file(&p).ok())
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let mut reconcile_pending = match reconcile_pending_auto_update(
+        &cfg,
+        &db,
+        Some(&runners),
+        env!("CARGO_PKG_VERSION"),
+        running_sha.as_deref(),
+        Utc::now(),
+    )
+    .await
+    {
+        Ok(AutoUpdateReconcileOutcome::Pending) => true,
+        Ok(_) => false,
+        Err(err) => {
+            warn!(error = %err, "failed to reconcile pending auto-update marker on startup");
+            false
+        }
+    };
+
+    // If auto_update was turned off right after an update, still wait briefly for any pending
+    // watchdog verdict to resolve before exiting the background task.
+    if !cfg.raw.hub.auto_update {
+        while reconcile_pending {
+            tokio::select! {
+                _ = shutdown_rx.changed() => return,
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            }
+            match reconcile_pending_auto_update(
+                &cfg,
+                &db,
+                Some(&runners),
+                env!("CARGO_PKG_VERSION"),
+                running_sha.as_deref(),
+                Utc::now(),
+            )
+            .await
+            {
+                Ok(AutoUpdateReconcileOutcome::Pending) => {}
+                Ok(_) => reconcile_pending = false,
+                Err(err) => {
+                    warn!(error = %err, "failed to reconcile pending auto-update marker");
+                    reconcile_pending = false;
+                }
+            }
+        }
+        return;
+    }
+
+    let target_min = auto_update_target_minute_of_day(
+        cfg.raw.hub.auto_update_hour,
+        &cfg.raw.hub.name,
+        cfg.raw.hub.auto_update_jitter_mins,
+    );
+    info!(
+        hub = %cfg.raw.hub.name,
+        target_time = %format_minute_of_day(target_min),
+        timezone = %cfg.raw.hub.timezone,
+        repo = ?cfg.raw.hub.update_repo,
+        "built-in daily auto-update enabled"
+    );
+
+    let service = OsServiceManager::resolve(None, cfg.raw.hub.service_name.as_deref());
+    let runtime = UpdateRuntime::default();
+    let tick_opts = AutoUpdateTickOptions::with_config(config_path);
+
+    loop {
+        let sleep_dur = if reconcile_pending {
+            Duration::from_secs(5)
+        } else {
+            AUTO_UPDATE_POLL_INTERVAL
+        };
+        tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            _ = tokio::time::sleep(sleep_dur) => {}
+        }
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        if reconcile_pending {
+            match reconcile_pending_auto_update(
+                &cfg,
+                &db,
+                Some(&runners),
+                env!("CARGO_PKG_VERSION"),
+                running_sha.as_deref(),
+                Utc::now(),
+            )
+            .await
+            {
+                Ok(AutoUpdateReconcileOutcome::Pending) => continue,
+                Ok(_) => reconcile_pending = false,
+                Err(err) => {
+                    warn!(error = %err, "failed to reconcile pending auto-update marker");
+                    reconcile_pending = false;
+                }
+            }
+        }
+
+        let jobs_ref = Arc::clone(&jobs);
+        let tick_res = tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            res = run_auto_update_tick_with(
+                &cfg,
+                &db,
+                Some(&runners),
+                &tick_opts,
+                &runtime,
+                &service,
+                &CHAT_UPDATE_LOCK,
+                Utc::now(),
+                || {
+                    let jm = Arc::clone(&jobs_ref);
+                    async move { Ok(jm.active_jobs_info().await) }
+                },
+            ) => res,
+        };
+
+        match tick_res {
+            Ok(AutoUpdateTickOutcome::RestartScheduled { .. }) => {
+                let _hold_guard = CHAT_UPDATE_LOCK.try_acquire();
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(AUTO_UPDATE_RESTART_LOCK_HOLD) => {}
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(error = %err, "daily auto-update tick failed");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2682,5 +4260,121 @@ mod tests {
         let msgs = notices.lock().unwrap();
         assert!(msgs.iter().any(|m| m.contains("Waiting for 1 active background job")));
         assert!(msgs.iter().any(|m| m.contains("Timed out") && m.contains("restarting anyway")));
+    }
+
+    #[test]
+    fn deterministic_auto_update_jitter_staggers_hubs_and_respects_bounds() {
+        assert_eq!(deterministic_auto_update_jitter_mins("mac-hub", 0), 0);
+        assert_eq!(deterministic_auto_update_jitter_mins("mac-hub", 1), 0);
+
+        let j1 = deterministic_auto_update_jitter_mins("mac-hub", 15);
+        let j2 = deterministic_auto_update_jitter_mins("mac-hub", 15);
+        assert_eq!(j1, j2, "jitter must be deterministic for the same hub_name");
+        assert!(j1 < 15);
+
+        // Fleet of hubs should not all collapse to the same minute
+        let mut distinct = std::collections::HashSet::new();
+        for name in [
+            "hub-alpha",
+            "hub-beta",
+            "hub-gamma",
+            "hub-delta",
+            "hub-epsilon",
+            "hub-zeta",
+            "hub-eta",
+            "hub-theta",
+        ] {
+            let off = deterministic_auto_update_jitter_mins(name, 15);
+            assert!(off < 15);
+            distinct.insert(off);
+        }
+        assert!(
+            distinct.len() >= 3,
+            "expected sibling hubs to stagger across jitter window, got {:?}",
+            distinct
+        );
+    }
+
+    #[test]
+    fn evaluate_auto_update_window_respects_timezone_jitter_and_dst() {
+        let hub = "fleet-hub-a";
+        let offset = deterministic_auto_update_jitter_mins(hub, 15);
+        let expected_target = 4 * 60 + offset as u32;
+        assert_eq!(
+            auto_update_target_minute_of_day(4, hub, 15),
+            expected_target
+        );
+
+        // 2026-12-18 in America/Chicago is CST (UTC-6).
+        // 1 minute before target -> not due
+        let before_min = expected_target - 1;
+        let before_utc = DateTime::parse_from_rfc3339(&format!(
+            "2026-12-18T{:02}:{:02}:00-06:00",
+            before_min / 60,
+            before_min % 60
+        ))
+        .unwrap()
+        .with_timezone(&Utc);
+        let slot_before = evaluate_auto_update_window("America/Chicago", 4, hub, 15, before_utc);
+        assert_eq!(slot_before.local_date, "2026-12-18");
+        assert!(!slot_before.in_window);
+
+        // Exactly at target minute -> due
+        let at_utc = DateTime::parse_from_rfc3339(&format!(
+            "2026-12-18T{:02}:{:02}:00-06:00",
+            expected_target / 60,
+            expected_target % 60
+        ))
+        .unwrap()
+        .with_timezone(&Utc);
+        let slot_at = evaluate_auto_update_window("America/Chicago", 4, hub, 15, at_utc);
+        assert_eq!(slot_at.local_date, "2026-12-18");
+        assert!(slot_at.in_window);
+
+        // Midday -> outside window (never surprises user mid-workday)
+        let midday_utc = DateTime::parse_from_rfc3339("2026-12-18T14:00:00-06:00")
+            .unwrap()
+            .with_timezone(&Utc);
+        let slot_midday = evaluate_auto_update_window("America/Chicago", 4, hub, 15, midday_utc);
+        assert!(!slot_midday.in_window);
+
+        // Spring Forward DST day in America/Chicago (2026-03-08 skips 02:00..02:59 -> 03:00 CDT):
+        // auto_update_hour=2 with jitter=0 still triggers at 03:00 CDT!
+        let spring_utc = DateTime::parse_from_rfc3339("2026-03-08T03:00:00-05:00")
+            .unwrap()
+            .with_timezone(&Utc);
+        let slot_dst = evaluate_auto_update_window("America/Chicago", 2, hub, 0, spring_utc);
+        assert_eq!(slot_dst.local_date, "2026-03-08");
+        assert!(slot_dst.in_window);
+
+        // Late hour clamping: hour=23 + large jitter never overflows past 23:55
+        assert!(auto_update_target_minute_of_day(23, hub, 120) <= 23 * 60 + 55);
+    }
+
+    #[test]
+    fn validate_loopback_health_url_allows_loopback_and_rejects_remote_or_malformed() {
+        assert!(validate_loopback_health_url("http://127.0.0.1:7780/health").is_ok());
+        assert!(validate_loopback_health_url("http://localhost:7780/health").is_ok());
+        assert!(validate_loopback_health_url("http://[::1]:7780/health").is_ok());
+        assert!(validate_loopback_health_url("https://127.0.0.1:8443/health").is_ok());
+
+        for bad in [
+            "",
+            "http://example.com/health",
+            "http://198.51.100.1:7780/health",
+            "file:///etc/passwd",
+            "http://127.0.0.1:7780/health\n;id",
+            "http://127.0.0.1:7780/health;id",
+        ] {
+            if bad.contains(";id") && !bad.contains('\n') {
+                // semicolon in URL path is valid URI syntax, still strictly loopback, no shell interp
+                assert!(validate_loopback_health_url(bad).is_ok());
+            } else {
+                assert!(
+                    validate_loopback_health_url(bad).is_err(),
+                    "expected validate_loopback_health_url({bad:?}) to fail"
+                );
+            }
+        }
     }
 }

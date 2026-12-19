@@ -13,6 +13,7 @@ import math
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import wave
 from pathlib import Path
@@ -28,11 +29,18 @@ from .clone_tts import (
     resolve_clone_python,
     resolve_clone_voice,
 )
+from .config import resolve_default_voice
 from .schema import DEFAULT_VOICE, ReplacementRule, SceneSpec, Storyboard
 from .themes import StylePresetSpec, get_style_preset
 
 VOICE = DEFAULT_VOICE
 SAMPLE_RATE = 48000
+# Clean lead-in pad before Scene 1 speech so Telegram/iOS AAC autoplay & Bluetooth wake
+# never clip word 1 (Scene 1 visuals still animate immediately from t = 0.00s).
+SCENE1_LEAD_IN_S = 0.28
+# Minimum pre-speech onset safety margin preserved by `trim_dead_air` before every scene's
+# first consonant so soft attacks ("s", "f", "h", "th") are never clipped.
+PRE_SPEECH_MARGIN_S = 0.055
 
 PACE_TO_EDGE_RATE = {
     "calm": "+4%",
@@ -156,9 +164,9 @@ def trim_dead_air(
     n = len(arr)
     out_words = [dict(w) for w in words]
 
-    # 1. Trim excess leading silence before first word (keep 20ms attack cushion)
+    # 1. Trim excess leading silence before first word (preserve >=50ms pre-speech onset safety margin)
     first_start = max(0.0, float(out_words[0]["start"]))
-    lead_cut_s = max(0.0, first_start - 0.025)
+    lead_cut_s = max(0.0, first_start - PRE_SPEECH_MARGIN_S)
     lead_cut_n = int(round(lead_cut_s * sr))
     if lead_cut_n > int(0.015 * sr) and lead_cut_n < n:
         # Verify the leading segment is actually silent before cutting
@@ -432,7 +440,7 @@ async def synth_scene_cached(
     pace: str,
     cache_dir: Path,
     offline_tts: bool = False,
-    voice: str = VOICE,
+    voice: str | None = None,
 ) -> dict[str, Any]:
     tts_text = scene.tts.strip()
     if not tts_text:
@@ -448,64 +456,68 @@ async def synth_scene_cached(
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     rate = PACE_TO_EDGE_RATE.get(pace, "+12%")
-    resolved_voice = (voice or VOICE).strip() or VOICE
+    resolved_voice = (voice or resolve_default_voice()).strip() or DEFAULT_VOICE
 
     # Optional portable zero-shot `clone:<voice>` backend (local Apple Silicon MLX)
     if not offline_tts and is_clone_voice(resolved_voice):
-        label, ref_wav, ref_text = resolve_clone_voice(resolved_voice)
-        ref_fp = compute_ref_fingerprint(ref_wav, ref_text)
-        clone_key = _cache_key("clone_tts", f"{label}:{ref_fp}", pace, tts_text)
-        wav_cl = cache_dir / f"{clone_key}.wav"
-        meta_cl = cache_dir / f"{clone_key}.json"
-        if wav_cl.exists() and meta_cl.exists():
-            meta = json.loads(meta_cl.read_text(encoding="utf-8"))
-            words = apply_replacements(meta["words"], scene.replacements)
+        try:
+            label, ref_wav, ref_text = resolve_clone_voice(resolved_voice)
+            ref_fp = compute_ref_fingerprint(ref_wav, ref_text)
+            clone_key = _cache_key("clone_tts", f"{label}:{ref_fp}", pace, tts_text)
+            wav_cl = cache_dir / f"{clone_key}.wav"
+            meta_cl = cache_dir / f"{clone_key}.json"
+            if wav_cl.exists() and meta_cl.exists():
+                meta = json.loads(meta_cl.read_text(encoding="utf-8"))
+                words = apply_replacements(meta["words"], scene.replacements)
+                return {
+                    "index": idx,
+                    "id": scene.id,
+                    "wav_path": str(wav_cl),
+                    "speech_dur": float(meta["speech_dur"]),
+                    "words": words,
+                    "engine": meta.get("engine", f"clone_tts:{label}"),
+                    "cache_hit": True,
+                }
+
+            raw_words, speech_dur, extra = await asyncio.to_thread(
+                _synth_clone_tts,
+                tts_text,
+                pace,
+                wav_cl,
+                resolved_voice,
+                ref_wav,
+                ref_text,
+            )
+            engine_tag = f"clone_tts:{label}"
+            sanitized_voice = f"clone:{label}"
+            meta_cl.write_text(
+                json.dumps({
+                    "engine": engine_tag,
+                    "voice": sanitized_voice,
+                    "voice_label": label,
+                    "ref_fingerprint": ref_fp,
+                    "pace": pace,
+                    "speech_dur": round(speech_dur, 4),
+                    "words": raw_words,
+                    "asr_text": extra.get("asr_text", ""),
+                    "similarity": extra.get("similarity"),
+                    "attempts": extra.get("attempts"),
+                }),
+                encoding="utf-8",
+            )
+            words = apply_replacements(raw_words, scene.replacements)
             return {
                 "index": idx,
                 "id": scene.id,
                 "wav_path": str(wav_cl),
-                "speech_dur": float(meta["speech_dur"]),
-                "words": words,
-                "engine": meta.get("engine", f"clone_tts:{label}"),
-                "cache_hit": True,
-            }
-
-        raw_words, speech_dur, extra = await asyncio.to_thread(
-            _synth_clone_tts,
-            tts_text,
-            pace,
-            wav_cl,
-            resolved_voice,
-            ref_wav,
-            ref_text,
-        )
-        engine_tag = f"clone_tts:{label}"
-        sanitized_voice = f"clone:{label}"
-        meta_cl.write_text(
-            json.dumps({
-                "engine": engine_tag,
-                "voice": sanitized_voice,
-                "voice_label": label,
-                "ref_fingerprint": ref_fp,
-                "pace": pace,
                 "speech_dur": round(speech_dur, 4),
-                "words": raw_words,
-                "asr_text": extra.get("asr_text", ""),
-                "similarity": extra.get("similarity"),
-                "attempts": extra.get("attempts"),
-            }),
-            encoding="utf-8",
-        )
-        words = apply_replacements(raw_words, scene.replacements)
-        return {
-            "index": idx,
-            "id": scene.id,
-            "wav_path": str(wav_cl),
-            "speech_dur": round(speech_dur, 4),
-            "words": words,
-            "engine": engine_tag,
-            "cache_hit": False,
-        }
+                "words": words,
+                "engine": engine_tag,
+                "cache_hit": False,
+            }
+        except (FileNotFoundError, RuntimeError, ValueError, OSError) as exc:
+            print(f"[audio] clone voice '{resolved_voice}' unavailable ({exc}); falling back to {DEFAULT_VOICE}", file=sys.stderr)
+            resolved_voice = DEFAULT_VOICE
 
     # Check primary edge-tts cache first unless offline_tts forced
     if not offline_tts:
@@ -607,8 +619,49 @@ def synth_ambient_bed(
     gain_scale = preset.music_gain_scale if preset else 1.0
     upbeat = bool(preset and preset.upbeat_bed)
     abrupt = bool(preset and preset.abrupt_end)
+    music_style = preset.music_style if preset else "default"
 
-    if upbeat:
+    if music_style == "forged_warm":
+        # Rich warm analog dark-synth fifths/ninths (C2, G2, D3, G3, B3, D4, F#4 shimmer)
+        freqs = [65.41, 98.00, 146.83, 196.00, 246.94, 293.66, 369.99]
+        amps = [0.24, 0.18, 0.14, 0.10, 0.075, 0.055, 0.028]
+        gain = 0.088 * gain_scale
+    elif music_style == "cyber_pulse":
+        # Crisp clean midnight-navy schematic synth bed (E2, B2, F#3, B3, E4, G#4)
+        freqs = [82.41, 123.47, 185.00, 246.94, 329.63, 415.30]
+        amps = [0.21, 0.16, 0.13, 0.095, 0.065, 0.036]
+        gain = 0.078 * gain_scale
+    elif music_style == "neon_bass":
+        # High-energy pitch-obsidian bass foundation (F1, C2, F2, C3, G3, A#3)
+        freqs = [55.00, 82.41, 110.00, 164.81, 220.00, 329.63]
+        amps = [0.24, 0.18, 0.14, 0.09, 0.065, 0.042]
+        gain = 0.090 * gain_scale
+    elif music_style == "noir_pad":
+        # Moody prestigious cinematic cello/pad drone (A1, E2, A2, C3, E3, B3, G4)
+        freqs = [55.00, 82.41, 110.00, 130.81, 164.81, 246.94, 392.00]
+        amps = [0.24, 0.19, 0.15, 0.11, 0.09, 0.055, 0.025]
+        gain = 0.082 * gain_scale
+    elif music_style == "beast_upbeat":
+        # Bright high-energy creator pop major-chord foundation (F2, C3, F3, A3, C4, E4)
+        freqs = [87.31, 130.81, 174.61, 220.00, 261.63, 329.63]
+        amps = [0.18, 0.15, 0.12, 0.09, 0.075, 0.045]
+        gain = 0.092 * gain_scale
+    elif music_style == "cozy_lofi":
+        # Warm sunlit Rhodes electric-piano bed (synthesized via chord progression below)
+        freqs = [130.81, 196.00, 246.94]
+        amps = [0.09, 0.06, 0.04]
+        gain = 0.088 * gain_scale
+    elif music_style == "swiss_editorial":
+        # Minimal clean editorial harmonic pulse (C2, G2, D3, G3)
+        freqs = [65.41, 98.00, 146.83, 196.00]
+        amps = [0.16, 0.12, 0.08, 0.05]
+        gain = 0.084 * gain_scale
+    elif music_style == "retro_8bit":
+        # Warm retro chiptune foundation (A1, E2, A2) paired with square arpeggio below
+        freqs = [55.00, 82.41, 110.00]
+        amps = [0.14, 0.10, 0.08]
+        gain = 0.086 * gain_scale
+    elif upbeat:
         # Warm, uplifting major-9th celebration chord bed for victory_wipe
         freqs = [130.81, 196.00, 246.94, 293.66, 329.63, 392.00]
         amps = [0.20, 0.17, 0.14, 0.11, 0.09, 0.06]
@@ -626,14 +679,175 @@ def synth_ambient_bed(
 
     left = np.zeros(n_samples, dtype=np.float64)
     right = np.zeros(n_samples, dtype=np.float64)
+    lfo_speed = 0.08 if music_style == "noir_pad" else 0.14
     for i, (f, a) in enumerate(zip(freqs, amps)):
         detune = 0.0025 * (1 if i % 2 == 0 else -1)
-        lfo = 0.72 + 0.28 * np.sin(2 * np.pi * (0.14 + 0.03 * i) * t + i * 1.1)
+        lfo = 0.72 + 0.28 * np.sin(2 * np.pi * (lfo_speed + 0.025 * i) * t + i * 1.1)
         left += a * lfo * np.sin(2 * np.pi * f * (1.0 + detune) * t + i * 0.7)
         right += a * lfo * np.sin(2 * np.pi * f * (1.0 - detune) * t + i * 0.9)
 
-    # Signature soft rhythmic sub-pulse for dark_glass (105 BPM) & upbeat victory_wipe (112 BPM)
-    if theme_name != "warm_paper" or upbeat:
+    # Style-tailored subtle rhythmic motion (noir_pad stays silky & percussion-free)
+    if music_style == "neon_bass":
+        # Driving subtle 118 BPM punchy bass pulse + syncopated octave pluck
+        quarter_s = 60.0 / 118.0
+        beat_env = np.exp(-((t % quarter_s) * 9.5)) * 0.19
+        sub_bass = beat_env * np.sin(2 * np.pi * 55.0 * t)
+        eighth_env = np.exp(-(((t + quarter_s * 0.5) % quarter_s) * 14.0)) * 0.095
+        oct_pluck = eighth_env * np.sin(2 * np.pi * 110.0 * t)
+        air_env = np.exp(-(((t + quarter_s * 0.25) % (quarter_s * 0.5)) * 22.0)) * 0.024
+        left += sub_bass + oct_pluck + air_env * np.sin(2 * np.pi * 659.25 * t)
+        right += sub_bass + oct_pluck + air_env * np.sin(2 * np.pi * 661.5 * t)
+    elif music_style == "forged_warm":
+        # Velvety 98 BPM warm dark-synth sub pulse + warm metallic shimmer
+        quarter_s = 60.0 / 98.0
+        beat_env = np.exp(-((t % quarter_s) * 6.8)) * 0.14
+        sub_kick = beat_env * np.sin(2 * np.pi * 65.41 * t)
+        off_env = np.exp(-(((t + quarter_s * 0.5) % quarter_s) * 13.0)) * 0.028
+        left += sub_kick + off_env * np.sin(2 * np.pi * 392.00 * t)
+        right += sub_kick + off_env * np.sin(2 * np.pi * 393.5 * t)
+    elif music_style == "cyber_pulse":
+        # Clean 110 BPM technical precision pulse + delicate stereo clock harmonic
+        quarter_s = 60.0 / 110.0
+        beat_env = np.exp(-((t % quarter_s) * 11.0)) * 0.10
+        sub_kick = beat_env * np.sin(2 * np.pi * 82.41 * t)
+        tick_env = np.exp(-(((t + quarter_s * 0.5) % (quarter_s * 0.5)) * 32.0)) * 0.022
+        left += sub_kick + tick_env * np.sin(2 * np.pi * 987.77 * t)
+        right += sub_kick + tick_env * np.sin(2 * np.pi * 1318.5 * t)
+    elif music_style == "noir_pad":
+        # Slow organic cinematic breath swell (zero harsh kick)
+        swell = 0.045 * (0.5 + 0.5 * np.sin(2 * np.pi * 0.11 * t))
+        left += swell * np.sin(2 * np.pi * 110.0 * t)
+        right += swell * np.sin(2 * np.pi * 110.35 * t)
+    elif music_style == "beast_upbeat":
+        # High-energy 126 BPM upbeat creator bass + snappy handclap on beats 2 & 4 + bright synth bounce
+        rng_m = np.random.default_rng(101)
+        q_s = 60.0 / 126.0
+        beat_pos = t % q_s
+        # Punchy 4-on-the-floor kick with fast pitch drop
+        kick_env = np.exp(-beat_pos * 18.0) * 0.28
+        kick_phase = 2 * np.pi * (58.0 * beat_pos + 75.0 * (1.0 - np.exp(-beat_pos * 34.0)) / 34.0)
+        kick = kick_env * np.sin(kick_phase)
+        # Bouncy off-beat octave creator bassline (cycles F2 -> G2 -> A2 -> C3 per bar)
+        bar_idx = (np.floor(t / (q_s * 2.0)).astype(np.int64)) % 4
+        bass_notes = np.array([87.31, 98.00, 110.00, 130.81])[bar_idx]
+        off_pos = (t + q_s * 0.5) % q_s
+        bass_env = np.exp(-off_pos * 11.5) * 0.17
+        bass = bass_env * np.sin(2 * np.pi * bass_notes * t)
+        # Crisp stereo handclap on beats 2 & 4
+        clap_pos = (t - q_s) % (q_s * 2.0)
+        clap_env = (
+            np.exp(-clap_pos * 28.0)
+            + 0.55 * np.exp(-np.maximum(0.0, clap_pos - 0.011) * 32.0) * (clap_pos >= 0.011)
+        ) * 0.11
+        noise = rng_m.normal(0.0, 1.0, n_samples)
+        # Band-shaping noise for bright creator clap
+        clap_noise = np.convolve(noise, np.array([0.25, -0.5, 0.5, -0.25]), mode="same")
+        clap_l = clap_env * clap_noise
+        clap_r = clap_env * np.roll(clap_noise, 18)
+        # Bright sunlit upbeat major synth pluck on 8th notes
+        pluck_env = np.exp(-((t % (q_s * 0.5)) * 18.0)) * 0.055
+        pluck_f = np.array([523.25, 659.25, 783.99, 659.25])[(np.floor(t / (q_s * 0.5)).astype(np.int64)) % 4]
+        left += kick + bass + clap_l + pluck_env * np.sin(2 * np.pi * pluck_f * t)
+        right += kick + bass + clap_r + pluck_env * np.sin(2 * np.pi * (pluck_f * 1.003) * t)
+    elif music_style == "cozy_lofi":
+        # Genuine warm lo-fi Rhodes electric-piano 4-chord progression (Fmaj9 -> Em7 -> Dm9 -> Cmaj9) at 76 BPM
+        rng_m = np.random.default_rng(202)
+        bar_s = (60.0 / 76.0) * 2.0  # 2 beats per warm chord strike (~1.58s)
+        chords = (
+            (174.61, 220.00, 261.63, 329.63, 392.00),  # Fmaj9
+            (164.81, 196.00, 246.94, 293.66, 369.99),  # Em9
+            (146.83, 174.61, 220.00, 261.63, 329.63),  # Dm9
+            (130.81, 164.81, 196.00, 246.94, 293.66),  # Cmaj9
+        )
+        rhodes_l = np.zeros(n_samples, dtype=np.float64)
+        rhodes_r = np.zeros(n_samples, dtype=np.float64)
+        n_bars = int(math.ceil(total_dur / bar_s)) + 1
+        for bi in range(n_bars):
+            c_start = bi * bar_s
+            s0 = int(c_start * sr)
+            if s0 >= n_samples:
+                break
+            dur_n = min(n_samples - s0, int((bar_s + 0.55) * sr))
+            lt = np.arange(dur_n, dtype=np.float64) / sr
+            chord = chords[bi % len(chords)]
+            for ni, freq in enumerate(chord):
+                # Gentle strummed Rhodes electric-piano voicing (14ms soft roll)
+                delay = ni * 0.014
+                d_lt = np.maximum(0.0, lt - delay)
+                gate = (lt >= delay).astype(np.float64)
+                atk = np.minimum(1.0, d_lt / 0.018)
+                body = np.exp(-d_lt * 1.65)
+                tine = np.exp(-d_lt * 11.5) * 0.24
+                w_sig = gate * atk * (
+                    body * np.sin(2 * np.pi * freq * d_lt)
+                    + tine * np.sin(2 * np.pi * (freq * 2.0) * d_lt)
+                    + body * 0.09 * np.sin(2 * np.pi * (freq * 3.0) * d_lt)
+                ) * (0.14 if ni == 0 else 0.105)
+                pan = 0.88 + 0.24 * (ni / max(1, len(chord) - 1))
+                rhodes_l[s0: s0 + dur_n] += w_sig * pan
+                rhodes_r[s0: s0 + dur_n] += w_sig * (2.0 - pan)
+        # Warm stereo Rhodes auto-pan tremolo + soft warm vinyl crackle/hiss whisper + gentle felt beat
+        trem_l = 0.86 + 0.14 * np.sin(2 * np.pi * 2.4 * t)
+        trem_r = 0.86 + 0.14 * np.cos(2 * np.pi * 2.4 * t)
+        q_s = 60.0 / 76.0
+        felt_kick = np.exp(-((t % q_s) * 14.0)) * 0.075 * np.sin(2 * np.pi * 62.0 * t)
+        vinyl = np.convolve(rng_m.normal(0.0, 1.0, n_samples), np.ones(16) / 16.0, mode="same") * 0.011
+        left += rhodes_l * trem_l + felt_kick + vinyl
+        right += rhodes_r * trem_r + felt_kick + np.roll(vinyl, 11)
+    elif music_style == "swiss_editorial":
+        # Clean minimalist 112 BPM Swiss editorial percussion (dry woodblock, rimclick, crisp shaker, muted sub)
+        rng_m = np.random.default_rng(303)
+        q_s = 60.0 / 112.0
+        eighth_s = q_s * 0.5
+        # Tight muted sub-bass fifths on beats 1 & 3
+        sub_env = np.exp(-((t % q_s) * 14.5)) * 0.17
+        sub_f = np.where((np.floor(t / (q_s * 2.0)).astype(np.int64) % 2) == 0, 65.41, 98.00)
+        sub = sub_env * np.sin(2 * np.pi * sub_f * t)
+        # Dry editorial woodblock / rimclick on syncopated 8th grid
+        step_idx = (np.floor(t / eighth_s).astype(np.int64)) % 8
+        step_pos = t % eighth_s
+        wood_gate = np.isin(step_idx, [0, 3, 6]).astype(np.float64)
+        wood_f = np.where(step_idx == 3, 1046.5, 783.99)
+        wood = wood_gate * np.exp(-step_pos * 46.0) * 0.105 * np.sin(2 * np.pi * wood_f * step_pos)
+        # Crisp dry high-hat / editorial tick on off-beat 8ths
+        hat_gate = np.isin(step_idx, [1, 2, 5, 7]).astype(np.float64)
+        hi_noise = np.diff(rng_m.normal(0.0, 1.0, n_samples + 1))
+        hat = hat_gate * np.exp(-step_pos * 65.0) * 0.042 * hi_noise
+        left += sub + wood * 0.92 + hat * 1.08
+        right += sub + wood * 1.08 + hat * 0.92
+    elif music_style == "retro_8bit":
+        # Authentic retro 8-bit chiptune / terminal arpeggio & triangle bass at 116 BPM
+        rng_m = np.random.default_rng(404)
+        q_s = 60.0 / 116.0
+        sixteenth_s = q_s * 0.25
+        # Soft-clipped 8-bit pulse wave arpeggio cycling through Am7 -> Fmaj7 -> G6 -> Em7
+        arp_table = np.array([
+            220.00, 261.63, 329.63, 392.00,  # Am7
+            174.61, 220.00, 261.63, 329.63,  # Fmaj7
+            196.00, 246.94, 293.66, 392.00,  # G6
+            164.81, 196.00, 246.94, 329.63,  # Em7
+        ])
+        arp_step = (np.floor(t / sixteenth_s).astype(np.int64)) % len(arp_table)
+        arp_pos = t % sixteenth_s
+        arp_f = arp_table[arp_step]
+        arp_env = np.exp(-arp_pos * 18.0) * 0.115
+        # Band-limited 8-bit square wave (1st + 3rd + 5th harmonics so it sounds crisp & musical, not harsh)
+        arp_sq = (
+            np.sin(2 * np.pi * arp_f * t)
+            + 0.30 * np.sin(2 * np.pi * arp_f * 3.0 * t)
+            + 0.14 * np.sin(2 * np.pi * arp_f * 5.0 * t)
+        )
+        # Warm 8-bit triangle bassline on 8th notes
+        bass_table = np.array([110.00, 87.31, 98.00, 82.41])
+        bass_f = bass_table[(np.floor(t / q_s).astype(np.int64)) % 4]
+        bass_env = np.exp(-((t % (q_s * 0.5)) * 10.0)) * 0.18
+        bass_tri = (2.0 / np.pi) * np.arcsin(np.sin(2 * np.pi * bass_f * t))
+        # Subtle 8-bit noise hi-hat tick
+        tick_env = np.exp(-((t % (q_s * 0.5)) * 55.0)) * 0.024
+        noise_8 = np.sign(rng_m.normal(0.0, 1.0, n_samples))
+        left += arp_env * arp_sq * 0.94 + bass_env * bass_tri + tick_env * noise_8 * 0.85
+        right += arp_env * arp_sq * 1.06 + bass_env * bass_tri + tick_env * np.roll(noise_8, 9) * 1.15
+    elif theme_name != "warm_paper" or upbeat:
         quarter_s = 0.5357 if upbeat else 0.5714
         beat_env = np.exp(-((t % quarter_s) * 7.5)) * (0.11 if upbeat else 0.13)
         sub_freq = 72.0 if upbeat else 64.0
@@ -711,6 +925,74 @@ def synth_tactile_sfx(
             sig = 0.042 * env * (np.sin(2 * np.pi * f0 * lt) + 0.35 * np.sin(2 * np.pi * f0 * 1.9 * lt))
             left[s0: s0 + dur_s] += sig
             right[s0: s0 + dur_s] += sig
+        elif style == "forged":
+            # Warm forged-bronze resonance chime + velvety low-pass stereo sweep
+            dur_s = int(0.28 * sr)
+            if s0 + dur_s >= n_samples:
+                continue
+            lt = np.arange(dur_s, dtype=np.float64) / sr
+            bell_env = np.exp(-lt * 11.5) * np.minimum(1.0, lt / 0.010)
+            bell = 0.048 * bell_env * (
+                np.sin(2 * np.pi * 293.66 * lt)
+                + 0.45 * np.sin(2 * np.pi * 440.0 * lt)
+                + 0.25 * np.sin(2 * np.pi * 587.33 * lt)
+            )
+            noise = rng.normal(0.0, 1.0, dur_s)
+            soft_noise = np.convolve(noise, np.ones(64) / 64.0, mode="same")
+            whoosh_env = np.sin(np.pi * lt / 0.28) ** 2
+            whoosh = 0.036 * whoosh_env * soft_noise
+            left[s0: s0 + dur_s] += bell * 0.94 + whoosh * 0.9
+            right[s0: s0 + dur_s] += bell * 1.06 + whoosh * 1.1
+        elif style == "beast":
+            # Punchy high-energy creator pop-whoosh + crisp handclap accent
+            dur_s = int(0.22 * sr)
+            if s0 + dur_s >= n_samples:
+                continue
+            lt = np.arange(dur_s, dtype=np.float64) / sr
+            pop_env = np.exp(-lt * 18.0) * np.minimum(1.0, lt / 0.006)
+            pop_f = 280.0 + 780.0 * lt
+            pop_sig = 0.064 * pop_env * np.sin(2 * np.pi * pop_f * lt)
+            clap_env = np.exp(-lt * 32.0)
+            clap_n = np.convolve(rng.normal(0.0, 1.0, dur_s), np.array([0.3, -0.6, 0.3]), mode="same")
+            left[s0: s0 + dur_s] += pop_sig + 0.046 * clap_env * clap_n
+            right[s0: s0 + dur_s] += pop_sig + 0.046 * clap_env * np.roll(clap_n, 14)
+        elif style == "cozy":
+            # Soft warm wooden marimba / Rhodes felt chord chime
+            dur_s = int(0.32 * sr)
+            if s0 + dur_s >= n_samples:
+                continue
+            lt = np.arange(dur_s, dtype=np.float64) / sr
+            env = np.exp(-lt * 9.5) * np.minimum(1.0, lt / 0.012)
+            sig = 0.044 * env * (
+                np.sin(2 * np.pi * 349.23 * lt)
+                + 0.45 * np.sin(2 * np.pi * 523.25 * lt)
+                + 0.22 * np.sin(2 * np.pi * 659.25 * lt)
+            )
+            left[s0: s0 + dur_s] += sig * 0.94
+            right[s0: s0 + dur_s] += sig * 1.06
+        elif style == "swiss":
+            # Crisp dry editorial rimclick / graphic poster snap
+            dur_s = int(0.065 * sr)
+            if s0 + dur_s >= n_samples:
+                continue
+            lt = np.arange(dur_s, dtype=np.float64) / sr
+            env = np.exp(-lt * 68.0) * np.minimum(1.0, lt / 0.002)
+            rim = 0.056 * env * (np.sin(2 * np.pi * 980.0 * lt) + 0.45 * np.sin(2 * np.pi * 1680.0 * lt))
+            snap_n = np.diff(rng.normal(0.0, 1.0, dur_s + 1)) * np.exp(-lt * 95.0) * 0.032
+            left[s0: s0 + dur_s] += rim + snap_n
+            right[s0: s0 + dur_s] += rim + snap_n
+        elif style == "retro_8bit":
+            # Retro 8-bit two-note terminal synth blip (A5 -> E6)
+            dur_s = int(0.14 * sr)
+            if s0 + dur_s >= n_samples:
+                continue
+            lt = np.arange(dur_s, dtype=np.float64) / sr
+            f_seq = np.where(lt < 0.055, 880.0, 1318.51)
+            env = np.exp(-lt * 22.0) * np.minimum(1.0, lt / 0.003)
+            sq = np.sin(2 * np.pi * f_seq * lt) + 0.30 * np.sin(2 * np.pi * f_seq * 3.0 * lt)
+            sig = 0.048 * env * sq
+            left[s0: s0 + dur_s] += sig
+            right[s0: s0 + dur_s] += sig
         elif style == "chime":
             dur_s = int(0.24 * sr)
             if s0 + dur_s >= n_samples:
@@ -736,25 +1018,42 @@ def synth_tactile_sfx(
             left[s0: s0 + dur_s] += whoosh * 0.9 + glint
             right[s0: s0 + dur_s] += whoosh * 1.1 + glint * 0.95
 
-    # Delicate ascending crystalline reveal chimes synchronized to card & tile entrances
+    # Ascending card & tile reveal cues tailored to world SFX style
     if reveal_times:
-        scale_notes = (587.33, 659.25, 783.99, 880.00)  # D5, E5, G5, A5 (clean minor-9th harmony)
+        if style == "retro_8bit":
+            scale_notes = (523.25, 659.25, 783.99, 1046.50)  # 8-bit C5, E5, G5, C6
+        elif style == "cozy":
+            scale_notes = (349.23, 440.00, 523.25, 659.25)   # Warm Fmaj7 marimba tones
+        elif style == "swiss":
+            scale_notes = (659.25, 783.99, 987.77, 1174.66)  # Crisp dry woodblock ticks
+        else:
+            scale_notes = (587.33, 659.25, 783.99, 880.00)   # D5, E5, G5, A5 (clean minor-9th harmony)
         for ts, card_idx in reveal_times:
             if ts < 0.08:
                 continue
             if duck_after is not None and ts >= duck_after - 0.08:
                 continue
             s0 = int(ts * sr)
-            dur_s = int(0.14 * sr)
+            dur_s = int((0.06 if style == "swiss" else (0.10 if style == "retro_8bit" else 0.14)) * sr)
             if s0 < 0 or s0 + dur_s >= n_samples:
                 continue
             lt = np.arange(dur_s, dtype=np.float64) / sr
             base_f = scale_notes[card_idx % len(scale_notes)]
-            c_env = np.exp(-lt * 24.0) * np.minimum(1.0, lt / 0.006)
-            chime = 0.026 * c_env * (
-                np.sin(2 * np.pi * base_f * lt)
-                + 0.30 * np.sin(2 * np.pi * (base_f * 2.0) * lt)
-            )
+            if style == "retro_8bit":
+                c_env = np.exp(-lt * 32.0) * np.minimum(1.0, lt / 0.002)
+                chime = 0.032 * c_env * (np.sin(2 * np.pi * base_f * lt) + 0.30 * np.sin(2 * np.pi * (base_f * 3.0) * lt))
+            elif style == "swiss":
+                c_env = np.exp(-lt * 72.0) * np.minimum(1.0, lt / 0.002)
+                chime = 0.034 * c_env * np.sin(2 * np.pi * base_f * lt)
+            elif style == "beast":
+                c_env = np.exp(-lt * 20.0) * np.minimum(1.0, lt / 0.004)
+                chime = 0.034 * c_env * np.sin(2 * np.pi * (base_f * (1.0 + 0.35 * lt)) * lt)
+            else:
+                c_env = np.exp(-lt * 24.0) * np.minimum(1.0, lt / 0.006)
+                chime = 0.026 * c_env * (
+                    np.sin(2 * np.pi * base_f * lt)
+                    + 0.30 * np.sin(2 * np.pi * (base_f * 2.0) * lt)
+                )
             pan = 0.92 if (card_idx % 2 == 0) else 1.08
             left[s0: s0 + dur_s] += chime * pan
             right[s0: s0 + dur_s] += chime * (2.0 - pan)
@@ -798,72 +1097,80 @@ async def build_master_audio(
     """Synthesize all scenes concurrently, trim dead air, master to -14 LUFS, and return timeline dict."""
     work_dir.mkdir(parents=True, exist_ok=True)
     pace = sb.style.pace
-    voice = sb.style.voice or VOICE
+    voice = sb.style.voice or resolve_default_voice()
     preset = get_style_preset(sb.style_preset)
 
     reported_voice = voice
+    scene_results: list[dict[str, Any]] | None = None
     if not offline_tts and is_clone_voice(voice):
-        # Pre-warm any uncached clone scenes in ONE MLX helper process so models load only once
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        label, ref_wav, ref_text = resolve_clone_voice(voice)
-        reported_voice = f"clone:{label}"
-        ref_fp = compute_ref_fingerprint(ref_wav, ref_text)
-        pending: list[tuple[SceneSpec, Path, Path, str]] = []
-        seen_keys: set[str] = set()
-        for sc in sb.scenes:
-            tts_text = sc.tts.strip()
-            if not tts_text:
-                continue
-            ck = _cache_key("clone_tts", f"{label}:{ref_fp}", pace, tts_text)
-            wav_cl = cache_dir / f"{ck}.wav"
-            meta_cl = cache_dir / f"{ck}.json"
-            if wav_cl.exists() and meta_cl.exists():
-                continue
-            if ck not in seen_keys:
-                seen_keys.add(ck)
-                pending.append((sc, wav_cl, meta_cl, tts_text))
+        try:
+            # Pre-warm any uncached clone scenes in ONE MLX helper process so models load only once
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            label, ref_wav, ref_text = resolve_clone_voice(voice)
+            reported_voice = f"clone:{label}"
+            ref_fp = compute_ref_fingerprint(ref_wav, ref_text)
+            pending: list[tuple[SceneSpec, Path, Path, str]] = []
+            seen_keys: set[str] = set()
+            for sc in sb.scenes:
+                tts_text = sc.tts.strip()
+                if not tts_text:
+                    continue
+                ck = _cache_key("clone_tts", f"{label}:{ref_fp}", pace, tts_text)
+                wav_cl = cache_dir / f"{ck}.wav"
+                meta_cl = cache_dir / f"{ck}.json"
+                if wav_cl.exists() and meta_cl.exists():
+                    continue
+                if ck not in seen_keys:
+                    seen_keys.add(ck)
+                    pending.append((sc, wav_cl, meta_cl, tts_text))
 
-        if pending:
-            batch_items = [
-                {"id": sc.id, "text": txt, "out_wav": str(wav_cl)}
-                for sc, wav_cl, _meta_cl, txt in pending
-            ]
-            batch_results = await asyncio.to_thread(
-                _run_clone_tts_batch,
-                ref_wav,
-                ref_text,
-                batch_items,
-                SAMPLE_RATE,
-                MAX_WHISPER_RETRIES,
-            )
-            engine_tag = f"clone_tts:{label}"
-            for (_sc, _wav_cl, meta_cl, _txt), item in zip(pending, batch_results):
-                meta_cl.write_text(
-                    json.dumps({
-                        "engine": engine_tag,
-                        "voice": reported_voice,
-                        "voice_label": label,
-                        "ref_fingerprint": ref_fp,
-                        "pace": pace,
-                        "speech_dur": round(float(item["speech_dur"]), 4),
-                        "words": list(item["words"]),
-                        "asr_text": item.get("asr_text", ""),
-                        "similarity": item.get("similarity"),
-                        "attempts": item.get("attempts"),
-                    }),
-                    encoding="utf-8",
+            if pending:
+                batch_items = [
+                    {"id": sc.id, "text": txt, "out_wav": str(wav_cl)}
+                    for sc, wav_cl, _meta_cl, txt in pending
+                ]
+                batch_results = await asyncio.to_thread(
+                    _run_clone_tts_batch,
+                    ref_wav,
+                    ref_text,
+                    batch_items,
+                    SAMPLE_RATE,
+                    MAX_WHISPER_RETRIES,
                 )
+                engine_tag = f"clone_tts:{label}"
+                for (_sc, _wav_cl, meta_cl, _txt), item in zip(pending, batch_results):
+                    meta_cl.write_text(
+                        json.dumps({
+                            "engine": engine_tag,
+                            "voice": reported_voice,
+                            "voice_label": label,
+                            "ref_fingerprint": ref_fp,
+                            "pace": pace,
+                            "speech_dur": round(float(item["speech_dur"]), 4),
+                            "words": list(item["words"]),
+                            "asr_text": item.get("asr_text", ""),
+                            "similarity": item.get("similarity"),
+                            "attempts": item.get("attempts"),
+                        }),
+                        encoding="utf-8",
+                    )
 
-        # All voiced scenes are now populated in the SHA-256 cache; resolve them cleanly
-        scene_results = []
-        for i, sc in enumerate(sb.scenes, start=1):
-            res = await synth_scene_cached(i, sc, pace, cache_dir, offline_tts=False, voice=voice)
-            if sc.tts.strip():
-                ck = _cache_key("clone_tts", f"{label}:{ref_fp}", pace, sc.tts.strip())
-                if ck in seen_keys:
-                    res["cache_hit"] = False
-            scene_results.append(res)
-    else:
+            # All voiced scenes are now populated in the SHA-256 cache; resolve them cleanly
+            scene_results = []
+            for i, sc in enumerate(sb.scenes, start=1):
+                res = await synth_scene_cached(i, sc, pace, cache_dir, offline_tts=False, voice=voice)
+                if sc.tts.strip():
+                    ck = _cache_key("clone_tts", f"{label}:{ref_fp}", pace, sc.tts.strip())
+                    if ck in seen_keys:
+                        res["cache_hit"] = False
+                scene_results.append(res)
+        except (FileNotFoundError, RuntimeError, ValueError, OSError) as exc:
+            print(f"[audio] clone voice '{voice}' unavailable ({exc}); falling back to {DEFAULT_VOICE}", file=sys.stderr)
+            voice = DEFAULT_VOICE
+            reported_voice = DEFAULT_VOICE
+            scene_results = None
+
+    if scene_results is None:
         scene_results = await asyncio.gather(
             *(
                 synth_scene_cached(i, sc, pace, cache_dir, offline_tts=offline_tts, voice=voice)
@@ -898,9 +1205,10 @@ async def build_master_audio(
         pad_before = sc.pad_before
         pad_after = sc.pad_after
 
-        # Tighten default inter-scene dead air while preserving explicit custom padding
-        if idx == 0 and abs(pad_before - 0.14) < 1e-6:
-            pad_before = 0.06  # Frame-1 immediate speech!
+        # Prepend clean 280ms lead-in before Scene 1 speech (prevents Telegram/iOS first-word clip
+        # while keeping visuals live at t=0.00s) and tighten inter-scene dead air on later scenes.
+        if idx == 0:
+            pad_before = max(pad_before, SCENE1_LEAD_IN_S)
         elif idx > 0 and abs(pad_before - 0.14) < 1e-6:
             pad_before = 0.09
         if idx < n_scenes - 1 and abs(pad_after - 0.24) < 1e-6:

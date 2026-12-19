@@ -874,6 +874,9 @@ Single Space Provider Weekly Limit Remaining 100% 2026-12-24 00:00 UTC\n";
                 update_source: None,
                 service_name: None,
                 codesign_identity: None,
+                auto_update: false,
+                auto_update_hour: 4,
+                auto_update_jitter_mins: 15,
             },
             security: SecurityConfig {
                 allowed_telegram_user_ids: vec![10001],
@@ -925,6 +928,9 @@ Single Space Provider Weekly Limit Remaining 100% 2026-12-24 00:00 UTC\n";
                 update_source: None,
                 service_name: None,
                 codesign_identity: None,
+                auto_update: false,
+                auto_update_hour: 4,
+                auto_update_jitter_mins: 15,
             },
             security: SecurityConfig {
                 allowed_telegram_user_ids: vec![10001],

@@ -2716,12 +2716,45 @@ pub fn quiet_hours_defer_until(
     Some(now_utc.timestamp() + secs_until_end.max(60))
 }
 
+fn clean_no_reply_token(token: &str) -> &str {
+    token.trim().trim_matches(|c: char| {
+        matches!(
+            c,
+            '`' | '*' | '_' | '"' | '\'' | '.' | ',' | '!' | ';' | ':' | '(' | ')' | '>' | '-'
+        )
+    })
+}
+
+fn is_no_reply_sentinel_word(word: &str) -> bool {
+    word.eq_ignore_ascii_case("NO_REPLY")
+        || word.eq_ignore_ascii_case("SKIP_NOTIFY")
+        || word.eq_ignore_ascii_case("HEARTBEAT_OK")
+}
+
+/// Returns `true` when `text` is empty/whitespace or consists exclusively of one or more
+/// `NO_REPLY` / `SKIP_NOTIFY` / `HEARTBEAT_OK` sentinels (including repeated multi-chunk lines
+/// such as `"NO_REPLY\n\n\nNO_REPLY\n"`, punctuation/parentheses like `"(NO_REPLY)"` / `"NO_REPLY!"`,
+/// list/quote prefixes like `"- NO_REPLY"` / `"> NO_REPLY"`, or markdown code fences).
+/// Returns `false` if any substantive non-sentinel text is present or if only punctuation remains.
 pub fn is_no_reply(text: &str) -> bool {
     let t = text.trim();
-    t.is_empty()
-        || t.eq_ignore_ascii_case("NO_REPLY")
-        || t.eq_ignore_ascii_case("SKIP_NOTIFY")
-        || t.eq_ignore_ascii_case("HEARTBEAT_OK")
+    if t.is_empty() {
+        return true;
+    }
+    let mut saw_sentinel = false;
+    for raw_tok in t.split_whitespace() {
+        let cleaned = clean_no_reply_token(raw_tok);
+        if cleaned.is_empty() {
+            // Pure formatting/wrapper token (e.g. `-`, `>`, ```` ``` ````); keep scanning.
+            continue;
+        }
+        if is_no_reply_sentinel_word(cleaned) {
+            saw_sentinel = true;
+        } else {
+            return false;
+        }
+    }
+    saw_sentinel
 }
 
 pub async fn serve_http(

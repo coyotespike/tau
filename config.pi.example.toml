@@ -13,7 +13,11 @@ quiet_hours_end = "05:00"
 max_warm_processes = 3
 process_idle_ttl_secs = 1200
 max_background_workers = 2
-# Optional self-update settings (`tau update`):
+# Built-in daily auto-update (0-LLM GitHub Release check, SHA-256 verified, job-draining, rollback-safe):
+auto_update = true
+auto_update_hour = 4                 # 0..=23 in hub.timezone (default: 4 = 04:00)
+auto_update_jitter_mins = 15         # deterministic per-hub stagger window (minutes, seeded by hub.name)
+# Optional self-update settings (`tau update` & daily auto-update):
 # update_repo = "owner/tau"
 # update_source = "~/src/tau"        # local checkout for Telegram `/update` (from-source build; wins over update_repo)
 # service_name = "tau.service"       # defaults to tau.service on Linux (systemd --user)
@@ -139,6 +143,7 @@ approval_allow_always = "show"
 approval_timeout_secs = 300
 policy_locked = false
 # sync_instruction_docs = true           # auto-sync managed block in GEMINI.md/CLAUDE.md on startup
+# sync_builtin_skills = true             # auto-sync built-in Tau skills (short-brief-video) into .agents/skills/
 env_passthrough = ["HOME", "USER", "TMPDIR", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"]
 
 [profiles.chief.permissions]

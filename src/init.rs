@@ -8,6 +8,10 @@ use anyhow::{bail, Context, Result};
 use uuid::Uuid;
 
 use crate::agy_perms::sync_all_managed_permissions;
+use crate::builtin_skills::{
+    check_shorts_prereqs, has_skill_venv, skill_dir_for_workspace, sync_all_builtin_skills,
+    ShortsPrereqStatus, SHORT_BRIEF_VIDEO_SKILL_NAME,
+};
 use crate::config::{ensure_agent_doc_symlinks, expand_tilde, ResolvedConfig};
 use crate::workspace_docs::sync_all_workspace_docs;
 
@@ -69,6 +73,9 @@ pub struct InitSummary {
     pub kept_files: Vec<PathBuf>,
     pub synced_agy_settings: Vec<PathBuf>,
     pub synced_workspace_docs: Vec<PathBuf>,
+    pub synced_builtin_skills: Vec<PathBuf>,
+    pub shorts_prereqs: ShortsPrereqStatus,
+    pub shorts_venv_ready: bool,
 }
 
 /// Auto-detect an installed CLI binary via `which` and standard user/Homebrew bin directories.
@@ -273,7 +280,11 @@ quiet_hours_end = "05:00"
 max_warm_processes = 3
 process_idle_ttl_secs = 1800
 max_background_workers = 2
-# Optional self-update settings (`tau update`):
+# Built-in daily auto-update (0-LLM GitHub Release check, SHA-256 verified, job-draining, rollback-safe):
+auto_update = true
+auto_update_hour = 4                 # 0..=23 in hub.timezone (default: 4 = 04:00)
+auto_update_jitter_mins = 15         # deterministic per-hub stagger window (minutes, seeded by hub.name)
+# Optional self-update settings (`tau update` & daily auto-update):
 # update_repo = "owner/tau"
 # update_source = "~/src/tau"        # local checkout for Telegram `/update` (from-source build; wins over update_repo)
 # service_name = "tau.service"       # macOS LaunchAgent label or Linux systemd --user unit
@@ -351,6 +362,7 @@ worker_mode = "trusted"
 # worker_cli_dir_name = "tau-default-worker"  # auto-derived if omitted
 # allow_memory_writes = true                  # MEMORY.md, STATE.md, memory/*
 # sync_instruction_docs = true                # auto-sync managed block in GEMINI.md/CLAUDE.md on startup
+# sync_builtin_skills = true                  # auto-sync built-in Tau skills (short-brief-video) into .agents/skills/
 
 [profiles.default.self_review]
 enabled = true
@@ -473,6 +485,12 @@ Once the user replies:
     // Sync version-tagged managed instruction block using the exact same generator used on daemon startup
     let synced_workspace_docs = sync_all_workspace_docs(&resolved, None, false).modified_paths();
 
+    // Sync built-in Tau skills (e.g. short-brief-video) into workspace `.agents/skills/`
+    let synced_builtin_skills = sync_all_builtin_skills(&resolved, None, false).synced_skill_dirs();
+    let shorts_prereqs = check_shorts_prereqs();
+    let shorts_venv_ready =
+        has_skill_venv(&skill_dir_for_workspace(&workspace_dir, SHORT_BRIEF_VIDEO_SKILL_NAME));
+
     Ok(InitSummary {
         config_path,
         secrets_path,
@@ -485,6 +503,9 @@ Once the user replies:
         kept_files,
         synced_agy_settings,
         synced_workspace_docs,
+        synced_builtin_skills,
+        shorts_prereqs,
+        shorts_venv_ready,
     })
 }
 
@@ -611,6 +632,12 @@ mod tests {
 
         let resolved = ResolvedConfig::load(&tmp.path().join("config/tau/config.toml"))
             .expect("generated config must validate");
+        assert!(
+            resolved.raw.hub.auto_update,
+            "tau init must enable built-in daily auto_update = true"
+        );
+        assert_eq!(resolved.raw.hub.auto_update_hour, 4);
+        assert_eq!(resolved.raw.hub.auto_update_jitter_mins, 15);
         let perms = resolved.raw.profiles["default"]
             .permissions
             .as_ref()

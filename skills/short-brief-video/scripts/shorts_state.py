@@ -52,6 +52,14 @@ ACTION_CATEGORIES = frozenset(
 OPENERS = ["number", "question", "photo", "quote", "verb"]
 THEMES = ["dark_glass", "warm_paper"]
 STYLE_PRESETS = [
+    "forged_copper",
+    "cyber_blueprint",
+    "neon_kinetic",
+    "noir_cinema",
+    "beast_pop",
+    "cozy_core",
+    "swiss_bold",
+    "retro_terminal",
     "kinetic_word_pop",
     "before_shock_doc",
     "blueprint_checklist",
@@ -61,12 +69,45 @@ STYLE_PRESETS = [
 ]
 TEMPLATES = ("project_spark", "victory_clip", "report_digest", "release")
 PRESETS_BY_TEMPLATE = {
-    "project_spark": ["before_shock_doc", "contrast_flip", "blueprint_checklist", "kinetic_word_pop"],
-    "report_digest": ["kinetic_word_pop", "contrast_flip", "editorial_brief"],
-    "release": ["kinetic_word_pop", "contrast_flip"],
+    "project_spark": [
+        "cozy_core",
+        "beast_pop",
+        "cyber_blueprint",
+        "swiss_bold",
+        "neon_kinetic",
+        "forged_copper",
+        "retro_terminal",
+        "contrast_flip",
+    ],
+    "report_digest": [
+        "noir_cinema",
+        "swiss_bold",
+        "cyber_blueprint",
+        "cozy_core",
+        "retro_terminal",
+        "beast_pop",
+        "forged_copper",
+        "neon_kinetic",
+    ],
+    "release": [
+        "forged_copper",
+        "swiss_bold",
+        "beast_pop",
+        "cyber_blueprint",
+        "retro_terminal",
+        "neon_kinetic",
+    ],
     "victory_clip": ["victory_wipe"],
 }
 PRESET_STYLE_DEFAULTS = {
+    "forged_copper": ("dark_glass", "copper", "brisk"),
+    "cyber_blueprint": ("dark_glass", "cyan", "brisk"),
+    "neon_kinetic": ("dark_glass", "cyan", "brisk"),
+    "noir_cinema": ("dark_glass", "gold", "calm"),
+    "beast_pop": ("dark_glass", "yellow", "brisk"),
+    "cozy_core": ("warm_paper", "warm_terracotta", "calm"),
+    "swiss_bold": ("warm_paper", "orange", "brisk"),
+    "retro_terminal": ("dark_glass", "phosphor_amber", "brisk"),
     "kinetic_word_pop": ("dark_glass", "cyan", "brisk"),
     "before_shock_doc": ("warm_paper", "terracotta", "normal"),
     "blueprint_checklist": ("warm_paper", "slate", "brisk"),
@@ -75,8 +116,8 @@ PRESET_STYLE_DEFAULTS = {
     "victory_wipe": ("dark_glass", "emerald", "brisk"),
 }
 ACCENTS_BY_THEME = {
-    "dark_glass": ["cyan", "amber", "violet", "emerald", "coral", "slate"],
-    "warm_paper": ["terracotta", "slate", "sage", "amber", "indigo", "emerald"],
+    "dark_glass": ["copper", "cyan", "gold", "yellow", "phosphor_amber", "phosphor_green", "amber", "violet", "emerald", "coral", "slate"],
+    "warm_paper": ["warm_terracotta", "soft_sage", "orange", "terracotta", "caramel", "slate", "sage", "amber", "indigo", "emerald"],
 }
 VALID_OUTCOMES = ("sent", "replied", "completed", "ignored")
 
@@ -277,13 +318,10 @@ def suggest_variety(state: dict[str, Any], template: str = "report_digest") -> d
     style_preset = _pick_non_repeating(preset_candidates, recent_presets)
     preset_theme, preset_accent, preset_pace = PRESET_STYLE_DEFAULTS[style_preset]
 
-    # 3. Theme: preset's natural theme; pin release & victory_clip to high-craft dark_glass
-    if template in ("victory_clip", "release"):
-        theme = "dark_glass"
-    elif len(recent_themes) >= 2 and recent_themes[-1] == recent_themes[-2] == preset_theme:
-        theme = "dark_glass" if preset_theme == "warm_paper" else "warm_paper"
-    else:
-        theme = preset_theme
+    # 3. Theme: always match the chosen preset's native visual world so contrasting worlds
+    # (e.g. cozy_core oat-linen, swiss_bold gallery paper, beast_pop royal-cobalt, forged_copper obsidian)
+    # render with their intended dedicated palette.
+    theme = preset_theme
 
     # 4. Music flag: release & victory_clip always default to music=True;
     # other templates rotate ~25% quiet / music-free clips after 3 music-on clips in a row.
@@ -313,6 +351,7 @@ def suggest_variety(state: dict[str, Any], template: str = "report_digest") -> d
         "accent": accent,
         "music": music,
         "pace": pace,
+        "avoid_repeat": recent_presets[-1] if recent_presets else None,
         "recent_openers": recent_openers[-4:],
         "recent_style_presets": recent_presets[-4:],
     }

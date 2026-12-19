@@ -2,6 +2,7 @@ pub mod agy_perms;
 pub mod approval;
 pub mod backend;
 pub mod board;
+pub mod builtin_skills;
 pub mod chat_update;
 pub mod config;
 pub mod db;

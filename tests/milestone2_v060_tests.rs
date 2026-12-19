@@ -198,8 +198,8 @@ fn build_resolved_config(
 name = "test-hub"
 state_db = "{state_db}"
 timezone = "UTC"
-quiet_hours_start = "23:00"
-quiet_hours_end = "06:00"
+quiet_hours_start = "00:00"
+quiet_hours_end = "00:00"
 max_background_workers = 4
 
 [security]
