@@ -1644,7 +1644,8 @@ async fn m2_m5_m6_inactive_service_skips_cleanly_process_lock_blocks_and_shutdow
     );
     drop(held_lock);
 
-    // M6: `run_auto_update_loop` exits immediately when `shutdown_rx` fires
+    // M6: `run_auto_update_loop` exits immediately when `shutdown_rx` fires (without
+    // needlessly hashing `current_exe()` when no `auto_update:pending` marker exists).
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let loop_handle = tokio::spawn(run_auto_update_loop(
         Arc::clone(&cfg),
@@ -1659,5 +1660,20 @@ async fn m2_m5_m6_inactive_service_skips_cleanly_process_lock_blocks_and_shutdow
     tokio::time::timeout(Duration::from_secs(2), loop_handle)
         .await
         .expect("run_auto_update_loop must exit promptly on shutdown")
+        .unwrap();
+
+    // Also verify already-signaled shutdown exits immediately without sleeping.
+    let (_pre_tx, pre_rx) = tokio::sync::watch::channel(true);
+    let pre_handle = tokio::spawn(run_auto_update_loop(
+        Arc::clone(&cfg),
+        db.clone(),
+        Arc::new(std::collections::HashMap::new()),
+        Arc::new(JobManager::new(db.clone(), 1)),
+        cfg_path.clone(),
+        pre_rx,
+    ));
+    tokio::time::timeout(Duration::from_secs(1), pre_handle)
+        .await
+        .expect("run_auto_update_loop must exit immediately when shutdown is already signaled")
         .unwrap();
 }

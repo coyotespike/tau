@@ -3741,40 +3741,82 @@ pub async fn run_auto_update_loop(
     config_path: PathBuf,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let running_sha = tokio::task::spawn_blocking(|| {
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| sha256_file(&p).ok())
-    })
-    .await
-    .ok()
-    .flatten();
+    if *shutdown_rx.borrow() {
+        return;
+    }
 
-    let mut reconcile_pending = match reconcile_pending_auto_update(
-        &cfg,
-        &db,
-        Some(&runners),
-        env!("CARGO_PKG_VERSION"),
-        running_sha.as_deref(),
-        Utc::now(),
-    )
-    .await
-    {
-        Ok(AutoUpdateReconcileOutcome::Pending) => true,
-        Ok(_) => false,
+    // Only hash the running executable when an `auto_update:pending` marker is actually present.
+    // Hashing `current_exe()` unconditionally wastes startup I/O (and on large unoptimized debug
+    // binaries with embedded DWARF info can block shutdown responsiveness for several seconds).
+    let has_pending = match db.get_kv(AUTO_UPDATE_KV_PENDING.to_string()).await {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
         Err(err) => {
-            warn!(error = %err, "failed to reconcile pending auto-update marker on startup");
+            warn!(error = %err, "failed to read auto_update:pending marker on startup");
             false
         }
+    };
+
+    if *shutdown_rx.borrow() {
+        return;
+    }
+
+    let running_sha = if has_pending {
+        let mut sha_task = tokio::task::spawn_blocking(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| sha256_file(&p).ok())
+        });
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                sha_task.abort();
+                return;
+            }
+            res = &mut sha_task => res.ok().flatten(),
+        }
+    } else {
+        None
+    };
+
+    if *shutdown_rx.borrow() {
+        return;
+    }
+
+    let mut reconcile_pending = if has_pending {
+        match reconcile_pending_auto_update(
+            &cfg,
+            &db,
+            Some(&runners),
+            env!("CARGO_PKG_VERSION"),
+            running_sha.as_deref(),
+            Utc::now(),
+        )
+        .await
+        {
+            Ok(AutoUpdateReconcileOutcome::Pending) => true,
+            Ok(_) => false,
+            Err(err) => {
+                warn!(error = %err, "failed to reconcile pending auto-update marker on startup");
+                false
+            }
+        }
+    } else {
+        false
     };
 
     // If auto_update was turned off right after an update, still wait briefly for any pending
     // watchdog verdict to resolve before exiting the background task.
     if !cfg.raw.hub.auto_update {
         while reconcile_pending {
+            if *shutdown_rx.borrow() {
+                return;
+            }
             tokio::select! {
                 _ = shutdown_rx.changed() => return,
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            }
+            if *shutdown_rx.borrow() {
+                return;
             }
             match reconcile_pending_auto_update(
                 &cfg,
@@ -3815,6 +3857,9 @@ pub async fn run_auto_update_loop(
     let tick_opts = AutoUpdateTickOptions::with_config(config_path);
 
     loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
         let sleep_dur = if reconcile_pending {
             Duration::from_secs(5)
         } else {
