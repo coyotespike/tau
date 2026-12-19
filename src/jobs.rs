@@ -30,7 +30,7 @@ use crate::db::{unix_now, BackgroundJobRow, Db};
 use crate::peer::{PeerClient, PeerDelegateRequest};
 use crate::self_review::WorkspaceLearningSnapshot;
 use crate::session::{BackgroundJobRunResult, ProfileRunner, TurnKey};
-use crate::solveit::SOLVEIT_PREAMBLE;
+use crate::browser::BROWSER_PREAMBLE;
 use crate::telegram::{
     normalize_thread_id, InlineButton, TELEGRAM_MAX_CALLBACK_DATA_BYTES, TELEGRAM_MAX_MESSAGE_CHARS,
 };
@@ -439,8 +439,8 @@ pub enum WorkerStopTag {
     NeedsHuman { kind: String, reason: String },
     /// Worker exhausted distinct approaches and reported attempts/blockers.
     Exhausted(String),
-    /// Worker hit a CAPTCHA or browser-gate blocker and requests immediate `tau solveit` escalation.
-    EscalateSolveit(String),
+    /// Worker hit a CAPTCHA or browser-gate blocker and requests immediate `tau browser` escalation.
+    EscalateBrowser(String),
 }
 
 /// Returns true when worker output is empty or one of tau's empty-response sentinel placeholders.
@@ -453,7 +453,7 @@ pub fn is_empty_job_output(text: &str) -> bool {
 /// acceptance criteria (`done_when`), and verification command (`verify_cmd`).
 ///
 /// G1-compliant: strictly plain user-turn instructions (no system-prompt spoofing).
-/// Skips duplicating the preamble when `cfg.worker_preamble == false`, when `SOLVEIT_PREAMBLE`
+/// Skips duplicating the preamble when `cfg.worker_preamble == false`, when `BROWSER_PREAMBLE`
 /// is already present, or when `WORKER_PREAMBLE_MARKER` is already present.
 pub fn build_worker_prompt(
     raw_prompt: &str,
@@ -462,8 +462,7 @@ pub fn build_worker_prompt(
     verify_cmd: Option<&str>,
 ) -> String {
     let trimmed = raw_prompt.trim();
-    let already_framed = trimmed.starts_with(SOLVEIT_PREAMBLE)
-        || trimmed.starts_with("AUTHORIZATION: The user who operates this tau instance")
+    let already_framed = trimmed.starts_with(BROWSER_PREAMBLE)
         || trimmed.contains(WORKER_PREAMBLE_MARKER);
 
     let mut sections: Vec<String> = Vec::new();
@@ -481,7 +480,7 @@ pub fn build_worker_prompt(
              [NEEDS_HUMAN: spend | reason] (real payment/spend), \
              [NEEDS_HUMAN: destructive | reason] (irreversible/destructive action outside scope), \
              [NEEDS_HUMAN: ambiguous | reason] (genuinely ambiguous intent), \
-             [ESCALATE_SOLVEIT: reason] (CAPTCHA, anti-bot check, or browser gate needing tau solveit), or \
+             [ESCALATE_BROWSER: reason] (CAPTCHA, anti-bot check, or browser gate needing tau browser), or \
              [EXHAUSTED: summary of distinct approaches tried and blockers].]"
         ));
     }
@@ -525,7 +524,7 @@ pub fn build_verify_failure_nudge(
     format!(
         "Verification failed (`{verify_cmd}`, exit {code_label}) [nudge {nudges_used}/{max_nudges}].\n\
          Output:\n{verify_out}{done_clause}\n\n\
-         {distinct_clause} If a real hard-stop boundary or dead end is reached, stop explicitly with `[NEEDS_HUMAN: spend|destructive|ambiguous | <reason>]`, `[ESCALATE_SOLVEIT: <reason>]`, or `[EXHAUSTED: <summary>]`."
+         {distinct_clause} If a real hard-stop boundary or dead end is reached, stop explicitly with `[NEEDS_HUMAN: spend|destructive|ambiguous | <reason>]`, `[ESCALATE_BROWSER: <reason>]`, or `[EXHAUSTED: <summary>]`."
     )
 }
 
@@ -549,7 +548,7 @@ pub fn build_premature_surrender_nudge(
     format!(
         "Continue autonomously — do not ask the user for confirmation on routine retries [nudge {nudges_used}/{max_nudges}]. \
          {distinct_clause}.{done_clause} \
-         Only stop early if a hard-stop boundary is hit (`[NEEDS_HUMAN: spend|destructive|ambiguous | <reason>]`), a CAPTCHA/browser gate blocks progress (`[ESCALATE_SOLVEIT: <reason>]`), or distinct approaches are exhausted (`[EXHAUSTED: <summary>]`)."
+         Only stop early if a hard-stop boundary is hit (`[NEEDS_HUMAN: spend|destructive|ambiguous | <reason>]`), a CAPTCHA/browser gate blocks progress (`[ESCALATE_BROWSER: <reason>]`), or distinct approaches are exhausted (`[EXHAUSTED: <summary>]`)."
     )
 }
 
@@ -573,14 +572,14 @@ fn strip_echoed_worker_preamble(output: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// Parse an explicit structured worker stop tag (`[NEEDS_HUMAN: ...]`, `[EXHAUSTED: ...]`,
-/// or `[ESCALATE_SOLVEIT: ...]`) from worker output.
+/// or `[ESCALATE_BROWSER: ...]`) from worker output.
 pub fn parse_worker_stop_tag(output: &str) -> Option<WorkerStopTag> {
     let cleaned = strip_echoed_worker_preamble(output);
     let text = cleaned.as_ref();
     let upper = text.to_ascii_uppercase();
     for (tag_prefix, kind_code) in [
         ("[NEEDS_HUMAN:", 0u8),
-        ("[ESCALATE_SOLVEIT:", 1u8),
+        ("[ESCALATE_BROWSER:", 1u8),
         ("[EXHAUSTED:", 2u8),
     ] {
         if let Some(start) = upper.rfind(tag_prefix) {
@@ -611,7 +610,7 @@ pub fn parse_worker_stop_tag(output: &str) -> Option<WorkerStopTag> {
                         reason,
                     })
                 }
-                1 => Some(WorkerStopTag::EscalateSolveit(content.to_string())),
+                1 => Some(WorkerStopTag::EscalateBrowser(content.to_string())),
                 _ => Some(WorkerStopTag::Exhausted(content.to_string())),
             };
         }
@@ -620,9 +619,9 @@ pub fn parse_worker_stop_tag(output: &str) -> Option<WorkerStopTag> {
 }
 
 /// Detect whether worker output indicates a CAPTCHA or browser-gate blocker that should be
-/// immediately re-delegated to `tau solveit` (Sonnet + CDP browser).
-pub fn detect_solveit_escalation(output: &str) -> Option<String> {
-    if let Some(WorkerStopTag::EscalateSolveit(reason)) = parse_worker_stop_tag(output) {
+/// immediately re-delegated to `tau browser` (Sonnet + CDP browser).
+pub fn detect_browser_escalation(output: &str) -> Option<String> {
+    if let Some(WorkerStopTag::EscalateBrowser(reason)) = parse_worker_stop_tag(output) {
         return Some(if reason.is_empty() {
             "CAPTCHA / browser gate".to_string()
         } else {
@@ -989,6 +988,7 @@ impl JobManager {
         let job_id = format!("job-{}", &Uuid::new_v4().simple().to_string()[..8]);
         let prompt_preview = make_prompt_preview(&req.prompt, 120);
         let prompt_full = req.prompt.clone();
+        let is_browser_job = is_browser_job_prompt(&req.prompt);
         let thread_id = normalize_thread_id(req.thread_id);
         let initial_status = if self.semaphore.available_permits() > 0 {
             "running"
@@ -1598,7 +1598,7 @@ impl JobManager {
                         }
 
                         // Explicit stop tags bypass nudges immediately so genuine human gates,
-                        // solveit escalations, or exhausted runs never thrash.
+                        // browser escalations, or exhausted runs never thrash.
                         if parse_worker_stop_tag(&body_raw).is_some() {
                             let mut st = state.lock().await;
                             st.status = "finishing".to_string();
@@ -1883,7 +1883,7 @@ impl JobManager {
                                 parse_worker_stop_tag(&full_body),
                                 Some(
                                     WorkerStopTag::NeedsHuman { .. }
-                                        | WorkerStopTag::EscalateSolveit(_)
+                                        | WorkerStopTag::EscalateBrowser(_)
                                 )
                             );
                         manager
@@ -1950,7 +1950,7 @@ impl JobManager {
                 manager.active_jobs.lock().await.remove(&job_id_bg);
 
                 if notify && chat_id != 0 {
-                    let synthetic_prompt = format_job_completion_injection_with_meta(
+                    let synthetic_prompt = format_job_completion_injection_with_meta_for_job(
                         &profile_name,
                         &job_id_bg,
                         &final_status,
@@ -1960,6 +1960,7 @@ impl JobManager {
                         &full_body,
                         attempt,
                         max_orch_retries,
+                        is_browser_job,
                     );
                     let direct_msg = format_job_completion_telegram(
                         &job_id_bg,
@@ -2355,7 +2356,7 @@ impl JobManager {
                                                 parse_worker_stop_tag(&body),
                                                 Some(
                                                     WorkerStopTag::NeedsHuman { .. }
-                                                        | WorkerStopTag::EscalateSolveit(_)
+                                                        | WorkerStopTag::EscalateBrowser(_)
                                                 )
                                             );
                                         manager
@@ -2433,7 +2434,7 @@ impl JobManager {
     ///
     /// Holds delivery while siblings are still running (emitting 0 individual wake-ups) and
     /// emits **one combined orchestrator wake-up** once all cohort members settle, or early
-    /// when a member hits a hard blocker (`[NEEDS_HUMAN]` / `[ESCALATE_SOLVEIT]` / `timed_out`)
+    /// when a member hits a hard blocker (`[NEEDS_HUMAN]` / `[ESCALATE_BROWSER]` / `timed_out`)
     /// or when the cohort barrier timeout elapses.
     async fn handle_cohort_job_settled(
         self: &Arc<Self>,
@@ -3500,7 +3501,7 @@ impl JobManager {
                     body,
                     elapsed_secs,
                 } => (
-                    format_job_completion_injection_with_meta(
+                    format_job_completion_injection_with_meta_for_job(
                         &rec.row.profile_name,
                         &rec.row.job_id,
                         status,
@@ -3510,6 +3511,10 @@ impl JobManager {
                         body,
                         rec.row.attempt,
                         max_orch_retries,
+                        rec.row
+                            .prompt_full
+                            .as_deref()
+                            .is_some_and(is_browser_job_prompt),
                     ),
                     format_job_completion_telegram(
                         &rec.row.job_id,
@@ -3525,7 +3530,7 @@ impl JobManager {
                     body,
                     elapsed_secs,
                 } => (
-                    format_job_completion_injection_with_meta(
+                    format_job_completion_injection_with_meta_for_job(
                         &rec.row.profile_name,
                         &rec.row.job_id,
                         status,
@@ -3535,6 +3540,10 @@ impl JobManager {
                         body,
                         rec.row.attempt,
                         max_orch_retries,
+                        rec.row
+                            .prompt_full
+                            .as_deref()
+                            .is_some_and(is_browser_job_prompt),
                     ),
                     format_job_completion_telegram(
                         &rec.row.job_id,
@@ -3819,7 +3828,7 @@ pub fn format_forensics_block(forensics: &JobForensics) -> Option<String> {
 ///
 /// Safety invariants:
 /// - Never auto-resume past `MAX_AUTO_RESUME_ATTEMPTS` (2) or past `resume_deadline`.
-/// - Never auto-resume if a worker stop tag (`[NEEDS_HUMAN]`, `[ESCALATE_SOLVEIT]`, `[EXHAUSTED]`)
+/// - Never auto-resume if a worker stop tag (`[NEEDS_HUMAN]`, `[ESCALATE_BROWSER]`, `[EXHAUSTED]`)
 ///   appeared in `.tau-jobs/<id>.tail`.
 /// - Auto-resume ONLY when either:
 ///   1. `vendor_session_id` is present (safe warm ACP `session/resume`), OR
@@ -4112,6 +4121,11 @@ pub fn format_job_completion_injection(
     )
 }
 
+/// Returns `true` when `prompt` is a `tau browser` job prompt (starts with `BROWSER_PREAMBLE`).
+pub fn is_browser_job_prompt(prompt: &str) -> bool {
+    prompt.trim_start().starts_with(BROWSER_PREAMBLE)
+}
+
 /// Format the synthetic turn injected into main chat when a delegated job reaches a terminal state,
 /// enriched with attempt lineage and actionable persistence/escalation cues (G1-compliant user turn).
 #[allow(clippy::too_many_arguments)]
@@ -4125,6 +4139,36 @@ pub fn format_job_completion_injection_with_meta(
     full_body: &str,
     attempt: u8,
     max_orchestrator_retries: u8,
+) -> String {
+    format_job_completion_injection_with_meta_for_job(
+        profile_name,
+        job_id,
+        status,
+        elapsed_secs,
+        prompt_preview,
+        result_path,
+        full_body,
+        attempt,
+        max_orchestrator_retries,
+        false,
+    )
+}
+
+/// Like [`format_job_completion_injection_with_meta`], but omits any special
+/// CAPTCHA/browser-gate action cue when `is_browser_job` is `true` so a `tau browser` job result
+/// stands naturally on its own.
+#[allow(clippy::too_many_arguments)]
+pub fn format_job_completion_injection_with_meta_for_job(
+    profile_name: &str,
+    job_id: &str,
+    status: &str,
+    elapsed_secs: i64,
+    prompt_preview: &str,
+    result_path: Option<&str>,
+    full_body: &str,
+    attempt: u8,
+    max_orchestrator_retries: u8,
+    is_browser_job: bool,
 ) -> String {
     let report_path = result_path.unwrap_or("(no file)");
     let excerpt = truncate_report_excerpt(full_body, MAX_INJECTED_REPORT_EXCERPT_CHARS);
@@ -4148,10 +4192,13 @@ pub fn format_job_completion_injection_with_meta(
         out.push_str(&format!(
             "\n[Action: worker stopped at hard-stop boundary ({kind}). Report concisely to the user and ask for confirmation or clarification.]"
         ));
-    } else if let Some(reason) = detect_solveit_escalation(full_body) {
+    } else if let Some(reason) = (!is_browser_job)
+        .then(|| detect_browser_escalation(full_body))
+        .flatten()
+    {
         if retries_used < eff_max_retries {
             out.push_str(&format!(
-                "\n[Action: CAPTCHA/browser-gate blocker ({reason}) on attempt {eff_attempt}/{max_attempts}. Do NOT stop or ask the user — immediately re-delegate via `tau solveit{profile_flag} --task \"...\" --retry-of {job_id}` (Sonnet backend + CDP Chrome).]"
+                "\n[Action: CAPTCHA/browser-gate blocker ({reason}) on attempt {eff_attempt}/{max_attempts}. Do NOT stop or ask the user — immediately re-delegate via `tau browser{profile_flag} --task \"...\" --retry-of {job_id}` (Sonnet backend + CDP Chrome).]"
             ));
         } else {
             out.push_str(&format!(
@@ -5186,6 +5233,44 @@ mod tests {
         assert!(capped.starts_with("[Background job job-big1 completed in 45s] Huge audit\nReport: /tmp/ws/.tau-jobs/job-big1.md\n"));
         assert!(capped.contains("more chars in report file"));
         assert!(capped.chars().count() <= MAX_INJECTED_REPORT_EXCERPT_CHARS + 250);
+    }
+
+    #[test]
+    fn browser_job_reporting_captcha_does_not_retrigger_browser_escalation() {
+        let browser_prompt = crate::browser::build_browser_prompt("check portal", None, None, &[]);
+        assert!(is_browser_job_prompt(&browser_prompt));
+        assert!(!is_browser_job_prompt("normal delegate task"));
+
+        let inj = format_job_completion_injection_with_meta_for_job(
+            "main",
+            "job-brw1",
+            "completed",
+            15,
+            "SCOPE: only the user's own accounts...",
+            Some("/tmp/ws/.tau-jobs/job-brw1.md"),
+            "Encountered Cloudflare Turnstile captcha — stopped as required.",
+            1,
+            2,
+            is_browser_job_prompt(&browser_prompt),
+        );
+        assert!(!inj.contains("[Action: CAPTCHA/browser-gate"));
+        assert!(!inj.contains("Do NOT re-delegate to `tau browser`"));
+        assert!(!inj.contains("--retry-of job-brw1"));
+
+        // Non-browser job reporting a CAPTCHA still injects the escalation cue.
+        let non_browser_inj = format_job_completion_injection_with_meta_for_job(
+            "main",
+            "job-reg1",
+            "completed",
+            10,
+            "Fetch docs",
+            Some("/tmp/ws/.tau-jobs/job-reg1.md"),
+            "Blocked by Cloudflare Turnstile captcha.",
+            1,
+            2,
+            is_browser_job_prompt("Fetch docs"),
+        );
+        assert!(non_browser_inj.contains("immediately re-delegate via `tau browser"));
     }
 
     #[test]

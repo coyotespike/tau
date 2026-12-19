@@ -1015,7 +1015,7 @@ impl ProfileRunner {
                     • `/mode [interactive|auto|deny]` — switch approval policy\n\
                     • `/workspace [path|default]` — switch working directory (forces `/new`)\n\
                     • `/bg <task>` / `/delegate <task>` — run a task in a detached background worker\n\
-                    • `/solveit <task>` — background Sonnet worker, captcha clicks authorized\n\
+                    • `/browser [--backend <name>] <task>` — background browser worker (defaults to Sonnet / `browser_backend`)\n\
                     • `/jobs` — live background jobs card (peek, refresh, cancel)\n\
                     • `/steer [job_id|bg] <msg>` — soft-steer active turn or running background job mid-flight\n\
                     • `/followup <msg>` — queue a follow-up message to run right after the current turn without interrupting\n\
@@ -1186,24 +1186,54 @@ impl ProfileRunner {
                 });
                 true
             }
-            "/bg" | "/delegate" | "/solveit" => {
-                let is_solveit = cmd == "/solveit";
+            "/bg" | "/delegate" | "/browser" => {
+                let is_browser = cmd == "/browser";
                 if arg.is_empty() {
-                    let usage = if is_solveit {
-                        "Usage: `/solveit <task>` — runs a task in a detached Sonnet background worker with the captcha-authorization preamble."
+                    let usage = if is_browser {
+                        "Usage: `/browser [--backend <name>] <task>` — runs a task in a detached background worker with the browser/checkout preamble."
                     } else {
                         "Usage: `/bg <task>` (or `/delegate <task>`) — runs a task in a detached background worker."
                     };
                     let _ = tg.send_message(chat_id, usage, true, None).await;
                     return true;
                 }
-                let (prompt, backend_override) = if is_solveit {
-                    (
-                        crate::solveit::build_solveit_prompt(arg, None, None),
-                        crate::solveit::default_solveit_backend(
+                let (prompt, backend_override) = if is_browser {
+                    let (explicit_backend, task) = match parse_browser_command_args(arg) {
+                        Ok(parsed) => parsed,
+                        Err(msg) => {
+                            let _ = tg.send_message(chat_id, msg, true, None).await;
+                            return true;
+                        }
+                    };
+                    let backend_override = if let Some(b) = explicit_backend {
+                        if !self.config.raw.backends.contains_key(b) {
+                            let available = self
+                                .config
+                                .raw
+                                .backends
+                                .keys()
+                                .map(String::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let msg = if available.is_empty() {
+                                format!("Unknown backend `{b}` (no backends configured).")
+                            } else {
+                                format!("Unknown backend `{b}`. Available: {available}")
+                            };
+                            let _ = tg.send_message(chat_id, &msg, true, None).await;
+                            return true;
+                        }
+                        Some(b.to_string())
+                    } else {
+                        crate::browser::default_browser_backend(
                             &self.config.raw,
                             &self.profile_name,
-                        ),
+                        )
+                    };
+                    let sites = crate::browser::configured_browser_sites(&self.config.raw);
+                    (
+                        crate::browser::build_browser_prompt(task, None, None, &sites),
+                        backend_override,
                     )
                 } else {
                     (arg.to_string(), None)
@@ -3689,4 +3719,77 @@ impl ProfileRunner {
             .await;
     }
 
+}
+
+/// Parse an optional leading `--backend <name>` (or `--backend=<name>`) flag from Telegram
+/// `/browser` arguments, returning `(backend_override, task)`.
+fn parse_browser_command_args(arg: &str) -> std::result::Result<(Option<&str>, &str), &'static str> {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "Usage: `/browser [--backend <name>] <task>` — runs a task in a detached background worker with the browser/checkout preamble.",
+        );
+    }
+    let after_flag = if let Some(rest) = trimmed.strip_prefix("--backend=") {
+        Some(rest)
+    } else if trimmed == "--backend" {
+        return Err(
+            "Usage: `/browser [--backend <name>] <task>` — `--backend` requires a backend name.",
+        );
+    } else {
+        trimmed
+            .strip_prefix("--backend")
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+            .map(str::trim_start)
+    };
+    if let Some(rest) = after_flag {
+        let (backend, task) = match rest.split_once(char::is_whitespace) {
+            Some((b, t)) => (b.trim(), t.trim()),
+            None => (rest.trim(), ""),
+        };
+        if backend.is_empty() {
+            return Err(
+                "Usage: `/browser [--backend <name>] <task>` — `--backend` requires a backend name.",
+            );
+        }
+        if task.is_empty() {
+            return Err(
+                "Usage: `/browser [--backend <name>] <task>` — please provide a task after `--backend <name>`.",
+            );
+        }
+        return Ok((Some(backend), task));
+    }
+    Ok((None, trimmed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_browser_command_args;
+
+    #[test]
+    fn parse_browser_command_args_handles_optional_backend_flag() {
+        assert_eq!(
+            parse_browser_command_args("check portal"),
+            Ok((None, "check portal"))
+        );
+        assert_eq!(
+            parse_browser_command_args("--backend claude_pro check portal status"),
+            Ok((Some("claude_pro"), "check portal status"))
+        );
+        assert_eq!(
+            parse_browser_command_args("--backend=codex   inspect checkout"),
+            Ok((Some("codex"), "inspect checkout"))
+        );
+        // Non-flag prefix that merely starts with `--backend` stays part of the task.
+        assert_eq!(
+            parse_browser_command_args("--backendless check"),
+            Ok((None, "--backendless check"))
+        );
+        assert!(parse_browser_command_args("").is_err());
+        assert!(parse_browser_command_args("--backend").is_err());
+        assert!(parse_browser_command_args("--backend=").is_err());
+        assert!(parse_browser_command_args("--backend= check").is_err());
+        assert!(parse_browser_command_args("--backend claude_pro").is_err());
+        assert!(parse_browser_command_args("--backend=claude_pro   ").is_err());
+    }
 }

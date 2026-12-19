@@ -367,7 +367,7 @@ pub fn build_card_prompt(card: &BoardCard) -> String {
     }
 
     body.push_str(
-        "\nComplete this card autonomously (do not ask for confirmation on routine retries), persist through soft obstacles with a distinct approach, verify outcomes objectively, and record your result/proof on the board when finished. Stop early only with an explicit tag: [NEEDS_HUMAN: spend|destructive|ambiguous | reason], [ESCALATE_SOLVEIT: reason], or [EXHAUSTED: summary].",
+        "\nComplete this card autonomously (do not ask for confirmation on routine retries), persist through soft obstacles with a distinct approach, verify outcomes objectively, and record your result/proof on the board when finished. Stop early only with an explicit tag: [NEEDS_HUMAN: spend|destructive|ambiguous | reason], [ESCALATE_BROWSER: reason], or [EXHAUSTED: summary].",
     );
     body
 }
@@ -1375,7 +1375,7 @@ mod tests {
         assert!(prompt.contains("Complete this card autonomously"));
         assert!(prompt.contains("persist through soft obstacles"));
         assert!(prompt.contains("[NEEDS_HUMAN: spend|destructive|ambiguous | reason]"));
-        assert!(prompt.contains("[ESCALATE_SOLVEIT: reason]"));
+        assert!(prompt.contains("[ESCALATE_BROWSER: reason]"));
         assert!(prompt.contains("[EXHAUSTED: summary]"));
         lint_prompt_is_compliant(&prompt).expect("kanban card prompt must pass G1 lint");
 

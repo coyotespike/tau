@@ -309,7 +309,7 @@ pub fn render_managed_block_for_version(
                 "- **Delegate heavy work:** Use `tau delegate --profile {profile_name} --prompt '...'` (optional `--verify`, `--done-when`, `--max-nudges`, `--retry-of <job_id>`, `--cohort <id>`; workers run in `{worker_mode}` mode) instead of blocking in-process subagents. Manage jobs via `tau job list|steer|continue|cancel` (e.g. `tau job steer <id> --prompt '...'`, `tau job continue <id> --prompt '...'`) or `/jobs`."
             ));
             lines.push(format!(
-                "- **Persistence & auto-recovery:** When a delegated job fails, times out, returns empty, hits a loop, or stalls on a soft obstacle, do NOT ask the user whether to retry — diagnose from the excerpt/logs and immediately re-delegate with a distinct approach, tighter scope, `--verify`, or alternate `--backend` (only if not user-pinned) using `--retry-of <job_id>` (up to {max_orch_retries} retries). If a worker reports a CAPTCHA/anti-bot/browser gate or `[ESCALATE_SOLVEIT: ...]`, immediately re-delegate via `tau solveit --profile {profile_name} --task '...' --retry-of <job_id>` (Sonnet + CDP browser) instead of stopping or asking the user. {CHANGE_BOUNDARY_HARD_STOPS}"
+                "- **Persistence & auto-recovery:** When a delegated job fails, times out, returns empty, hits a loop, or stalls on a soft obstacle, do NOT ask the user whether to retry — diagnose from the excerpt/logs and immediately re-delegate with a distinct approach, tighter scope, `--verify`, or alternate `--backend` (only if not user-pinned) using `--retry-of <job_id>` (up to {max_orch_retries} retries). If a worker reports a CAPTCHA/anti-bot/browser gate or `[ESCALATE_BROWSER: ...]`, immediately re-delegate via `tau browser --profile {profile_name} --task '...' --retry-of <job_id>` (Sonnet + CDP browser) instead of stopping or asking the user. {CHANGE_BOUNDARY_HARD_STOPS}"
             ));
             let sandbox_note = if is_agy_primary {
                 " If a terminal sandbox blocks `~/.config/tau` or localhost HTTP, run allowlisted `tau` commands with `BypassSandbox=true` (auto-approved in orchestrator mode)."
@@ -317,7 +317,7 @@ pub fn render_managed_block_for_version(
                 ""
             };
             lines.push(format!(
-                "- **Allowlisted `tau` commands:** `delegate`, `job`, `status`, `search`, `memory`, `board`, `usage`, `peer`, `report`, `kv`, `intent`, `schedule`, `insights`, `review`, `doctor`, `send`, `send-media`, `skills`, `solveit`.{sandbox_note}"
+                "- **Allowlisted `tau` commands:** `delegate`, `job`, `status`, `search`, `memory`, `board`, `usage`, `peer`, `report`, `kv`, `intent`, `schedule`, `insights`, `review`, `doctor`, `send`, `send-media`, `skills`, `browser`.{sandbox_note}"
             ));
         }
         Some(AgyPermissionMode::Locked) => {
@@ -404,7 +404,7 @@ pub fn render_managed_block_for_version(
         .is_some_and(|s| !s.is_empty())
     {
         lines.push(format!(
-            "- **Browser / SolveIt:** CDP browser automation enabled; use `tau solveit --profile {profile_name} --task \"...\"` (or `/solveit`) for browser/captcha flows."
+            "- **Browser:** CDP browser automation enabled; use `tau browser --profile {profile_name} --task \"...\"` (or `/browser`) for browser flows."
         ));
     }
 
@@ -1281,7 +1281,7 @@ token_env = "PEER_PI5_TOKEN"
         assert!(orch_block.contains("workers run in `trusted` mode"));
         assert!(orch_block.contains("Kanban Board (live)"));
         assert!(orch_block.contains("Peers (pi5)"));
-        assert!(orch_block.contains("Browser / SolveIt"));
+        assert!(orch_block.contains("- **Browser:**"));
         assert!(orch_block.contains("Self-Update"));
         assert!(orch_block.contains("Self-Review"));
 
@@ -1302,7 +1302,7 @@ mode = "trusted"
         assert!(!trusted_block.contains("Orchestrator mode"));
         assert!(!trusted_block.contains("Kanban Board"));
         assert!(!trusted_block.contains("Peers ("));
-        assert!(!trusted_block.contains("Browser / SolveIt"));
+        assert!(!trusted_block.contains("- **Browser:**"));
 
         let managed_cfg = base_config(
             &ws,

@@ -607,7 +607,7 @@ impl TelegramClient {
                 { "command": "workspace", "description": "View or switch working directory" },
                 { "command": "bg", "description": "Run a task in a detached background worker" },
                 { "command": "delegate", "description": "Alias for /bg (run task in background)" },
-                { "command": "solveit", "description": "Background Sonnet worker, captcha clicks authorized" },
+                { "command": "browser", "description": "Background Sonnet worker for browser/checkout tasks" },
                 { "command": "jobs", "description": "Inspect, peek, and cancel background jobs" },
                 { "command": "steer", "description": "Steer active turn or background job mid-flight" },
                 { "command": "cancel", "description": "Cancel active turn, job ID, or all" },

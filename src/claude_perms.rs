@@ -603,6 +603,7 @@ fn build_claude_plan_from_sources(
 
             // Explicit denies for owner-only `tau` commands/flags & flag-first evasions.
             push_owner_only_tau_denies(&mut deny_rules, &tau_bins);
+            push_browser_setup_denies(&mut deny_rules, &tau_bins);
 
             // Explicitly deny heavy/shell/build/mutation commands.
             for cmd in ORCHESTRATOR_DENY_COMMANDS {
@@ -692,6 +693,7 @@ fn build_claude_plan_from_sources(
             }
             // Enforce owner-only `tau` denies even if configured via `allowed_commands` / `allow_raw`.
             push_owner_only_tau_denies(&mut deny_rules, &tau_bins);
+            push_browser_setup_denies(&mut deny_rules, &tau_bins);
             for raw in &raw_allow {
                 for translated in translate_configured_rule(raw, target_home.as_deref()) {
                     push_unique(&mut allow_rules, translated);
@@ -816,6 +818,17 @@ fn push_owner_only_tau_denies(deny_rules: &mut Vec<String>, tau_bins: &[String])
         push_unique(deny_rules, format!("Bash({bin} report *--observed-file*)"));
         push_unique(deny_rules, format!("Bash({bin} report --repo*)"));
         push_unique(deny_rules, format!("Bash({bin} report *--repo*)"));
+    }
+}
+
+/// Deny `tau browser setup` in `Orchestrator` and `Managed` modes (allowed in `Trusted`).
+fn push_browser_setup_denies(deny_rules: &mut Vec<String>, tau_bins: &[String]) {
+    for bin in tau_bins {
+        push_unique(deny_rules, format!("Bash({bin} browser setup)"));
+        push_unique(deny_rules, format!("Bash({bin} browser setup *)"));
+        push_unique(deny_rules, format!("Bash({bin} -c * browser setup*)"));
+        push_unique(deny_rules, format!("Bash({bin} --config * browser setup*)"));
+        push_unique(deny_rules, format!("Bash({bin} --config=* browser setup*)"));
     }
 }
 
@@ -1344,6 +1357,13 @@ token_env = "TG_TOKEN"
         assert!(!has_allow("Bash(tau board approve *)"));
         // Explicit denies block approve (incl. flag-first), dangerous report flags, and arbitrary bash.
         assert!(has_deny("Bash(tau board approve*)"));
+        assert!(has_deny("Bash(tau browser setup)"));
+        assert!(has_deny("Bash(tau browser setup *)"));
+        assert!(has_deny("Bash(tau -c * browser setup*)"));
+        assert!(has_deny("Bash(tau --config * browser setup*)"));
+        assert!(has_deny("Bash(tau --config=* browser setup*)"));
+        assert!(!has_deny("Bash(tau browser --config * setup*)"));
+        assert!(!has_deny("Bash(tau browser -c * setup*)"));
         assert!(has_deny("Bash(tau board * approve*)"));
         assert!(has_deny("Bash(tau report *--confirm*)"));
         assert!(has_deny("Bash(tau report *--observed-file*)"));
@@ -1434,9 +1454,17 @@ token_env = "TG_TOKEN"
         assert_eq!(plan.mode, AgyPermissionMode::Trusted);
         assert!(plan.extra_dirs.contains(&repo));
         assert!(plan.extra_dirs.contains(&state_dir));
-        // Owner-only tau denies must apply to Trusted workers too.
+        // Owner-only tau denies must apply to Trusted workers too, while `tau browser setup` is allowed.
         assert!(plan.deny_rules.contains(&"Bash(tau board approve*)".to_string()));
         assert!(plan.deny_rules.contains(&"Bash(tau report *--confirm*)".to_string()));
+        assert!(
+            !plan
+                .deny_rules
+                .iter()
+                .any(|r| r.contains("browser setup")),
+            "Trusted workers must be allowed to run `tau browser setup`: {:?}",
+            plan.deny_rules
+        );
 
         let settings_arg = plan.sync_settings_file().unwrap();
         let flags = plan.build_cli_flags(&settings_arg);
@@ -1534,6 +1562,11 @@ deny = ["command(rm -rf*)"]
         assert!(plan.deny_rules.contains(&"Bash(tau board approve*)".to_string()));
         assert!(plan.deny_rules.contains(&"Bash(tau report *--confirm*)".to_string()));
         assert!(plan.deny_rules.contains(&"Bash(tau report *--observed-file*)".to_string()));
+        assert!(plan.deny_rules.contains(&"Bash(tau browser setup)".to_string()));
+        assert!(plan.deny_rules.contains(&"Bash(tau browser setup *)".to_string()));
+        assert!(plan.deny_rules.contains(&"Bash(tau -c * browser setup*)".to_string()));
+        assert!(plan.deny_rules.contains(&"Bash(tau --config * browser setup*)".to_string()));
+        assert!(plan.deny_rules.contains(&"Bash(tau --config=* browser setup*)".to_string()));
     }
 
     #[test]

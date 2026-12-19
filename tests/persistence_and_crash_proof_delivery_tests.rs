@@ -4,7 +4,7 @@
 //! Part B: 3-layer agent persistence (worker preamble, `[profiles.<name>.persistence]`,
 //!         bounded warm-session nudges + `--verify` / `--done-when` / `--max-nudges`,
 //!         `--retry-of` lineage, actionable completion injection, orchestrator guidance,
-//!         CAPTCHA -> `tau solveit` escalation, and active anti-thrash loop watchdog).
+//!         CAPTCHA -> `tau browser` escalation, and active anti-thrash loop watchdog).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
@@ -33,7 +33,7 @@ use tau::config::{
 use tau::db::{unix_now, BackgroundJobRow, Db};
 use tau::http::{build_router, HttpState};
 use tau::jobs::{
-    build_worker_prompt, detect_solveit_escalation, detects_premature_surrender,
+    build_worker_prompt, detect_browser_escalation, detects_premature_surrender,
     format_fresh_session_job_context, format_job_completion_injection_with_meta,
     is_empty_job_output, parse_worker_stop_tag, DelegateRequest, JobManager, ReconcileOutcome,
     WorkerStopTag, WORKER_PREAMBLE_MARKER,
@@ -42,7 +42,7 @@ use tau::session::{
     ProfileRunner, SyntheticTurnOutcome, TurnLoopWatchdog, WatchdogAction,
     WORKER_LOOP_PING_PONG_CYCLES, WORKER_LOOP_SOFT_IDENTICAL,
 };
-use tau::solveit::SOLVEIT_PREAMBLE;
+use tau::browser::BROWSER_PREAMBLE;
 use tau::telegram::{TelegramClient, TgChat, TgMessage, TgUser};
 use tau::workspace_docs::render_managed_block_for_version;
 
@@ -528,22 +528,22 @@ fn worker_preamble_stop_tags_escalation_and_surrender_heuristics() {
     assert!(framed.contains("[NEEDS_HUMAN: spend | reason]"));
     assert!(framed.contains("[NEEDS_HUMAN: destructive | reason]"));
     assert!(framed.contains("[NEEDS_HUMAN: ambiguous | reason]"));
-    assert!(framed.contains("[ESCALATE_SOLVEIT: reason]"));
+    assert!(framed.contains("[ESCALATE_BROWSER: reason]"));
     assert!(framed.contains("[EXHAUSTED:"));
     assert!(framed.contains("[Done when: cargo test passes]"));
     assert!(framed.contains("cargo test --locked"));
     assert!(framed.ends_with("Fix parser bug"));
-    // No duplicate framing when already present or solveit preamble present.
+    // No duplicate framing when already present or browser preamble present.
     let double = build_worker_prompt(&framed, &cfg, None, None);
     assert_eq!(double.matches(WORKER_PREAMBLE_MARKER).count(), 1);
-    let solveit_p = format!("{SOLVEIT_PREAMBLE}\n\nTASK: reserve item");
-    let after_solveit = build_worker_prompt(&solveit_p, &cfg, None, None);
-    assert!(!after_solveit.contains(WORKER_PREAMBLE_MARKER));
+    let browser_p = format!("{BROWSER_PREAMBLE}\n\nTASK: reserve item");
+    let after_browser = build_worker_prompt(&browser_p, &cfg, None, None);
+    assert!(!after_browser.contains(WORKER_PREAMBLE_MARKER));
 
-    // Echoed preamble must NOT false-trigger stop-tag or solveit escalation parsers!
+    // Echoed preamble must NOT false-trigger stop-tag or browser escalation parsers!
     let echoed = format!("ECHO:{framed}");
     assert_eq!(parse_worker_stop_tag(&echoed), None);
-    assert_eq!(detect_solveit_escalation(&echoed), None);
+    assert_eq!(detect_browser_escalation(&echoed), None);
 
     // Explicit stop tags parse cleanly.
     assert_eq!(
@@ -554,8 +554,8 @@ fn worker_preamble_stop_tags_escalation_and_surrender_heuristics() {
         })
     );
     assert_eq!(
-        parse_worker_stop_tag("Hit wall\n[ESCALATE_SOLVEIT: Cloudflare Turnstile]"),
-        Some(WorkerStopTag::EscalateSolveit(
+        parse_worker_stop_tag("Hit wall\n[ESCALATE_BROWSER: Cloudflare Turnstile]"),
+        Some(WorkerStopTag::EscalateBrowser(
             "Cloudflare Turnstile".into()
         ))
     );
@@ -568,15 +568,15 @@ fn worker_preamble_stop_tags_escalation_and_surrender_heuristics() {
 
     // CAPTCHA / browser-gate detection works both via tag and prose blocker.
     assert_eq!(
-        detect_solveit_escalation("Blocked by reCAPTCHA on the reservation page."),
+        detect_browser_escalation("Blocked by reCAPTCHA on the reservation page."),
         Some("recaptcha".into())
     );
     assert_eq!(
-        detect_solveit_escalation("Page showed Verify you are human challenge and stopped."),
+        detect_browser_escalation("Page showed Verify you are human challenge and stopped."),
         Some("verify you are human".into())
     );
     assert_eq!(
-        detect_solveit_escalation("Documented captcha configuration in README."),
+        detect_browser_escalation("Documented captcha configuration in README."),
         None
     );
 
@@ -601,7 +601,7 @@ fn worker_preamble_stop_tags_escalation_and_surrender_heuristics() {
 }
 
 #[test]
-fn actionable_completion_injection_and_orchestrator_guidance_cover_retry_and_solveit() {
+fn actionable_completion_injection_and_orchestrator_guidance_cover_retry_and_browser() {
     // 1. Clean completed job -> no extra retry action line.
     let ok_inj = format_job_completion_injection_with_meta(
         "dev",
@@ -646,7 +646,7 @@ fn actionable_completion_injection_and_orchestrator_guidance_cover_retry_and_sol
     );
     assert!(exhausted_inj.contains("retry budget exhausted (3/3)"));
 
-    // 4. CAPTCHA / [ESCALATE_SOLVEIT: ...] -> immediate tau solveit re-delegation.
+    // 4. CAPTCHA / [ESCALATE_BROWSER: ...] -> immediate tau browser re-delegation.
     let captcha_inj = format_job_completion_injection_with_meta(
         "dev",
         "job-cap1",
@@ -654,11 +654,11 @@ fn actionable_completion_injection_and_orchestrator_guidance_cover_retry_and_sol
         8,
         "Reserve item",
         None,
-        "Hit Turnstile gate.\n[ESCALATE_SOLVEIT: Cloudflare Turnstile on reservation form]",
+        "Hit Turnstile gate.\n[ESCALATE_BROWSER: Cloudflare Turnstile on reservation form]",
         1,
         2,
     );
-    assert!(captcha_inj.contains("tau solveit --profile dev"));
+    assert!(captcha_inj.contains("tau browser --profile dev"));
     assert!(captcha_inj.contains("--retry-of job-cap1"));
     assert!(captcha_inj.contains("Do NOT stop or ask the user"));
 
@@ -676,7 +676,7 @@ fn actionable_completion_injection_and_orchestrator_guidance_cover_retry_and_sol
     );
     assert!(human_inj.contains("hard-stop boundary (spend)"));
 
-    // 6. Managed workspace docs & fresh orchestrator session note include persistence & solveit rules.
+    // 6. Managed workspace docs & fresh orchestrator session note include persistence & browser rules.
     let tmp = TempDir::new().unwrap();
     let (cfg, _) = build_test_config(
         &tmp,
@@ -688,13 +688,13 @@ mode = "orchestrator"
     let block = render_managed_block_for_version(&cfg, "dev", &cfg.raw.profiles["dev"], "0.5.5");
     assert!(block.contains("Persistence & auto-recovery"));
     assert!(block.contains("--retry-of <job_id>"));
-    assert!(block.contains("tau solveit --profile dev"));
-    assert!(block.contains("[ESCALATE_SOLVEIT:"));
+    assert!(block.contains("tau browser --profile dev"));
+    assert!(block.contains("[ESCALATE_BROWSER:"));
     assert!(block.contains("real spend/payment"));
 
     let note = format_orchestrator_session_note("dev", Some(AgyPermissionMode::Trusted));
     assert!(note.contains("Auto-recovery"));
-    assert!(note.contains("tau solveit --profile dev"));
+    assert!(note.contains("tau browser --profile dev"));
     assert!(note.contains("real spend/payment"));
 }
 

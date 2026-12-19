@@ -2282,6 +2282,368 @@ impl ServiceManager for OsServiceManager {
     }
 }
 
+/// Parse a TOML `[table]` header line (excluding `[[array]]`) and return the profile name
+/// iff the header is strictly `[profiles.<name>]`.
+fn parse_profile_table_header(line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with('[') || trimmed.starts_with("[[") {
+        return None;
+    }
+    let after_open = &trimmed[1..];
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut close_idx = None;
+    for (idx, ch) in after_open.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                ']' => {
+                    close_idx = Some(idx);
+                    break;
+                }
+                '#' => return None,
+                _ => {}
+            }
+        }
+    }
+    let close = close_idx?;
+    let trailing = after_open[close + 1..].trim();
+    if !trailing.is_empty() && !trailing.starts_with('#') {
+        return None;
+    }
+    let header = after_open[..close].trim();
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut chars = header.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                while let Some(c) = chars.next() {
+                    if c == '\\' {
+                        if let Some(next) = chars.next() {
+                            cur.push(next);
+                        }
+                    } else if c == '"' {
+                        break;
+                    } else {
+                        cur.push(c);
+                    }
+                }
+            }
+            '\'' => {
+                for c in chars.by_ref() {
+                    if c == '\'' {
+                        break;
+                    }
+                    cur.push(c);
+                }
+            }
+            '.' => {
+                parts.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    parts.push(cur.trim().to_string());
+    if parts.len() == 2 && parts[0] == "profiles" && !parts[1].is_empty() {
+        Some(parts[1].clone())
+    } else {
+        None
+    }
+}
+
+/// If `line` is a simple key assignment `key = ...` for `solveit_backend` or `browser_backend`,
+/// returns `(normalized_key, key_start_byte, key_end_byte)` within `line`.
+fn extract_profile_backend_key_span(line: &str) -> Option<(&'static str, usize, usize)> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let start = line.len() - trimmed.len();
+    let (key, consumed) = if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        (&rest[..end], end + 2)
+    } else if let Some(rest) = trimmed.strip_prefix('\'') {
+        let end = rest.find('\'')?;
+        (&rest[..end], end + 2)
+    } else {
+        let end = trimmed
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .unwrap_or(trimmed.len());
+        (&trimmed[..end], end)
+    };
+    let after_key = trimmed[consumed..].trim_start();
+    if !after_key.starts_with('=') {
+        return None;
+    }
+    let norm = match key {
+        "solveit_backend" => "solveit_backend",
+        "browser_backend" => "browser_backend",
+        _ => return None,
+    };
+    Some((norm, start, start + consumed))
+}
+
+/// Advance TOML multiline string delimiter state (`"""` or `'''`) across a single line,
+/// ignoring triple quotes inside single-quoted literals, basic strings, or `#` comments.
+fn advance_multiline_delim(line: &str, mut multiline: Option<&'static str>) -> Option<&'static str> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match multiline {
+            Some("\"\"\"") => {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i..].starts_with(b"\"\"\"") {
+                    multiline = None;
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+            }
+            Some("'''") => {
+                if bytes[i..].starts_with(b"'''") {
+                    multiline = None;
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+            }
+            _ => match bytes[i] {
+                b'#' => return None,
+                b'"' => {
+                    if bytes[i..].starts_with(b"\"\"\"") {
+                        multiline = Some("\"\"\"");
+                        i += 3;
+                    } else {
+                        i += 1;
+                        while i < bytes.len() {
+                            if bytes[i] == b'\\' {
+                                i += 2;
+                                continue;
+                            }
+                            if bytes[i] == b'"' {
+                                i += 1;
+                                break;
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                b'\'' => {
+                    if bytes[i..].starts_with(b"'''") {
+                        multiline = Some("'''");
+                        i += 3;
+                    } else {
+                        i += 1;
+                        while i < bytes.len() {
+                            if bytes[i] == b'\'' {
+                                i += 1;
+                                break;
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                _ => i += 1,
+            },
+        }
+    }
+    multiline
+}
+
+/// Returns `true` when `target` parses as a valid version strictly older than `current`.
+fn is_downgrade_version(current: &str, target: &str) -> bool {
+    let norm = target
+        .trim()
+        .strip_prefix("tau ")
+        .map(str::trim)
+        .unwrap_or_else(|| target.trim());
+    let check = norm
+        .strip_prefix('v')
+        .or_else(|| norm.strip_prefix('V'))
+        .unwrap_or(norm);
+    if !check.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    compare_semver(current, norm) == Ordering::Greater
+}
+
+/// Pure, comment-preserving migration moving `[profiles.*].solveit_backend` to `browser_backend`
+/// (or dropping `solveit_backend` when `browser_backend` is already set). Returns `Ok(None)` when
+/// no changes are required.
+pub fn migrate_legacy_profile_keys_in_toml(raw: &str) -> Result<Option<String>> {
+    let lines: Vec<&str> = raw.split_inclusive('\n').collect();
+    if lines.is_empty() {
+        return Ok(None);
+    }
+
+    let mut current_profile: Option<String> = None;
+    let mut profile_has_browser: std::collections::HashMap<String, bool> =
+        std::collections::HashMap::new();
+    let mut profile_legacy_lines: std::collections::BTreeMap<String, Vec<(usize, usize, usize)>> =
+        std::collections::BTreeMap::new();
+    let mut multiline_delim: Option<&'static str> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        if multiline_delim.is_some() {
+            multiline_delim = advance_multiline_delim(line, multiline_delim);
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('[') && !trimmed.starts_with('#') {
+            current_profile = parse_profile_table_header(line);
+        } else if let Some(ref prof) = current_profile {
+            if let Some((key, start, end)) = extract_profile_backend_key_span(line) {
+                if key == "browser_backend" {
+                    profile_has_browser.insert(prof.clone(), true);
+                } else {
+                    profile_legacy_lines
+                        .entry(prof.clone())
+                        .or_default()
+                        .push((idx, start, end));
+                }
+            }
+        }
+
+        // Ignore triple quotes inside single-quoted literals, basic strings, or `#` comments.
+        multiline_delim = advance_multiline_delim(line, None);
+    }
+
+    if profile_legacy_lines.is_empty() {
+        return Ok(None);
+    }
+
+    let mut replacements: std::collections::HashMap<usize, (usize, usize)> =
+        std::collections::HashMap::new();
+    let mut deletions: std::collections::HashSet<usize> = std::collections::HashSet::new();
+
+    for (prof, hits) in profile_legacy_lines {
+        let has_browser = profile_has_browser.get(&prof).copied().unwrap_or(false);
+        if has_browser {
+            for (idx, _, _) in hits {
+                deletions.insert(idx);
+            }
+        } else if let Some((first, rest)) = hits.split_first() {
+            replacements.insert(first.0, (first.1, first.2));
+            for (idx, _, _) in rest {
+                deletions.insert(*idx);
+            }
+        }
+    }
+
+    let mut out = String::with_capacity(raw.len());
+    for (idx, line) in lines.iter().enumerate() {
+        if deletions.contains(&idx) {
+            continue;
+        }
+        if let Some(&(start, end)) = replacements.get(&idx) {
+            out.push_str(&line[..start]);
+            out.push_str("browser_backend");
+            out.push_str(&line[end..]);
+        } else {
+            out.push_str(line);
+        }
+    }
+
+    // Fail-safe: ensure migrated output remains valid TOML before touching disk.
+    toml::from_str::<toml::Value>(&out)
+        .context("migrated config.toml failed TOML syntax verification")?;
+    Ok(Some(out))
+}
+
+/// Idempotently migrate legacy profile keys in `config_path` (resolving symlinks first,
+/// backing up alongside the target, and writing atomically while preserving file permissions,
+/// defaulting to `0600` on Unix).
+pub fn migrate_legacy_profile_keys(config_path: &Path) -> Result<bool> {
+    if !config_path.is_file() {
+        return Ok(false);
+    }
+    let target_path = fs::canonicalize(config_path)
+        .with_context(|| format!("failed to resolve symlink for {}", config_path.display()))?;
+    let raw = fs::read_to_string(&target_path)
+        .with_context(|| format!("failed to read {}", target_path.display()))?;
+    let Some(updated) = migrate_legacy_profile_keys_in_toml(&raw)? else {
+        return Ok(false);
+    };
+
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(&target_path)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0o600)
+    };
+
+    let parent = target_path.parent().unwrap_or_else(|| Path::new("."));
+    let fname = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    let ts = Utc::now().timestamp();
+    let backup_path = parent.join(format!("{fname}.bak.{ts}"));
+    {
+        let mut bf = File::create(&backup_path)
+            .with_context(|| format!("failed to create backup {}", backup_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&backup_path, fs::Permissions::from_mode(mode));
+        }
+        bf.write_all(raw.as_bytes())
+            .with_context(|| format!("failed to write backup {}", backup_path.display()))?;
+        bf.sync_all()
+            .with_context(|| format!("failed to sync backup {}", backup_path.display()))?;
+    }
+
+    let tmp_path = parent.join(format!(".{fname}.migrate.{}.tmp", Uuid::new_v4().simple()));
+    let write_res = (|| -> Result<()> {
+        let mut tf = File::create(&tmp_path)
+            .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode));
+        }
+        tf.write_all(updated.as_bytes())
+            .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
+        tf.sync_all()
+            .with_context(|| format!("failed to sync temp file {}", tmp_path.display()))?;
+        drop(tf);
+        fs::rename(&tmp_path, &target_path).with_context(|| {
+            format!(
+                "failed to rename {} -> {}",
+                tmp_path.display(),
+                target_path.display()
+            )
+        })?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(true)
+}
+
 /// Run `tau update` using the real OS service manager and production GitHub API base URL.
 pub async fn run_update(opts: &UpdateOptions) -> Result<UpdateOutcome> {
     let partial = load_partial_config(&opts.config_path);
@@ -2625,6 +2987,26 @@ async fn run_update_with_runtime_inner(
     let staged_version =
         verify_staged_binary(&staging_path, &expanded_config_path, opts.skip_config_check).await?;
     let effective_target_version = target_version.or(Some(staged_version));
+    let is_downgrade = effective_target_version
+        .as_deref()
+        .is_some_and(|v| is_downgrade_version(&runtime.current_version, v));
+
+    // Migrate legacy profile keys only after the staged binary passes verification, and never
+    // on downgrades (where the older binary would ignore the renamed key).
+    if !opts.check && !is_downgrade && expanded_config_path.is_file() {
+        match migrate_legacy_profile_keys(&expanded_config_path) {
+            Ok(true) => info!(
+                path = %expanded_config_path.display(),
+                "migrated legacy profile keys in config.toml"
+            ),
+            Ok(false) => {}
+            Err(err) => warn!(
+                path = %expanded_config_path.display(),
+                error = %err,
+                "failed to migrate legacy profile keys in config.toml"
+            ),
+        }
+    }
     // Compute SHA-256 of the actual staged binary (extracted from tarball & post-codesign) so
     // RestartMarker verification compares binary-to-binary instead of tarball-to-binary.
     let installed_sha256 = sha256_file(&staging_path)
@@ -4547,5 +4929,173 @@ mod tests {
             is_verification_failure(&bad_bin_err),
             "non-ETXTBSY exec failures must remain pinned verification failures"
         );
+    }
+
+    #[test]
+    fn migrate_legacy_profile_keys_moves_solveit_backend_and_preserves_comments() {
+        let raw = "\
+# Top comment
+[hub]
+name = \"test\"
+
+[profiles.main]
+workspace = \"/tmp/ws\"
+# keep this comment
+solveit_backend = \"agy_claude_sonnet\" # inline comment
+primary_backend = \"agy_neon_low\"
+
+[profiles.main.permissions]
+mode = \"orchestrator\"
+";
+        let migrated = migrate_legacy_profile_keys_in_toml(raw)
+            .expect("migration succeeds")
+            .expect("should report change");
+        assert!(migrated.contains("# Top comment"));
+        assert!(migrated.contains("# keep this comment"));
+        assert!(migrated.contains("browser_backend = \"agy_claude_sonnet\" # inline comment"));
+        assert!(!migrated.contains("solveit_backend"));
+        assert!(migrated.contains("[profiles.main.permissions]"));
+        // Second pass is idempotent no-op.
+        assert_eq!(
+            migrate_legacy_profile_keys_in_toml(&migrated).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn migrate_legacy_profile_keys_drops_legacy_when_browser_backend_present() {
+        let raw = "\
+[profiles.main]
+browser_backend = \"claude_pro\"
+solveit_backend = \"agy_claude_sonnet\"
+primary_backend = \"agy_neon_low\"
+
+[profiles.other]
+\"solveit_backend\" = \"codex\"
+";
+        let migrated = migrate_legacy_profile_keys_in_toml(raw)
+            .expect("migration succeeds")
+            .expect("should report change");
+        assert!(migrated.contains("browser_backend = \"claude_pro\""));
+        assert!(!migrated.contains("solveit_backend"));
+        assert!(migrated.contains("browser_backend = \"codex\""));
+        assert_eq!(
+            migrate_legacy_profile_keys_in_toml(&migrated).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn migrate_legacy_profile_keys_noop_when_absent_and_writes_backup_when_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        let clean = "[profiles.main]\nbrowser_backend = \"claude_pro\"\n";
+        fs::write(&cfg_path, clean).unwrap();
+        assert!(!migrate_legacy_profile_keys(&cfg_path).unwrap());
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), clean);
+
+        let legacy = "[profiles.main]\n# note\nsolveit_backend = \"claude_pro\"\n";
+        fs::write(&cfg_path, legacy).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(migrate_legacy_profile_keys(&cfg_path).unwrap());
+        let after = fs::read_to_string(&cfg_path).unwrap();
+        assert!(after.contains("browser_backend = \"claude_pro\""));
+        assert!(!after.contains("solveit_backend"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let backups: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".bak."))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read_to_string(backups[0].path()).unwrap(), legacy);
+    }
+
+    #[test]
+    fn migrate_legacy_profile_keys_ignores_triple_quotes_in_literals_and_comments() {
+        let raw = "\
+[hub]
+note = '\"\"\"'
+name = \"test\" # \"\"\"
+quoted = \"contains \\\"\\\"\\\" inside\" # '''
+
+[profiles.main]
+solveit_backend = \"claude_pro\"
+";
+        let migrated = migrate_legacy_profile_keys_in_toml(raw)
+            .expect("migration succeeds")
+            .expect("should migrate despite triple quotes in literal/comment/basic string");
+        assert!(migrated.contains("browser_backend = \"claude_pro\""));
+        assert!(!migrated.contains("solveit_backend"));
+        assert!(migrated.contains("note = '\"\"\"'"));
+        assert!(migrated.contains("name = \"test\" # \"\"\""));
+
+        // Real multiline string spanning lines must still mask fake headers inside it.
+        let masked = "\
+[hub]
+desc = \"\"\"
+[profiles.fake]
+solveit_backend = \"ignore_me\"
+\"\"\"
+
+[profiles.real]
+solveit_backend = \"claude_pro\"
+";
+        let migrated_masked = migrate_legacy_profile_keys_in_toml(masked)
+            .expect("migration succeeds")
+            .expect("should migrate real profile only");
+        assert!(migrated_masked.contains("[profiles.fake]\nsolveit_backend = \"ignore_me\""));
+        assert!(migrated_masked.contains("[profiles.real]\nbrowser_backend = \"claude_pro\""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migrate_legacy_profile_keys_preserves_symlink_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dotfiles_dir = tmp.path().join("dotfiles");
+        let cfg_dir = tmp.path().join("config");
+        fs::create_dir_all(&dotfiles_dir).unwrap();
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let real_cfg = dotfiles_dir.join("config.toml");
+        let link_cfg = cfg_dir.join("config.toml");
+        let legacy = "[profiles.main]\nsolveit_backend = \"claude_pro\"\n";
+        fs::write(&real_cfg, legacy).unwrap();
+        std::os::unix::fs::symlink(&real_cfg, &link_cfg).unwrap();
+
+        assert!(migrate_legacy_profile_keys(&link_cfg).unwrap());
+        assert!(
+            fs::symlink_metadata(&link_cfg)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlinked config path must remain a symlink"
+        );
+        assert!(fs::read_to_string(&real_cfg)
+            .unwrap()
+            .contains("browser_backend = \"claude_pro\""));
+        let dotfile_backups: Vec<_> = fs::read_dir(&dotfiles_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".bak."))
+            .collect();
+        assert_eq!(dotfile_backups.len(), 1);
+    }
+
+    #[test]
+    fn is_downgrade_version_handles_tau_prefix_and_v_prefix() {
+        assert!(is_downgrade_version("0.6.7", "tau 0.6.6"));
+        assert!(is_downgrade_version("0.6.7", "v0.6.6"));
+        assert!(!is_downgrade_version("0.6.6", "tau 0.6.7"));
+        assert!(!is_downgrade_version("0.6.6", "tau 0.6.6"));
+        assert!(!is_downgrade_version("0.6.6", "tau unknown"));
     }
 }

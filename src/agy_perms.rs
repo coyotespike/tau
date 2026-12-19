@@ -36,7 +36,7 @@ const TAU_SEED_SUBCOMMANDS: [&str; 18] = [
     "kv",
     "skills",
     "peer",
-    "solveit",
+    "browser",
     "intent",
     "schedule",
 ];
@@ -59,7 +59,7 @@ pub const ORCHESTRATOR_TAU_SUBCOMMANDS: [&str; 19] = [
     "send",
     "send-media",
     "skills",
-    "solveit",
+    "browser",
     "intent",
     "schedule",
 ];
@@ -127,7 +127,7 @@ pub fn format_orchestrator_session_note(
 ) -> String {
     let worker_desc = worker_mode.map(|m| m.as_str()).unwrap_or("trusted");
     format!(
-        "[Runtime permissions: orchestrator mode — read-only workspace + memory writes + fast `tau` CLI commands only (use `BypassSandbox=true` for allowlisted `tau` CLI commands if the sandbox blocks `~/.config/tau` or localhost HTTP). Rules: (1) run strictly ONE allowlisted `tau` command per `run_command` call — no shell chaining, pipes, or redirection (`&&`, `;`, `|`, `>`, `<`); (2) `~/.config/tau` and files outside the workspace are forbidden to `read_file` (use `tau status`, `tau doctor`, `tau peer list`, or delegate instead); (3) direct shell/code/file edits outside memory and `tau board approve` are auto-denied here — delegate heavy work with `tau delegate --profile {profile_name} --prompt '...'` (prefer single quotes so backticks, `<`/`>`, `;`, `|`, and `$(...)` stay literal; background workers run with `{worker_desc}` permissions). Auto-recovery: if a worker fails, times out, returns empty, or stalls on a soft obstacle, diagnose and immediately re-delegate with a distinct approach (`--retry-of <job_id>`, alternate `--backend` only if not user-pinned) without asking the user; if a worker hits a CAPTCHA/browser gate or `[ESCALATE_SOLVEIT: ...]`, immediately re-delegate via `tau solveit --profile {profile_name} --task '...' --retry-of <job_id>`. Respect `AGENTS.md` Change Boundary hard stops (ask first before real spend/payment, data/history loss or irreversible actions, weakening security or self-escalation, public/external actions, interrupting active services, overriding deliberate restrictions, or genuinely ambiguous intent).]"
+        "[Runtime permissions: orchestrator mode — read-only workspace + memory writes + fast `tau` CLI commands only (use `BypassSandbox=true` for allowlisted `tau` CLI commands if the sandbox blocks `~/.config/tau` or localhost HTTP). Rules: (1) run strictly ONE allowlisted `tau` command per `run_command` call — no shell chaining, pipes, or redirection (`&&`, `;`, `|`, `>`, `<`); (2) `~/.config/tau` and files outside the workspace are forbidden to `read_file` (use `tau status`, `tau doctor`, `tau peer list`, or delegate instead); (3) direct shell/code/file edits outside memory and `tau board approve` are auto-denied here — delegate heavy work with `tau delegate --profile {profile_name} --prompt '...'` (prefer single quotes so backticks, `<`/`>`, `;`, `|`, and `$(...)` stay literal; background workers run with `{worker_desc}` permissions). Auto-recovery: if a worker fails, times out, returns empty, or stalls on a soft obstacle, diagnose and immediately re-delegate with a distinct approach (`--retry-of <job_id>`, alternate `--backend` only if not user-pinned) without asking the user; if a worker hits a CAPTCHA/browser gate or `[ESCALATE_BROWSER: ...]`, immediately re-delegate via `tau browser --profile {profile_name} --task '...' --retry-of <job_id>`. Respect `AGENTS.md` Change Boundary hard stops (ask first before real spend/payment, data/history loss or irreversible actions, weakening security or self-escalation, public/external actions, interrupting active services, overriding deliberate restrictions, or genuinely ambiguous intent).]"
     )
 }
 
@@ -431,6 +431,10 @@ pub fn check_orchestrator_tau_command_line(
         if sub == "board" && board_action_is_approve(&argv[2..]) {
             return OrchestratorCommandCheck::DisallowedTauSubcommand("board approve".to_string());
         }
+        // `tau browser setup` mutates external MCP configuration and is disallowed in orchestrator mode.
+        if sub == "browser" && browser_args_is_setup(&argv[2..]) {
+            return OrchestratorCommandCheck::DisallowedTauSubcommand("browser setup".to_string());
+        }
         // Public GitHub issue submission (`tau report --github --confirm`) is owner-only,
         // `--observed-file` is blocked in orchestrator mode to prevent out-of-sandbox file reads,
         // and `--repo` is restricted to `DEFAULT_REPORT_REPO` so `gh issue list` cannot probe
@@ -518,6 +522,57 @@ fn board_action_is_approve(rest: &[String]) -> bool {
     false
 }
 
+/// Inspect `tau browser ...` trailing arguments (skipping `--config`/`-c`) and return `true` if
+/// the invocation targets the `setup` subcommand (which mutates MCP config).
+fn browser_args_is_setup(rest: &[String]) -> bool {
+    let mut i = 0;
+    while i < rest.len() {
+        let tok = rest[i].as_str();
+        if tok == "--config" || tok == "-c" {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with("--config=") {
+            i += 1;
+            continue;
+        }
+        if matches!(
+            tok,
+            "--task"
+                | "--url"
+                | "--done"
+                | "--profile"
+                | "--retry-of"
+                | "--workspace"
+                | "--backend"
+                | "--chat-id"
+                | "--notify"
+                | "--token-name"
+                | "--token-env"
+                | "--wait"
+        ) || tok.starts_with("--task=")
+            || tok.starts_with("--url=")
+            || tok.starts_with("--done=")
+            || tok.starts_with("--profile=")
+            || tok.starts_with("--retry-of=")
+            || tok.starts_with("--workspace=")
+            || tok.starts_with("--backend=")
+            || tok.starts_with("--chat-id=")
+            || tok.starts_with("--notify=")
+            || tok.starts_with("--token-name=")
+            || tok.starts_with("--token-env=")
+        {
+            return false;
+        }
+        if tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return tok.eq_ignore_ascii_case("setup");
+    }
+    false
+}
+
 /// Check whether a raw shell command line is strictly a single invocation of an allowlisted
 /// `ORCHESTRATOR_TAU_SUBCOMMANDS` command with zero shell chaining, redirection, or command
 /// substitution. Works seamlessly with multiline `--prompt` arguments, POSIX single quotes,
@@ -575,6 +630,11 @@ pub fn describe_orchestrator_denial_reason(
                 OrchestratorCommandCheck::MissingTauSubcommand => format!(
                     "`tau` requires an allowlisted subcommand (e.g. `tau delegate --profile {profile_name} --prompt '...'`)"
                 ),
+                OrchestratorCommandCheck::DisallowedTauSubcommand(sub)
+                    if sub == "browser setup" =>
+                {
+                    "`tau browser setup` modifies MCP configuration and is disallowed in orchestrator mode; use `tau browser --profile <p> --task '...'` for browser tasks".to_string()
+                }
                 OrchestratorCommandCheck::DisallowedTauSubcommand(sub)
                     if sub == "board approve" =>
                 {
@@ -938,9 +998,9 @@ pub fn collect_managed_plans(
                 backend_ids.push(wb.as_str());
             }
         }
-        if let Some(ref sb) = profile.solveit_backend {
-            if !backend_ids.contains(&sb.as_str()) {
-                backend_ids.push(sb.as_str());
+        if let Some(ref bb) = profile.browser_backend {
+            if !backend_ids.contains(&bb.as_str()) {
+                backend_ids.push(bb.as_str());
             }
         }
         if let Some(ref rb) = profile.self_review.backend {
@@ -1364,8 +1424,12 @@ fn build_plan_from_sources(
             // M4 / P0-2: never statically allow `tau board*` or `tau report*` so flag-first or
             // dangerous-flag forms (`tau board --db /path approve <id>`, `tau report --github --confirm`)
             // always hit runtime ACP inspection (`check_orchestrator_tau_command_line`), which
-            // auto-approves safe invocations while blocking owner-only actions.
-            if *sub == "board" || *sub == "report" {
+            // auto-approves safe invocations while blocking owner-only actions. Also skip `browser`
+            // outside `Trusted` so `Orchestrator` and `Managed` keep `tau browser setup` denied.
+            if *sub == "board"
+                || *sub == "report"
+                || (*sub == "browser" && mode != AgyPermissionMode::Trusted)
+            {
                 continue;
             }
             if mode == AgyPermissionMode::Orchestrator {
@@ -1382,7 +1446,10 @@ fn build_plan_from_sources(
             let exe_str = exe.display().to_string();
             if !exe_str.is_empty() && exe_str != "tau" {
                 for sub in subs {
-                    if *sub == "board" || *sub == "report" {
+                    if *sub == "board"
+                        || *sub == "report"
+                        || (*sub == "browser" && mode != AgyPermissionMode::Trusted)
+                    {
                         continue;
                     }
                     if mode == AgyPermissionMode::Orchestrator {
@@ -1409,6 +1476,27 @@ fn build_plan_from_sources(
     let mut deny_rules: Vec<String> = Vec::new();
     for raw in &raw_deny {
         push_unique(&mut deny_rules, raw.trim().to_string());
+    }
+    if matches!(
+        mode,
+        AgyPermissionMode::Orchestrator | AgyPermissionMode::Managed
+    ) {
+        push_unique(&mut deny_rules, "command(tau browser setup)".to_string());
+        push_unique(&mut deny_rules, "command(tau browser setup*)".to_string());
+        push_unique(&mut deny_rules, "unsandboxed(tau browser setup)".to_string());
+        push_unique(&mut deny_rules, "unsandboxed(tau browser setup*)".to_string());
+        if let Some(exe) = tau_exe_override
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_exe().ok())
+        {
+            let exe_str = exe.display().to_string();
+            if !exe_str.is_empty() && exe_str != "tau" {
+                push_unique(&mut deny_rules, format!("command({exe_str} browser setup)"));
+                push_unique(&mut deny_rules, format!("command({exe_str} browser setup*)"));
+                push_unique(&mut deny_rules, format!("unsandboxed({exe_str} browser setup)"));
+                push_unique(&mut deny_rules, format!("unsandboxed({exe_str} browser setup*)"));
+            }
+        }
     }
     if mode == AgyPermissionMode::Locked {
         if let Some(ref home) = target_home {
@@ -2125,7 +2213,20 @@ primary_backend = "agy"
         );
 
         assert_eq!(plan.ask_rules, vec!["command(git push --force*)"]);
-        assert_eq!(plan.deny_rules, vec!["command(rm -rf /*)"]);
+        assert_eq!(
+            plan.deny_rules,
+            vec![
+                "command(rm -rf /*)",
+                "command(tau browser setup)",
+                "command(tau browser setup*)",
+                "unsandboxed(tau browser setup)",
+                "unsandboxed(tau browser setup*)",
+                "command(/opt/bin/tau browser setup)",
+                "command(/opt/bin/tau browser setup*)",
+                "unsandboxed(/opt/bin/tau browser setup)",
+                "unsandboxed(/opt/bin/tau browser setup*)",
+            ]
+        );
     }
 
     #[test]
@@ -3363,6 +3464,10 @@ sandbox = true
         // 2. Multiline --prompt inside single quotes (all metacharacters literal), safe double
         // quotes, POSIX single-quote apostrophe escape, and backslash line continuation
         assert!(is_orchestrator_allowed_tau_command_line(
+            "tau browser --profile main --task 'complete setup'",
+            &allowed_exes,
+        ));
+        assert!(is_orchestrator_allowed_tau_command_line(
             "tau delegate --profile main --prompt \"Line 1\nLine 2: run cargo test && cargo clippy\"",
             &allowed_exes,
         ));
@@ -3453,6 +3558,9 @@ sandbox = true
             "(tau status)",
             "{ tau status; }",
             // Non-allowlisted tau subcommands
+            "tau browser setup",
+            "tau browser setup --dry-run",
+            "tau browser --config /tmp/x.toml setup",
             "tau update",
             "tau run",
             "tau init",
@@ -3764,5 +3872,115 @@ mode = "orchestrator"
             "static deny_rules should block `tau report --confirm`: {:?}",
             plan.deny_rules
         );
+    }
+
+    #[test]
+    fn browser_setup_allowed_in_trusted_and_denied_in_managed_and_orchestrator() {
+        let fake_exe = Path::new("/opt/bin/tau");
+        let allowed_exes = vec![fake_exe.to_path_buf()];
+
+        // Orchestrator runtime check allows bare `tau browser --profile p --task ...`
+        assert_eq!(
+            check_orchestrator_tau_command_line(
+                "tau browser --profile p --task 'check status'",
+                &allowed_exes,
+            ),
+            OrchestratorCommandCheck::Allowed
+        );
+        // Orchestrator runtime check blocks `browser setup`
+        assert_eq!(
+            check_orchestrator_tau_command_line(
+                "tau browser setup --cdp-url http://127.0.0.1:9333",
+                &allowed_exes,
+            ),
+            OrchestratorCommandCheck::DisallowedTauSubcommand("browser setup".to_string())
+        );
+
+        let setup_denies = [
+            "command(tau browser setup)",
+            "command(tau browser setup*)",
+            "unsandboxed(tau browser setup)",
+            "unsandboxed(tau browser setup*)",
+            "command(/opt/bin/tau browser setup)",
+            "command(/opt/bin/tau browser setup*)",
+            "unsandboxed(/opt/bin/tau browser setup)",
+            "unsandboxed(/opt/bin/tau browser setup*)",
+        ];
+
+        for mode in ["managed", "trusted"] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            std::fs::create_dir_all(&ws).unwrap();
+            let raw = format!(
+                r#"
+[hub]
+name = "test-hub"
+state_db = "{}"
+[security]
+allowed_telegram_user_ids = [123456789]
+[backends.agy]
+kind = "acp"
+command = "/usr/local/bin/agy"
+args = ["acp"]
+[profiles.main]
+enabled = true
+workspace = "{}"
+primary_backend = "agy"
+[profiles.main.permissions]
+mode = "{mode}"
+"#,
+                tmp.path().join("tau.sqlite").display(),
+                ws.display()
+            );
+            let cfg = ResolvedConfig::from_raw(toml::from_str(&raw).unwrap()).unwrap();
+            let plan = resolve_managed_plan(
+                &cfg,
+                "main",
+                &cfg.raw.profiles["main"],
+                "agy",
+                &cfg.raw.backends["agy"],
+                Some(tmp.path()),
+                Some(fake_exe),
+            )
+            .unwrap()
+            .unwrap();
+            if mode == "managed" {
+                assert!(
+                    !plan
+                        .allow_rules
+                        .iter()
+                        .any(|r| r.contains("tau browser*") || r.contains("/opt/bin/tau browser*")),
+                    "mode=managed must omit unchecked browser* allow rules: {:?}",
+                    plan.allow_rules
+                );
+                for expected in setup_denies {
+                    assert!(
+                        plan.deny_rules.iter().any(|r| r == expected),
+                        "mode=managed missing deny rule `{expected}`: {:?}",
+                        plan.deny_rules
+                    );
+                }
+            } else {
+                for expected in [
+                    "command(tau browser*)",
+                    "unsandboxed(tau browser*)",
+                    "command(/opt/bin/tau browser*)",
+                    "unsandboxed(/opt/bin/tau browser*)",
+                ] {
+                    assert!(
+                        plan.allow_rules.iter().any(|r| r == expected),
+                        "mode=trusted missing allow rule `{expected}`: {:?}",
+                        plan.allow_rules
+                    );
+                }
+                for forbidden in setup_denies {
+                    assert!(
+                        !plan.deny_rules.iter().any(|r| r == forbidden),
+                        "mode=trusted must not deny `{forbidden}`: {:?}",
+                        plan.deny_rules
+                    );
+                }
+            }
+        }
     }
 }

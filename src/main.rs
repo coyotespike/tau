@@ -48,11 +48,12 @@ use tau::schedules::{compute_next_run_unix, resolve_schedule_tz, run_scheduler_l
 use tau::self_review::{rollback_review_snapshot, state_dir_from_db_path};
 use tau::session::ProfileRunner;
 use tau::skills_audit::{audit_skill_roots, format_skills_audit_report};
-use tau::solveit::{build_solveit_prompt, default_solveit_backend};
+use tau::browser::{build_browser_prompt, configured_browser_sites, default_browser_backend};
 use tau::telegram::TelegramClient;
 use tau::update::{
-    auto_update_target_minute_of_day, format_minute_of_day, run_auto_update_loop, run_update,
-    UpdateOptions, UpdateStatus, AUTO_UPDATE_KV_LAST_CHECKED_DATE, AUTO_UPDATE_KV_LAST_FAILED_TAG,
+    auto_update_target_minute_of_day, format_minute_of_day, migrate_legacy_profile_keys,
+    run_auto_update_loop, run_update, UpdateOptions, UpdateStatus,
+    AUTO_UPDATE_KV_LAST_CHECKED_DATE, AUTO_UPDATE_KV_LAST_FAILED_TAG,
 };
 use tau::usage::{collect_usage_report, format_usage_telegram};
 use tau::usage_card::render_usage_card_png;
@@ -205,48 +206,6 @@ enum Commands {
         /// Optional Kanban board card ID linked to this job (receives `--verify` proofs in `task_proofs`)
         #[arg(long = "card-id")]
         card_id: Option<String>,
-        /// Poll `/jobs/{job_id}` until the background job finishes
-        #[arg(long, default_value_t = false)]
-        wait: bool,
-        #[arg(long)]
-        token_name: Option<String>,
-        /// Optional env var name holding the Bearer token directly
-        #[arg(long)]
-        token_env: Option<String>,
-    },
-    /// Delegate a browser/captcha-gated task to a background worker (Sonnet backend by default)
-    /// with the built-in SOLVEIT authorization preamble. Same `/delegate` path and token
-    /// scoping as `tau delegate`. Backend default: profile `solveit_backend`, else the first
-    /// configured backend whose name contains "sonnet", else the profile's `worker_backend`.
-    Solveit {
-        #[arg(long)]
-        profile: String,
-        /// What to get done
-        #[arg(long)]
-        task: String,
-        /// Target page URL
-        #[arg(long)]
-        url: Option<String>,
-        /// Done condition (e.g. "g-recaptcha-response length > 0 and page advanced")
-        #[arg(long)]
-        done: Option<String>,
-        /// Optional parent job_id when escalating a blocked job to `tau solveit`
-        #[arg(long = "retry-of")]
-        retry_of: Option<String>,
-        #[arg(long)]
-        workspace: Option<PathBuf>,
-        #[arg(long)]
-        backend: Option<String>,
-        #[arg(long)]
-        chat_id: Option<i64>,
-        #[arg(
-            long,
-            default_value_t = true,
-            default_missing_value = "true",
-            num_args = 0..=1,
-            action = ArgAction::Set
-        )]
-        notify: bool,
         /// Poll `/jobs/{job_id}` until the background job finishes
         #[arg(long, default_value_t = false)]
         wait: bool,
@@ -506,10 +465,47 @@ enum Commands {
         #[command(subcommand)]
         action: SkillsAction,
     },
-    /// Optional headless browser MCP setup helper (`agy mcp add` for Chrome DevTools CDP)
+    /// Delegate a browser task (with standing scope/method/checkout preamble and optional
+    /// `[browser].sites`) or run `tau browser setup` to register Chrome DevTools MCP.
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Browser {
         #[command(subcommand)]
-        action: BrowserAction,
+        action: Option<BrowserAction>,
+        #[arg(long, required = true)]
+        profile: Option<String>,
+        /// What to get done
+        #[arg(long, required = true)]
+        task: Option<String>,
+        /// Target page URL
+        #[arg(long)]
+        url: Option<String>,
+        /// Done condition
+        #[arg(long)]
+        done: Option<String>,
+        /// Optional parent job_id when escalating a blocked job to `tau browser`
+        #[arg(long = "retry-of")]
+        retry_of: Option<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        backend: Option<String>,
+        #[arg(long)]
+        chat_id: Option<i64>,
+        #[arg(
+            long,
+            default_missing_value = "true",
+            num_args = 0..=1,
+            action = ArgAction::Set
+        )]
+        notify: Option<bool>,
+        /// Poll `/jobs/{job_id}` until the background job finishes
+        #[arg(long, default_value_t = false)]
+        wait: bool,
+        #[arg(long)]
+        token_name: Option<String>,
+        /// Optional env var name holding the Bearer token directly
+        #[arg(long)]
+        token_env: Option<String>,
     },
     /// A2A peer comms over Tailscale/HTTP (`list`, `ping`, `card`, `comment`, `status`, `delegate`)
     Peer {
@@ -1310,8 +1306,12 @@ async fn main() -> Result<()> {
         return run_schedule_command(&state_db_path, &cli.config, action).await;
     }
 
-    // Handle `tau browser` before strict config loading so `--cdp-url` works standalone.
-    if let Commands::Browser { action } = cli.command {
+    // Handle `tau browser setup` before strict config loading so `--cdp-url` works standalone.
+    if let Commands::Browser {
+        action: Some(action),
+        ..
+    } = cli.command
+    {
         return run_browser_command(&cli.config, action);
     }
 
@@ -1504,6 +1504,28 @@ async fn main() -> Result<()> {
             }
         }
         return Ok(());
+    }
+
+    // Seamless first-boot migration after upgrading from v0.6.6 (before strict config parsing).
+    if matches!(cli.command, Commands::Run) {
+        if let Ok(expanded_cfg) = expand_tilde(&cli.config) {
+            if expanded_cfg.is_file()
+                && std::fs::read_to_string(&expanded_cfg)
+                    .is_ok_and(|raw| raw.contains("solveit_backend"))
+            {
+                match migrate_legacy_profile_keys(&expanded_cfg) {
+                    Ok(true) => eprintln!(
+                        "migrated legacy profile keys in {} (backup written)",
+                        expanded_cfg.display()
+                    ),
+                    Ok(false) => {}
+                    Err(err) => eprintln!(
+                        "warning: failed to migrate legacy profile keys in {}: {err}",
+                        expanded_cfg.display()
+                    ),
+                }
+            }
+        }
     }
 
     let cfg = ResolvedConfig::load(&cli.config)?;
@@ -1887,7 +1909,8 @@ async fn main() -> Result<()> {
             )
             .await
         }
-        Commands::Solveit {
+        Commands::Browser {
+            action: None,
             profile,
             task,
             url,
@@ -1901,8 +1924,11 @@ async fn main() -> Result<()> {
             token_name,
             token_env,
         } => {
-            let prompt = build_solveit_prompt(&task, url.as_deref(), done.as_deref());
-            let backend = backend.or_else(|| default_solveit_backend(&cfg.raw, &profile));
+            let profile = profile.context("--profile is required for `tau browser --task`")?;
+            let task = task.context("--task is required for `tau browser` (or use `tau browser setup ...`)")?;
+            let sites = configured_browser_sites(&cfg.raw);
+            let prompt = build_browser_prompt(&task, url.as_deref(), done.as_deref(), &sites);
+            let backend = backend.or_else(|| default_browser_backend(&cfg.raw, &profile));
             run_delegate(
                 &cfg,
                 DelegateCall {
@@ -1911,7 +1937,7 @@ async fn main() -> Result<()> {
                     workspace,
                     backend,
                     chat_id,
-                    notify,
+                    notify: notify.unwrap_or(true),
                     verify_cmd: None,
                     done_when: done,
                     max_nudges: None,
@@ -2535,7 +2561,9 @@ async fn main() -> Result<()> {
         | Commands::Schedule { .. }
         | Commands::Skills { .. }
         | Commands::Report { .. }
-        | Commands::Browser { .. }
+        | Commands::Browser {
+            action: Some(_), ..
+        }
         | Commands::Memory { .. }
         | Commands::Search { .. }
         | Commands::Doctor { .. }
@@ -2901,7 +2929,7 @@ fn resolve_scoped_token(
     Ok((http_cfg.bind.clone(), secret.clone()))
 }
 
-/// Arguments shared by `tau delegate` and `tau solveit`; both submit through `POST /delegate`.
+/// Arguments shared by `tau delegate` and `tau browser`; both submit through `POST /delegate`.
 struct DelegateCall {
     profile: String,
     prompt: String,
@@ -5217,12 +5245,13 @@ mod tests {
         assert!(matches!(
             br.command,
             Commands::Browser {
-                action: BrowserAction::Setup {
+                action: Some(BrowserAction::Setup {
                     cdp_url: Some(_),
                     background_new_pages: true,
                     dry_run: true,
                     ..
-                }
+                }),
+                ..
             }
         ));
 
@@ -5381,18 +5410,18 @@ mod tests {
     }
 
     #[test]
-    fn cli_parses_solveit_subcommand_flags() {
+    fn cli_parses_browser_task_flags() {
         let cli = Cli::try_parse_from([
             "tau",
-            "solveit",
+            "browser",
             "--profile",
             "default",
             "--task",
-            "register for the example portal",
+            "order item on the example portal",
             "--url",
-            "https://example.com/register",
+            "https://example.com/checkout",
             "--done",
-            "g-recaptcha-response length > 0",
+            "order confirmation shown",
             "--backend",
             "agy_claude_sonnet",
             "--chat-id",
@@ -5408,7 +5437,8 @@ mod tests {
         .unwrap();
 
         match cli.command {
-            Commands::Solveit {
+            Commands::Browser {
+                action,
                 profile,
                 task,
                 url,
@@ -5422,28 +5452,30 @@ mod tests {
                 token_name,
                 token_env,
             } => {
-                assert_eq!(profile, "default");
-                assert_eq!(task, "register for the example portal");
-                assert_eq!(url.as_deref(), Some("https://example.com/register"));
-                assert_eq!(done.as_deref(), Some("g-recaptcha-response length > 0"));
+                assert!(action.is_none());
+                assert_eq!(profile.as_deref(), Some("default"));
+                assert_eq!(task.as_deref(), Some("order item on the example portal"));
+                assert_eq!(url.as_deref(), Some("https://example.com/checkout"));
+                assert_eq!(done.as_deref(), Some("order confirmation shown"));
                 assert_eq!(retry_of, None);
                 assert_eq!(workspace, None);
                 assert_eq!(backend.as_deref(), Some("agy_claude_sonnet"));
                 assert_eq!(chat_id, Some(42));
-                assert!(!notify);
+                assert_eq!(notify, Some(false));
                 assert!(wait);
                 assert_eq!(token_name.as_deref(), Some("ops"));
                 assert_eq!(token_env.as_deref(), Some("TAU_TOKEN"));
             }
-            other => panic!("expected Solveit subcommand, got {other:?}"),
+            other => panic!("expected Browser command, got {other:?}"),
         }
     }
 
     #[test]
-    fn cli_solveit_defaults_and_requires_task() {
-        let cli = Cli::try_parse_from(["tau", "solveit", "--profile", "p", "--task", "t"]).unwrap();
+    fn cli_browser_defaults_and_requires_task() {
+        let cli = Cli::try_parse_from(["tau", "browser", "--profile", "p", "--task", "t"]).unwrap();
         match cli.command {
-            Commands::Solveit {
+            Commands::Browser {
+                action,
                 url,
                 done,
                 backend,
@@ -5451,13 +5483,16 @@ mod tests {
                 wait,
                 ..
             } => {
+                assert!(action.is_none());
                 assert!(url.is_none() && done.is_none() && backend.is_none());
-                assert!(notify);
+                assert_eq!(notify, None);
                 assert!(!wait);
             }
-            other => panic!("expected Solveit subcommand, got {other:?}"),
+            other => panic!("expected Browser command, got {other:?}"),
         }
-        assert!(Cli::try_parse_from(["tau", "solveit", "--profile", "p"]).is_err());
+        assert!(Cli::try_parse_from(["tau", "browser", "--profile", "p"]).is_err());
+        assert!(Cli::try_parse_from(["tau", "browser"]).is_err());
+        assert!(Cli::try_parse_from(["tau", "browser", "setup", "--task", "t"]).is_err());
     }
 
     #[test]
@@ -5495,9 +5530,9 @@ mod tests {
             other => panic!("expected Delegate, got {other:?}"),
         }
 
-        let solve = Cli::try_parse_from([
+        let br = Cli::try_parse_from([
             "tau",
-            "solveit",
+            "browser",
             "--profile",
             "default",
             "--task",
@@ -5506,11 +5541,11 @@ mod tests {
             "job-abcdef12",
         ])
         .unwrap();
-        match solve.command {
-            Commands::Solveit { retry_of, .. } => {
+        match br.command {
+            Commands::Browser { retry_of, .. } => {
                 assert_eq!(retry_of.as_deref(), Some("job-abcdef12"));
             }
-            other => panic!("expected Solveit, got {other:?}"),
+            other => panic!("expected Browser, got {other:?}"),
         }
     }
 

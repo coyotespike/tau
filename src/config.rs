@@ -39,6 +39,8 @@ pub struct PeerConfig {
 pub struct BrowserConfig {
     #[serde(default)]
     pub cdp_url: Option<String>,
+    #[serde(default)]
+    pub sites: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -541,10 +543,10 @@ pub struct ProfileConfig {
     pub primary_backend: String,
     #[serde(default)]
     pub worker_backend: Option<String>,
-    /// Backend for `tau solveit` / `/solveit` jobs (default: first backend whose name contains
-    /// "sonnet", else `worker_backend`; see `solveit::default_solveit_backend`).
+    /// Backend for `tau browser` / `/browser` jobs (default: first backend whose name contains
+    /// "sonnet", else `worker_backend`; see `browser::default_browser_backend`).
     #[serde(default)]
-    pub solveit_backend: Option<String>,
+    pub browser_backend: Option<String>,
     #[serde(default)]
     pub fallback_backends: Vec<String>,
     #[serde(default)]
@@ -1022,12 +1024,12 @@ impl ResolvedConfig {
                     );
                 }
             }
-            if let Some(ref sb) = p.solveit_backend {
-                if !raw.backends.contains_key(sb) {
+            if let Some(ref bb) = p.browser_backend {
+                if !raw.backends.contains_key(bb) {
                     bail!(
-                        "profile '{}' references unknown solveit_backend '{}'",
+                        "profile '{}' references unknown browser_backend '{}'",
                         name,
-                        sb
+                        bb
                     );
                 }
             }

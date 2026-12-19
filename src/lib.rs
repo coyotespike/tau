@@ -22,7 +22,7 @@ pub mod schedules;
 pub mod self_review;
 pub mod session;
 pub mod skills_audit;
-pub mod solveit;
+pub mod browser;
 pub mod telegram;
 pub mod update;
 pub mod usage;

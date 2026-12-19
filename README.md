@@ -107,20 +107,20 @@ Every claim above maps to an automated test in [`tests/integration_tests.rs`](./
 - **`tau usage` / `/usage` / `GET /usage`** — Live quota usage and active backend cooldown report (`--json` for scripts, `/usage` in Telegram, or authenticated localhost `GET /usage`).
 - **`tau send` & `tau send-media`** — Direct Telegram text (`POST /send-message`) and photo/document/inline-video (`POST /send-media --kind photo|document|video`) delivery with quiet-hours support, idempotency keys, and workspace path/size guards.
 - **`tau watch`** — Lightweight log-file tailer with regex matching, rotation handling, and fenced prompt dispatch to localhost `POST /trigger`.
-- **`tau solveit` / `/solveit`** — `tau delegate` with a built-in captcha-authorization preamble and a Sonnet backend default (see below).
+- **`tau browser` / `/browser`** — `tau delegate` with standing browser/checkout scope and method notes, optional `[browser].sites`, and a Sonnet backend default (plus `tau browser setup` for MCP registration).
 - **`/jobs` (Interactive Live Card) & `GET /jobs`** — Mobile-friendly Telegram card listing one compact live line per active background worker (`🔄 job-xxxx · 4m · <current_activity>`) with inline **`Peek`**, **`Cancel`**, and **`Refresh`** buttons (in-place peek view with prompt preview, backend, elapsed time, recent progress events, and secret-scrubbed output tail) plus recent completed jobs below; `GET /jobs` and `GET /jobs/{id}` expose the same `current_activity` and `recent_events` fields.
 - **`tau trigger`** — OS-timer-friendly trigger client with `--wait`, `--until`, period-scoped `--idempotency-prefix` / `--idempotency-period`, and deterministic pre-dispatch gates via `--gate` + `--gate-mode` (`exit-code`, `json-key-change`, `int-gt-zero`).
 
-### `tau solveit`
-A thin wrapper over `tau delegate`: same `POST /delegate` call, same scoped token (`delegate`/`isolated` target), same origin policy. It prepends the fixed SOLVEIT preamble (`src/solveit.rs`: the operator's standing authorization to click "I'm not a robot" / solve captchas for his own accounts, scope limits, visible-Chrome-over-CDP method, report format) to the task fields and submits it as a background job.
+### `tau browser`
+A thin wrapper over `tau delegate`: same `POST /delegate` call, same scoped token (`delegate`/`isolated` target), same origin policy. It prepends the fixed browser preamble (`src/browser.rs`: scope limits, visible-Chrome-over-CDP method, Link checkout instructions for explicitly directed purchases, and report format) plus any configured `[browser].sites` to the task fields and submits it as a background job. `tau browser setup` remains available to register Chrome DevTools MCP with `agy mcp add`.
 
 ```bash
-tau solveit --profile <p> --task "<what to get done>" [--url <url>] [--done "<done condition>"] \
+tau browser --profile <p> --task "<what to get done>" [--url <url>] [--done "<done condition>"] \
   [--backend <b>] [--workspace <dir>] [--wait] [--chat-id <id>] [--notify true|false] \
   [--token-name <name> | --token-env <ENV>]
 ```
 
-Backend default (when `--backend` is omitted): the profile's `solveit_backend`, else the first configured backend (alphabetical config key order) whose name contains `sonnet` (e.g. `agy_claude_sonnet`), else the profile's `worker_backend`, else the daemon's normal delegate default (primary backend). The chosen backend's `allowed_origins` must still admit `delegate`/`trigger` (CLI) or `telegram` (`/solveit`). Telegram: `/solveit <task>` works like `/bg` with the preamble and the same backend default.
+Backend default (when `--backend` is omitted): the profile's `browser_backend`, else the first configured backend (alphabetical config key order) whose name contains `sonnet` (e.g. `agy_claude_sonnet`), else the profile's `worker_backend`, else the daemon's normal delegate default (primary backend). The chosen backend's `allowed_origins` must still admit `delegate`/`trigger` (CLI) or `telegram` (`/browser`). Telegram: `/browser <task>` works like `/bg` with the preamble and the same backend default.
 
 ### Orchestrator Permission Mode (`mode = "orchestrator"`, Default for Interactive Telegram Profiles)
 Interactive Telegram profiles (`[profiles.<name>.telegram]`, non-locked) on an `agy` ACP backend automatically default to `mode = "orchestrator"` + `worker_mode = "trusted"` — both in `tau init` / example configs and at runtime when `[profiles.<name>.permissions]` (or `permissions.mode`) is omitted. New installs pair `primary_backend = "agy_neon_low"` for responsive orchestrator chat with `worker_backend = "agy_neon_high"` for deep delegated background workers. Set an explicit `mode = "trusted" | "managed" | "locked"` on the profile to override, while headless profiles (without `[profiles.<name>.telegram]`, e.g. `gmail`/workers) remain unchanged:
@@ -134,7 +134,7 @@ worker_mode = "trusted"          # default when mode = "orchestrator" (also supp
 # allow_memory_writes = true                      # allow MEMORY.md, STATE.md, memory/* in main chat
 ```
 
-- **Interactive main chat (`tau-<profile>-orchestrator`):** spawns `agy acp --sandbox` (never `--dangerously-skip-permissions`), forces `agentMode = ""` / `toolPermission = "request-review"` / `allowNonWorkspaceAccess = false`, allowlists fast `tau` subcommands (`delegate`, `job`, `status`, `search`, `memory`, `board`, `usage`, `peer`, `kv`, `insights`, `review`, `doctor`, `send`, `send-media`, `skills`, `solveit`) + workspace read-only + memory file writes, explicitly denies heavy binaries (`bash`, `sh`, `cargo`, `git`, `ssh`, `python`, `node`, `curl`, etc.), and auto-denies any non-allowlisted inbound ACP permission request fail-closed.
+- **Interactive main chat (`tau-<profile>-orchestrator`):** spawns `agy acp --sandbox` (never `--dangerously-skip-permissions`), forces `agentMode = ""` / `toolPermission = "request-review"` / `allowNonWorkspaceAccess = false`, allowlists fast `tau` subcommands (`delegate`, `job`, `status`, `search`, `memory`, `board`, `usage`, `peer`, `kv`, `insights`, `review`, `doctor`, `send`, `send-media`, `skills`, `browser`) + workspace read-only + memory file writes, explicitly denies heavy binaries (`bash`, `sh`, `cargo`, `git`, `ssh`, `python`, `node`, `curl`, etc.), and auto-denies any non-allowlisted inbound ACP permission request fail-closed.
 - **Background workers (`tau-<profile>-worker`):** automatically spawn with `worker_mode` (`trusted` by default → `--dangerously-skip-permissions`, or customizable via `[profiles.<name>.worker_permissions]`).
 
 ### Automatic Workspace Instruction Sync (`GEMINI.md` / `CLAUDE.md`)
@@ -150,8 +150,8 @@ On `tau init`, daemon startup (`tau run`, including right after `tau update` / `
 - **Crash-proof delivery & startup replay:** `injected_to_context` and `delivered_to_chat` are persisted only after delivery succeeds (in-flight synthetic turns are tracked in memory), empty synthetic replies and `failed`/`timed_out`/`interrupted` alerts are never swallowed by `NO_REPLY`, and startup reconciliation replays any recent (24h) undelivered `notify = 1` terminal jobs while preserving `thread_id`.
 - **Fresh-session compact job context:** When opening a fresh interactive session (`/new`, idle reset, backend switch, or restart), `tau` injects a strictly factual summary of active + last-2h jobs (0 tokens when idle, excluding already-bridged jobs).
 - **3-layer persistence (`[profiles.<name>.persistence]`):**
-  - **Worker layer:** Compact autonomous execution preamble (`worker_preamble = true`), explicit stop tags (`[NEEDS_HUMAN: spend|destructive|ambiguous]`, `[ESCALATE_SOLVEIT: reason]`, `[EXHAUSTED: summary]`), and bounded warm-session nudges (`--verify "<cmd>"`, `--done-when "<criteria>"`, `--max-nudges <0..=3>`).
-  - **Orchestrator layer:** `--retry-of <job_id>` lineage tracking (`parent_job_id` + `attempt`) with actionable completion cues that immediately re-delegate soft failures with a distinct approach (or escalate CAPTCHA/browser gates straight to `tau solveit`) up to `max_orchestrator_retries` (hard cap `3`).
+  - **Worker layer:** Compact autonomous execution preamble (`worker_preamble = true`), explicit stop tags (`[NEEDS_HUMAN: spend|destructive|ambiguous]`, `[ESCALATE_BROWSER: reason]`, `[EXHAUSTED: summary]`), and bounded warm-session nudges (`--verify "<cmd>"`, `--done-when "<criteria>"`, `--max-nudges <0..=3>`).
+  - **Orchestrator layer:** `--retry-of <job_id>` lineage tracking (`parent_job_id` + `attempt`) with actionable completion cues that immediately re-delegate soft failures with a distinct approach (or escalate browser gates straight to `tau browser`) up to `max_orchestrator_retries` (hard cap `3`).
   - **Anti-thrash watchdog:** Sliding-window loop detector in background workers catches both repeated identical calls (`4x`) and `A-B-A-B-A-B` ping-pong cycles (`3x`), auto-steering once onto a distinct approach before cleanly aborting with `loop_detected`.
 
 ```toml

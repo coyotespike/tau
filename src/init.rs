@@ -344,7 +344,7 @@ workspace = {workspace_str:?}
 allowed_workspace_roots = [{workspace_root_str:?}]
 primary_backend = {primary_backend:?}
 {worker_backend_line}
-# solveit_backend = "agy_claude_sonnet"   # optional backend for `tau solveit` / `/solveit` (default: first "*sonnet*" backend)
+# browser_backend = "agy_claude_sonnet"   # optional backend for `tau browser` / `/browser` (default: first "*sonnet*" backend)
 fallback_backends = [{fallback_toml}]
 idle_reset_minutes = 0
 turn_timeout_secs = 1800

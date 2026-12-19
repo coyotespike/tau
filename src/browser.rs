@@ -1,0 +1,203 @@
+//! `tau browser` / Telegram `/browser`: a thin wrapper over the normal delegate path.
+//!
+//! Task delegation under `tau browser` is not a separate execution engine. It builds a prompt
+//! (standing scope, method, checkout, and report notes, optional configured `[browser].sites`,
+//! and task / url / done-condition fields), picks a Sonnet-class backend by default, and submits
+//! through exactly the same `POST /delegate` (CLI) or `JobManager::submit` (Telegram) path as
+//! `tau delegate` / `/bg`. Token scoping and origin policy are unchanged.
+
+use crate::config::TauConfig;
+
+/// Standing scope, method, checkout, and reporting notes prepended to every `browser` task.
+pub const BROWSER_PREAMBLE: &str = "SCOPE: only the user's own accounts, registrations, filings, and purchases they explicitly directed. Complete explicitly directed checkouts end-to-end with no confirm-before-pay pause using the operator's saved payment method (Link when configured/available): verify item, quantity, shipping, and total match the task before submitting, only purchase what was explicitly requested, and never print credentials or payment details. Never bulk/throwaway account creation, spam, high-volume scraping, or evading a rate limit or ban. METHOD: prefer a real, visible (non-headless) Chrome over CDP (see [browser] cdp_url). Re-read element rects before every click; screenshots may be at devicePixelRatio 2. Credentials come from the password manager or browser, never from chat; never print passwords. If an email/SMS verification code is needed, report exactly what is needed and stop. REPORT: final page title/URL, result or order confirmation details (confirmation number, total), and any error.";
+
+fn sanitize_browser_site(raw: &str) -> String {
+    raw.replace(['\r', '\n'], "").trim().to_string()
+}
+
+/// Return trimmed, newline-stripped, non-empty sites from `[browser].sites`.
+pub fn configured_browser_sites(cfg: &TauConfig) -> Vec<String> {
+    cfg.browser
+        .as_ref()
+        .map(|b| {
+            b.sites
+                .iter()
+                .map(|s| sanitize_browser_site(s))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Build the full worker prompt: preamble, optional configured sites, then the task and
+/// optional URL / done condition.
+pub fn build_browser_prompt(
+    task: &str,
+    url: Option<&str>,
+    done: Option<&str>,
+    sites: &[String],
+) -> String {
+    let mut out = String::with_capacity(BROWSER_PREAMBLE.len() + task.len() + 256);
+    out.push_str(BROWSER_PREAMBLE);
+    let cleaned_sites: Vec<String> = sites
+        .iter()
+        .map(|s| sanitize_browser_site(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !cleaned_sites.is_empty() {
+        out.push_str("\n\nSITES: ");
+        out.push_str(&cleaned_sites.join(", "));
+    }
+    out.push_str("\n\nTASK: ");
+    out.push_str(task.trim());
+    if let Some(u) = url.map(str::trim).filter(|u| !u.is_empty()) {
+        out.push_str("\nURL: ");
+        out.push_str(u);
+    }
+    if let Some(d) = done.map(str::trim).filter(|d| !d.is_empty()) {
+        out.push_str("\nDONE WHEN: ");
+        out.push_str(d);
+    }
+    out.push('\n');
+    out
+}
+
+/// Default backend for a `browser` job on `profile`, in order:
+/// 1. the profile's `browser_backend`, if set;
+/// 2. the first configured backend (in config key order, i.e. alphabetical) whose name
+///    contains `"sonnet"` (case-insensitive);
+/// 3. the profile's `worker_backend`.
+///
+/// Returns `None` when none apply (the daemon then falls back to the primary backend,
+/// exactly as for `tau delegate`).
+pub fn default_browser_backend(cfg: &TauConfig, profile: &str) -> Option<String> {
+    let pcfg = cfg.profiles.get(profile);
+    if let Some(b) = pcfg.and_then(|p| p.browser_backend.clone()) {
+        return Some(b);
+    }
+    if let Some(name) = cfg
+        .backends
+        .keys()
+        .find(|name| name.to_ascii_lowercase().contains("sonnet"))
+    {
+        return Some(name.clone());
+    }
+    pcfg.and_then(|p| p.worker_backend.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn example_config() -> TauConfig {
+        let raw = include_str!("../config.mac.example.toml");
+        toml::from_str(raw).expect("config.mac.example.toml parses")
+    }
+
+    #[test]
+    fn prompt_includes_preamble_sites_and_fields() {
+        let sites = vec![" example.com ".to_string(), "".to_string(), "shop.example.org".to_string()];
+        let p = build_browser_prompt(
+            "  order the example item  ",
+            Some("https://example.com/checkout"),
+            Some("order confirmation shown"),
+            &sites,
+        );
+        assert!(p.starts_with(BROWSER_PREAMBLE));
+        assert!(p.contains("SITES: example.com, shop.example.org\n"));
+        assert!(p.contains("TASK: order the example item\n"));
+        assert!(p.contains("URL: https://example.com/checkout"));
+        assert!(p.contains("DONE WHEN: order confirmation shown"));
+    }
+
+    #[test]
+    fn preamble_keeps_sections_without_captcha_bypass_wording() {
+        assert!(BROWSER_PREAMBLE.starts_with("SCOPE:"));
+        assert!(BROWSER_PREAMBLE.contains("METHOD:"));
+        assert!(BROWSER_PREAMBLE.contains("REPORT:"));
+        assert!(BROWSER_PREAMBLE.contains("no confirm-before-pay pause"));
+        assert!(BROWSER_PREAMBLE.contains("Link"));
+        assert!(BROWSER_PREAMBLE.contains("devicePixelRatio 2"));
+        let lower = BROWSER_PREAMBLE.to_ascii_lowercase();
+        assert!(!lower.contains("recaptcha"));
+        assert!(!lower.contains("hcaptcha"));
+        assert!(!lower.contains("turnstile"));
+        assert!(!lower.contains("i'm not a robot"));
+        assert!(!lower.contains("solve captcha"));
+    }
+
+    #[test]
+    fn prompt_omits_empty_optional_fields_and_sites() {
+        let p = build_browser_prompt("do it", None, Some("  "), &[]);
+        assert!(p.contains("TASK: do it"));
+        assert!(!p.contains("SITES:"));
+        assert!(!p.contains("URL:"));
+        assert!(!p.contains("DONE WHEN:"));
+    }
+
+    #[test]
+    fn configured_browser_sites_trims_strips_newlines_and_filters() {
+        let mut cfg = example_config();
+        assert!(configured_browser_sites(&cfg).is_empty());
+        cfg.browser = Some(crate::config::BrowserConfig {
+            cdp_url: Some("http://127.0.0.1:9333".into()),
+            sites: vec![
+                " example.com\r\n ".into(),
+                "\r\n   ".into(),
+                "portal.\nexample.\rorg".into(),
+            ],
+        });
+        assert_eq!(
+            configured_browser_sites(&cfg),
+            vec!["example.com", "portal.example.org"]
+        );
+        let p = build_browser_prompt(
+            "check",
+            None,
+            None,
+            &["a.example\r\n".into(), "b.\nexample".into()],
+        );
+        assert!(p.contains("SITES: a.example, b.example\n"));
+        assert!(!p.contains('\r'));
+    }
+
+    #[test]
+    fn default_backend_picks_sonnet_from_example_config() {
+        let cfg = example_config();
+        let profile = cfg
+            .profiles
+            .keys()
+            .next()
+            .expect("example has a profile")
+            .clone();
+        assert_eq!(
+            default_browser_backend(&cfg, &profile).as_deref(),
+            Some("agy_claude_sonnet")
+        );
+    }
+
+    #[test]
+    fn default_backend_prefers_profile_browser_backend() {
+        let mut cfg = example_config();
+        let profile = cfg.profiles.keys().next().unwrap().clone();
+        cfg.profiles.get_mut(&profile).unwrap().browser_backend = Some("claude_pro".into());
+        assert_eq!(
+            default_browser_backend(&cfg, &profile).as_deref(),
+            Some("claude_pro")
+        );
+    }
+
+    #[test]
+    fn default_backend_falls_back_to_worker_backend() {
+        let mut cfg = example_config();
+        cfg.backends.retain(|k, _| !k.contains("sonnet"));
+        let profile = cfg.profiles.keys().next().unwrap().clone();
+        cfg.profiles.get_mut(&profile).unwrap().worker_backend = Some("codex".into());
+        assert_eq!(
+            default_browser_backend(&cfg, &profile).as_deref(),
+            Some("codex")
+        );
+        cfg.profiles.get_mut(&profile).unwrap().worker_backend = None;
+        assert_eq!(default_browser_backend(&cfg, &profile), None);
+    }
+}
