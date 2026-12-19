@@ -557,6 +557,30 @@ fn check_backend_binaries(cfg: &ResolvedConfig) -> DoctorCheck {
         #[cfg(not(unix))]
         let _ = meta;
 
+        // Non-blocking flag probe for Claude CLI permission-isolation flags (H6).
+        if bcfg.is_claude_stream_json_backend() {
+            if let Ok(out) = std::process::Command::new(&cmd_path)
+                .arg("--help")
+                .output()
+            {
+                let combined = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let missing: Vec<&str> = ["--permission-prompts", "--restricted", "--setting-sources"]
+                    .into_iter()
+                    .filter(|flag| !combined.contains(flag))
+                    .collect();
+                if !missing.is_empty() {
+                    warns.push(format!(
+                        "{name}: missing Claude permission flag(s) in --help: {}",
+                        missing.join(", ")
+                    ));
+                }
+            }
+        }
+
         ok_list.push(name.as_str());
     }
 
@@ -1170,7 +1194,11 @@ sync_builtin_skills = false
         }
 
         let bin_path = dir.path().join("fake-cli");
-        std::fs::write(&bin_path, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(
+            &bin_path,
+            "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo '--permission-prompts --restricted --setting-sources'; fi\nexit 0\n",
+        )
+        .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

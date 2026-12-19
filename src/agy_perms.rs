@@ -139,12 +139,28 @@ pub fn format_orchestrator_denial_hint(profile_name: &str, tool_name: &str, titl
     )
 }
 
-/// Resolve the home directory for an optional `run_as_user` (falling back to `$HOME`).
+/// Resolve the home directory for an optional `run_as_user`, falling back to `$HOME` (only if
+/// non-empty and absolute) and finally to `getpwuid_r(getuid())` on Unix.
 pub fn resolve_target_home(run_as_user: Option<&str>) -> Option<PathBuf> {
     match run_as_user {
         Some(user) => lookup_user_home(user),
-        None => std::env::var("HOME").ok().map(PathBuf::from),
+        None => resolve_process_home(),
     }
+}
+
+/// Resolve the current process user's home directory, rejecting empty or relative `$HOME`
+/// values and falling back to `getpwuid_r(getuid())` on Unix.
+pub fn resolve_process_home() -> Option<PathBuf> {
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_absolute() {
+                return Some(p);
+            }
+        }
+    }
+    lookup_current_user_home()
 }
 
 /// Collect trusted absolute executable paths for `tau` (the running binary if named `tau`,
@@ -1934,8 +1950,47 @@ pub fn lookup_user_home(username: &str) -> Option<PathBuf> {
     Some(PathBuf::from(dir_str))
 }
 
+#[cfg(unix)]
+pub fn lookup_current_user_home() -> Option<PathBuf> {
+    use std::ffi::CStr;
+
+    let uid = unsafe { nix::libc::getuid() };
+    let mut pwd = std::mem::MaybeUninit::<nix::libc::passwd>::uninit();
+    let mut buf = vec![0u8; 4096];
+    let mut result: *mut nix::libc::passwd = std::ptr::null_mut();
+
+    let rc = unsafe {
+        nix::libc::getpwuid_r(
+            uid,
+            pwd.as_mut_ptr(),
+            buf.as_mut_ptr() as *mut nix::libc::c_char,
+            buf.len(),
+            &mut result,
+        )
+    };
+    if rc != 0 || result.is_null() {
+        return None;
+    }
+    let pwd_ref = unsafe { &*result };
+    if pwd_ref.pw_dir.is_null() {
+        return None;
+    }
+    let dir_cstr = unsafe { CStr::from_ptr(pwd_ref.pw_dir) };
+    let dir_str = dir_cstr.to_str().ok()?;
+    if dir_str.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(dir_str);
+    p.is_absolute().then_some(p)
+}
+
 #[cfg(not(unix))]
 pub fn lookup_user_home(_username: &str) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(not(unix))]
+pub fn lookup_current_user_home() -> Option<PathBuf> {
     None
 }
 

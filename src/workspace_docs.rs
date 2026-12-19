@@ -221,7 +221,7 @@ pub fn render_managed_block_for_version(
     version: &str,
 ) -> String {
     let primary_backend = cfg.raw.backends.get(&profile.primary_backend);
-    let effective_mode = profile.effective_agy_permission_mode(primary_backend);
+    let effective_mode = profile.effective_permission_mode(primary_backend);
     let mode_label = match effective_mode {
         Some(m) => m.as_str(),
         None => {
@@ -263,8 +263,23 @@ pub fn render_managed_block_for_version(
                     )
                     .ok()
                     .flatten()
+                    .map(|wp| wp.mode)
+                    .or_else(|| {
+                        crate::claude_perms::resolve_claude_worker_plan(
+                            cfg,
+                            profile_name,
+                            profile,
+                            &profile.primary_backend,
+                            b,
+                            None,
+                            None,
+                        )
+                        .ok()
+                        .flatten()
+                        .map(|wp| wp.mode)
+                    })
                 })
-                .map(|wp| wp.mode.as_str())
+                .map(|m| m.as_str())
                 .unwrap_or("trusted");
             let allow_mem = profile
                 .permissions
@@ -272,6 +287,10 @@ pub fn render_managed_block_for_version(
                 .and_then(|p| p.allow_memory_writes)
                 .or_else(|| {
                     primary_backend
+                        .filter(|b| {
+                            b.permissions.as_ref().and_then(|p| p.mode)
+                                == Some(AgyPermissionMode::Orchestrator)
+                        })
                         .and_then(|b| b.permissions.as_ref())
                         .and_then(|p| p.allow_memory_writes)
                 })
@@ -281,24 +300,29 @@ pub fn render_managed_block_for_version(
             } else {
                 "read-only workspace access"
             };
+            let is_agy_primary = primary_backend.is_some_and(|b| b.is_agy_backend());
             let max_orch_retries = profile.persistence.effective_max_orchestrator_retries();
             lines.push(format!(
                 "- **Orchestrator mode (main chat):** Stay fast and non-blocking. Only {mem_scope} and fast `tau` CLI commands are allowlisted here; direct shell/build/code edits are auto-denied."
             ));
             lines.push(format!(
-                "- **Delegate heavy work:** Use `tau delegate --profile {profile_name} --prompt \"...\"` (optional `--verify`, `--done-when`, `--max-nudges`, `--retry-of <job_id>`, `--cohort <id>`; workers run in `{worker_mode}` mode) instead of blocking in-process subagents. Manage jobs via `tau job list|steer|continue|cancel` (e.g. `tau job steer <id> --prompt \"...\"`, `tau job continue <id> --prompt \"...\"`) or `/jobs`."
+                "- **Delegate heavy work:** Use `tau delegate --profile {profile_name} --prompt '...'` (optional `--verify`, `--done-when`, `--max-nudges`, `--retry-of <job_id>`, `--cohort <id>`; workers run in `{worker_mode}` mode) instead of blocking in-process subagents. Manage jobs via `tau job list|steer|continue|cancel` (e.g. `tau job steer <id> --prompt '...'`, `tau job continue <id> --prompt '...'`) or `/jobs`."
             ));
             lines.push(format!(
-                "- **Persistence & auto-recovery:** When a delegated job fails, times out, returns empty, hits a loop, or stalls on a soft obstacle, do NOT ask the user whether to retry — diagnose from the excerpt/logs and immediately re-delegate with a distinct approach, tighter scope, `--verify`, or alternate `--backend` (only if not user-pinned) using `--retry-of <job_id>` (up to {max_orch_retries} retries). If a worker reports a CAPTCHA/anti-bot/browser gate or `[ESCALATE_SOLVEIT: ...]`, immediately re-delegate via `tau solveit --profile {profile_name} --task \"...\" --retry-of <job_id>` (Sonnet + CDP browser) instead of stopping or asking the user. {CHANGE_BOUNDARY_HARD_STOPS}"
+                "- **Persistence & auto-recovery:** When a delegated job fails, times out, returns empty, hits a loop, or stalls on a soft obstacle, do NOT ask the user whether to retry — diagnose from the excerpt/logs and immediately re-delegate with a distinct approach, tighter scope, `--verify`, or alternate `--backend` (only if not user-pinned) using `--retry-of <job_id>` (up to {max_orch_retries} retries). If a worker reports a CAPTCHA/anti-bot/browser gate or `[ESCALATE_SOLVEIT: ...]`, immediately re-delegate via `tau solveit --profile {profile_name} --task '...' --retry-of <job_id>` (Sonnet + CDP browser) instead of stopping or asking the user. {CHANGE_BOUNDARY_HARD_STOPS}"
             ));
-            lines.push(
-                "- **Allowlisted `tau` commands:** `delegate`, `job`, `status`, `search`, `memory`, `board`, `usage`, `peer`, `report`, `kv`, `intent`, `schedule`, `insights`, `review`, `doctor`, `send`, `send-media`, `skills`, `solveit`. If a terminal sandbox blocks `~/.config/tau` or localhost HTTP, run allowlisted `tau` commands with `BypassSandbox=true` (auto-approved in orchestrator mode)."
-                    .to_string(),
-            );
+            let sandbox_note = if is_agy_primary {
+                " If a terminal sandbox blocks `~/.config/tau` or localhost HTTP, run allowlisted `tau` commands with `BypassSandbox=true` (auto-approved in orchestrator mode)."
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "- **Allowlisted `tau` commands:** `delegate`, `job`, `status`, `search`, `memory`, `board`, `usage`, `peer`, `report`, `kv`, `intent`, `schedule`, `insights`, `review`, `doctor`, `send`, `send-media`, `skills`, `solveit`.{sandbox_note}"
+            ));
         }
         Some(AgyPermissionMode::Locked) => {
             lines.push(
-                "- **Locked mode:** Sandboxed, restricted execution; destructive shell, network, and credential paths are denied."
+                "- **Locked mode:** Sandboxed, restricted read-only workspace access; shell execution, file writes, and sensitive credential/state paths are denied."
                     .to_string(),
             );
             lines.push(format!(

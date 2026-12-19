@@ -739,22 +739,63 @@ impl ProfileRunner {
                     };
                     (tier, Some(plan.cli_dir_name))
                 }
-                _ => {
-                    let tier = if self.profile_cfg.approval_policy == ApprovalPolicy::DenyAll
-                        && self.profile_cfg.policy_locked
-                    {
-                        "Locked"
-                    } else if bcfg
-                        .args
-                        .iter()
-                        .any(|a| a == "--dangerously-skip-permissions")
-                    {
-                        "Trusted"
-                    } else {
-                        "Managed"
-                    };
-                    (tier.to_string(), None)
-                }
+                _ => match crate::claude_perms::resolve_claude_managed_plan(
+                    &self.config,
+                    &self.profile_name,
+                    &self.profile_cfg,
+                    &session.active_backend_id,
+                    bcfg,
+                    None,
+                    None,
+                ) {
+                    Ok(Some(cplan)) => {
+                        let tier = match cplan.mode {
+                            AgyPermissionMode::Trusted => "Trusted".to_string(),
+                            AgyPermissionMode::Managed => "Managed".to_string(),
+                            AgyPermissionMode::Locked => "Locked".to_string(),
+                            AgyPermissionMode::Orchestrator => {
+                                let worker_label = crate::claude_perms::resolve_claude_worker_plan(
+                                    &self.config,
+                                    &self.profile_name,
+                                    &self.profile_cfg,
+                                    &session.active_backend_id,
+                                    bcfg,
+                                    None,
+                                    None,
+                                )
+                                .ok()
+                                .flatten()
+                                .map(|wp| match wp.mode {
+                                    AgyPermissionMode::Trusted => "Trusted",
+                                    AgyPermissionMode::Managed => "Managed",
+                                    AgyPermissionMode::Locked => "Locked",
+                                    AgyPermissionMode::Orchestrator => "Orchestrator",
+                                });
+                                match worker_label {
+                                    Some(w) => format!("Orchestrator (workers: {w})"),
+                                    None => "Orchestrator".to_string(),
+                                }
+                            }
+                        };
+                        (tier, None)
+                    }
+                    _ => {
+                        let tier = if self.profile_cfg.approval_policy == ApprovalPolicy::DenyAll
+                            && self.profile_cfg.policy_locked
+                        {
+                            "Locked"
+                        } else if bcfg
+                            .args
+                            .iter()
+                            .any(|a| a == "--dangerously-skip-permissions")
+                        {
+                            "Trusted"
+                        } else {
+                            "Managed"
+                        };
+                        (tier.to_string(), None)
+                    }
+                },
             }
         } else {
             let tier = if self.profile_cfg.policy_locked

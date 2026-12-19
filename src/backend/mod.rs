@@ -49,6 +49,7 @@ pub struct SessionOverrides {
     pub mode: Option<String>,
     pub run_as_user: Option<String>,
     pub acp_args: Option<Vec<String>>,
+    pub claude_plan: Option<crate::claude_perms::ManagedClaudePlan>,
     pub process_key: Option<String>,
 }
 
@@ -134,6 +135,11 @@ pub enum ControlEvent {
     ToolLabelObserved {
         label: String,
         signature: Option<String>,
+    },
+    /// Emitted when a backend observes its real vendor session ID after `open_session()`
+    /// (e.g. Claude `stream-json` `system`/`init` or `result` events replacing a `pending-*` ID).
+    SessionIdObserved {
+        session_id: String,
     },
     TurnComplete {
         final_text: String,

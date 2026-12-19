@@ -408,6 +408,17 @@ impl BackendConfig {
             })
     }
 
+    /// Returns `true` when this backend is a headless CLI backend speaking Claude Code's
+    /// `claude_stream_json` protocol.
+    pub fn is_claude_stream_json_backend(&self) -> bool {
+        self.kind == BackendKind::HeadlessCli
+            && self
+                .protocol
+                .as_deref()
+                .unwrap_or("claude_stream_json")
+                == "claude_stream_json"
+    }
+
     /// Returns `true` when `allowed_origins` permits the given logical turn `origin`.
     ///
     /// - `"delegate"` is permitted by `"delegate"` or `"trigger"`.
@@ -674,6 +685,65 @@ impl ProfileConfig {
         None
     }
 
+    /// Resolve the effective `AgyPermissionMode` for this profile on a `claude_stream_json`
+    /// headless CLI backend.
+    ///
+    /// Security invariants:
+    /// 1. `approval_policy == "deny_all"` + `policy_locked == true` ALWAYS resolves to `Locked`
+    ///    (never bypassed even if a permissive `mode` was configured).
+    /// 2. Explicit `Locked` on either profile or backend always resolves to `Locked`.
+    /// 3. Otherwise explicit `[profiles.<name>.permissions].mode` is honored.
+    /// 4. Interactive Telegram profiles default to `Orchestrator`.
+    /// 5. Otherwise `[backends.<id>.permissions].mode`, defaulting safely to `Managed`
+    ///    (so personal `~/.claude/settings.json` and hooks are never inherited).
+    pub fn effective_claude_permission_mode(
+        &self,
+        backend: Option<&BackendConfig>,
+    ) -> Option<AgyPermissionMode> {
+        let b = backend?;
+        if !b.is_claude_stream_json_backend() {
+            return None;
+        }
+        let p_perms = self.permissions.as_ref();
+        let b_perms = b.permissions.as_ref();
+
+        let locked_by_policy =
+            self.approval_policy == ApprovalPolicy::DenyAll && self.policy_locked;
+        if locked_by_policy {
+            return Some(AgyPermissionMode::Locked);
+        }
+
+        if p_perms.and_then(|p| p.mode) == Some(AgyPermissionMode::Locked)
+            || b_perms.and_then(|bp| bp.mode) == Some(AgyPermissionMode::Locked)
+        {
+            return Some(AgyPermissionMode::Locked);
+        }
+
+        if let Some(mode) = p_perms.and_then(|p| p.mode) {
+            return Some(mode);
+        }
+
+        if self.is_interactive_telegram() {
+            return Some(AgyPermissionMode::Orchestrator);
+        }
+
+        if let Some(mode) = b_perms.and_then(|bp| bp.mode) {
+            return Some(mode);
+        }
+
+        Some(AgyPermissionMode::Managed)
+    }
+
+    /// Resolve the effective managed permission mode for either an ACP `agy` backend or a
+    /// headless `claude_stream_json` backend.
+    pub fn effective_permission_mode(
+        &self,
+        backend: Option<&BackendConfig>,
+    ) -> Option<AgyPermissionMode> {
+        self.effective_agy_permission_mode(backend)
+            .or_else(|| self.effective_claude_permission_mode(backend))
+    }
+
     /// Resolve effective `AllowAlwaysMode` for this profile (optionally considering its backend's
     /// managed permission mode).
     ///
@@ -684,7 +754,7 @@ impl ProfileConfig {
     ///   while `policy_locked = true` or non-interactive profiles default safely to `AllowAlwaysMode::Hide`.
     pub fn effective_allow_always_mode(&self, backend: Option<&BackendConfig>) -> AllowAlwaysMode {
         let effective_perm_mode = self
-            .effective_agy_permission_mode(backend)
+            .effective_permission_mode(backend)
             .or_else(|| self.permissions.as_ref().and_then(|p| p.mode));
 
         if matches!(

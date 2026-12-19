@@ -4,6 +4,7 @@ pub mod backend;
 pub mod board;
 pub mod builtin_skills;
 pub mod chat_update;
+pub mod claude_perms;
 pub mod config;
 pub mod db;
 pub mod doctor;

@@ -1,0 +1,1783 @@
+//! Mode-aware Claude Code CLI (`protocol = "claude_stream_json"`) permission isolation.
+//!
+//! Generates isolated managed Claude settings JSON files under `<state_dir>/claude-settings/`
+//! (never touching personal `~/.claude/settings.json`), strips static `--permission-mode` /
+//! `--dangerously-skip-permissions` flags from backend `args`, and injects mode-exact CLI flags
+//! (`Orchestrator`, `Trusted`, `Managed`, `Locked`) while keeping macOS Keychain OAuth working
+//! (never passing `--bare`, always disabling personal hooks via `--setting-sources ""` and
+//! `"disableAllHooks": true`).
+
+use std::collections::HashSet;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, Context, Result};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::agy_perms::{
+    resolve_process_home, resolve_target_home, ORCHESTRATOR_DENY_COMMANDS,
+    ORCHESTRATOR_TAU_SUBCOMMANDS,
+};
+use crate::config::{
+    expand_tilde_str, AgyPermissionMode, AgyPermissionsConfig, ApprovalPolicy, BackendConfig,
+    ProfileConfig, ResolvedConfig,
+};
+
+/// Safe `tau board` sub-actions allowed in `mode = "orchestrator"`.
+/// Explicitly excludes owner-only `approve` (and admin `import-hermes`) so bare `tau board *`
+/// is never allowlisted and flag-first evasions like `tau board --db x approve` are rejected.
+pub const SAFE_ORCHESTRATOR_BOARD_ACTIONS: [&str; 16] = [
+    "create",
+    "list",
+    "show",
+    "claim",
+    "complete",
+    "comment",
+    "label",
+    "redate",
+    "unblock",
+    "answer",
+    "quarantine",
+    "release",
+    "wake-due",
+    "reap-expired",
+    "stats",
+    "health",
+];
+
+/// Sensitive home-relative directories denied to Claude file tools in `Orchestrator` and `Locked`
+/// modes (resolved dynamically from both the target user's and current process user's home dirs).
+const SENSITIVE_HOME_DIRS: [&str; 8] = [
+    ".ssh",
+    ".gemini",
+    ".claude",
+    ".config/tau",
+    ".aws",
+    ".config/gh",
+    ".docker",
+    ".kube",
+];
+
+/// Sensitive home-relative files denied to Claude file tools in `Orchestrator` and `Locked` modes.
+const SENSITIVE_HOME_FILES: [&str; 5] = [
+    ".netrc",
+    ".npmrc",
+    ".bash_history",
+    ".zsh_history",
+    ".histfile",
+];
+
+/// Fully resolved mode-aware Claude CLI permission plan for one `(profile, backend, role)` turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedClaudePlan {
+    pub profile_name: String,
+    pub backend_id: String,
+    pub is_worker: bool,
+    pub mode: AgyPermissionMode,
+    pub workspace: PathBuf,
+    pub extra_dirs: Vec<PathBuf>,
+    pub allow_rules: Vec<String>,
+    pub deny_rules: Vec<String>,
+    pub settings_path: Option<PathBuf>,
+    pub settings_json: String,
+    pub strict_mcp_config: bool,
+    pub restricted: bool,
+}
+
+impl ManagedClaudePlan {
+    /// Atomically write the managed Claude settings JSON file with `0600` permissions on Unix,
+    /// returning the `--settings` argument value (file path when persisted, or inline JSON
+    /// fallback if `settings_path` is `None`).
+    pub fn sync_settings_file(&self) -> Result<String> {
+        let Some(ref path) = self.settings_path else {
+            return Ok(self.settings_json.clone());
+        };
+        write_atomic_settings_file(path, &self.settings_json)?;
+        Ok(path.display().to_string())
+    }
+
+    /// Build the mode-exact Claude CLI flags to inject after stripping static permission flags.
+    pub fn build_cli_flags(&self, settings_arg: &str) -> Vec<String> {
+        let mut flags = Vec::new();
+        match self.mode {
+            AgyPermissionMode::Orchestrator => {
+                flags.push("--permission-mode".to_string());
+                flags.push("dontAsk".to_string());
+                flags.push("--permission-prompts".to_string());
+                flags.push("none".to_string());
+                flags.push("--setting-sources".to_string());
+                flags.push(String::new());
+                if self.strict_mcp_config {
+                    flags.push("--strict-mcp-config".to_string());
+                }
+                flags.push("--settings".to_string());
+                flags.push(settings_arg.to_string());
+            }
+            AgyPermissionMode::Trusted => {
+                flags.push("--permission-mode".to_string());
+                flags.push("bypassPermissions".to_string());
+                flags.push("--setting-sources".to_string());
+                flags.push(String::new());
+                flags.push("--settings".to_string());
+                flags.push(settings_arg.to_string());
+                for dir in &self.extra_dirs {
+                    flags.push("--add-dir".to_string());
+                    flags.push(dir.display().to_string());
+                }
+            }
+            AgyPermissionMode::Managed => {
+                flags.push("--permission-mode".to_string());
+                flags.push("dontAsk".to_string());
+                flags.push("--permission-prompts".to_string());
+                flags.push("none".to_string());
+                flags.push("--setting-sources".to_string());
+                flags.push(String::new());
+                flags.push("--settings".to_string());
+                flags.push(settings_arg.to_string());
+                for dir in &self.extra_dirs {
+                    flags.push("--add-dir".to_string());
+                    flags.push(dir.display().to_string());
+                }
+            }
+            AgyPermissionMode::Locked => {
+                if self.restricted {
+                    flags.push("--restricted".to_string());
+                }
+                flags.push("--permission-mode".to_string());
+                flags.push("dontAsk".to_string());
+                flags.push("--permission-prompts".to_string());
+                flags.push("none".to_string());
+                flags.push("--setting-sources".to_string());
+                flags.push(String::new());
+                if self.strict_mcp_config {
+                    flags.push("--strict-mcp-config".to_string());
+                }
+                flags.push("--settings".to_string());
+                flags.push(settings_arg.to_string());
+            }
+        }
+        flags
+    }
+}
+
+/// Strip static permission/settings/isolation/tool-widening flags from `args` before injecting
+/// mode-exact Claude CLI flags. When `strip_add_dir` is true (`Orchestrator` and `Locked` modes),
+/// also removes all values of static `--add-dir` entries so shared backend configs cannot widen
+/// access.
+pub fn strip_claude_permission_flags(args: &[String], strip_add_dir: bool) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        // Standalone boolean flags
+        if matches!(
+            tok,
+            "--dangerously-skip-permissions"
+                | "--allow-dangerously-skip-permissions"
+                | "--restricted"
+                | "--strict-mcp-config"
+        ) {
+            i += 1;
+            continue;
+        }
+        // Variadic multi-value flags (`--flag v1 v2 ...` until next flag token starting with `-`)
+        if matches!(
+            tok,
+            "--allowedTools"
+                | "--allowed-tools"
+                | "--disallowedTools"
+                | "--disallowed-tools"
+                | "--mcp-config"
+                | "--tools"
+        ) || (strip_add_dir && tok == "--add-dir")
+        {
+            i += 1;
+            while i < args.len() && !args[i].starts_with('-') {
+                i += 1;
+            }
+            continue;
+        }
+        // Single-value flags in `--flag value` form
+        if matches!(
+            tok,
+            "--permission-mode"
+                | "--permission-prompts"
+                | "--permission-prompt-tool"
+                | "--setting-sources"
+                | "--settings"
+                | "--plugin-dir"
+                | "--plugin-url"
+                | "--agent"
+                | "--agents"
+        ) {
+            i += 2;
+            continue;
+        }
+        // Value-taking flags in `--flag=value` form
+        if tok.starts_with("--permission-mode=")
+            || tok.starts_with("--permission-prompts=")
+            || tok.starts_with("--permission-prompt-tool=")
+            || tok.starts_with("--setting-sources=")
+            || tok.starts_with("--settings=")
+            || tok.starts_with("--allowedTools=")
+            || tok.starts_with("--allowed-tools=")
+            || tok.starts_with("--disallowedTools=")
+            || tok.starts_with("--disallowed-tools=")
+            || tok.starts_with("--mcp-config=")
+            || tok.starts_with("--plugin-dir=")
+            || tok.starts_with("--plugin-url=")
+            || tok.starts_with("--agent=")
+            || tok.starts_with("--agents=")
+            || tok.starts_with("--tools=")
+            || (strip_add_dir && tok.starts_with("--add-dir="))
+        {
+            i += 1;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// Rebuild Claude CLI args from a strict allowlist for `Orchestrator` and `Locked` modes so no
+/// unknown or tool-widening flags from shared backend configs can leak through.
+pub fn filter_claude_allowlisted_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if matches!(tok, "-p" | "--print" | "--verbose") {
+            out.push(args[i].clone());
+            i += 1;
+            continue;
+        }
+        if matches!(tok, "--model" | "--output-format" | "--input-format") {
+            if i + 1 < args.len() {
+                out.push(args[i].clone());
+                out.push(args[i + 1].clone());
+            }
+            i += 2;
+            continue;
+        }
+        if tok.starts_with("--model=")
+            || tok.starts_with("--output-format=")
+            || tok.starts_with("--input-format=")
+        {
+            out.push(args[i].clone());
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Resolve the effective `ManagedClaudePlan` for a turn (`is_worker == true` for delegated
+/// background workers, `false` for interactive turns). Returns `Ok(None)` for non-Claude backends.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_claude_plan_for_turn(
+    cfg: &ResolvedConfig,
+    profile_name: &str,
+    profile: &ProfileConfig,
+    backend_id: &str,
+    backend: &BackendConfig,
+    is_worker: bool,
+    workspace_override: Option<&Path>,
+    tau_exe_override: Option<&Path>,
+) -> Result<Option<ManagedClaudePlan>> {
+    if is_worker {
+        resolve_claude_worker_plan(
+            cfg,
+            profile_name,
+            profile,
+            backend_id,
+            backend,
+            workspace_override,
+            tau_exe_override,
+        )
+    } else {
+        resolve_claude_managed_plan(
+            cfg,
+            profile_name,
+            profile,
+            backend_id,
+            backend,
+            workspace_override,
+            tau_exe_override,
+        )
+    }
+}
+
+/// Resolve the interactive `ManagedClaudePlan` for a `(profile, backend)` pair.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_claude_managed_plan(
+    cfg: &ResolvedConfig,
+    profile_name: &str,
+    profile: &ProfileConfig,
+    backend_id: &str,
+    backend: &BackendConfig,
+    workspace_override: Option<&Path>,
+    tau_exe_override: Option<&Path>,
+) -> Result<Option<ManagedClaudePlan>> {
+    let Some(mode) = profile.effective_claude_permission_mode(Some(backend)) else {
+        return Ok(None);
+    };
+
+    build_claude_plan_from_sources(
+        cfg,
+        profile_name,
+        profile,
+        backend_id,
+        false,
+        mode,
+        backend.permissions.as_ref(),
+        profile.permissions.as_ref(),
+        &[],
+        workspace_override,
+        tau_exe_override,
+    )
+    .map(Some)
+}
+
+/// Resolve the delegated background worker `ManagedClaudePlan` for a `(profile, backend)` pair.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_claude_worker_plan(
+    cfg: &ResolvedConfig,
+    profile_name: &str,
+    profile: &ProfileConfig,
+    backend_id: &str,
+    backend: &BackendConfig,
+    workspace_override: Option<&Path>,
+    tau_exe_override: Option<&Path>,
+) -> Result<Option<ManagedClaudePlan>> {
+    if !backend.is_claude_stream_json_backend() {
+        return Ok(None);
+    }
+
+    let b_perms = backend.permissions.as_ref();
+    let p_perms = profile.permissions.as_ref();
+    let w_perms = profile.worker_permissions.as_ref();
+
+    let locked_by_policy =
+        profile.approval_policy == ApprovalPolicy::DenyAll && profile.policy_locked;
+
+    let main_mode = profile
+        .effective_claude_permission_mode(Some(backend))
+        .unwrap_or(AgyPermissionMode::Managed);
+
+    // Locked policy, profile-locked mode, or backend-locked mode can NEVER be elevated to
+    // Trusted/Managed for workers.
+    let worker_mode = if locked_by_policy
+        || p_perms.and_then(|p| p.mode) == Some(AgyPermissionMode::Locked)
+        || b_perms.and_then(|b| b.mode) == Some(AgyPermissionMode::Locked)
+    {
+        AgyPermissionMode::Locked
+    } else {
+        w_perms
+            .and_then(|w| w.mode)
+            .or_else(|| p_perms.and_then(|p| p.worker_mode))
+            .or_else(|| b_perms.and_then(|b| b.worker_mode))
+            .unwrap_or_else(|| {
+                if main_mode == AgyPermissionMode::Orchestrator {
+                    AgyPermissionMode::Trusted
+                } else {
+                    main_mode
+                }
+            })
+    };
+
+    let effective_profile_perms = if w_perms.is_some() { w_perms } else { p_perms };
+    let extra_profile_denies: &[String] = if w_perms.is_some() {
+        p_perms.map(|p| p.deny.as_slice()).unwrap_or(&[])
+    } else {
+        &[]
+    };
+
+    build_claude_plan_from_sources(
+        cfg,
+        profile_name,
+        profile,
+        backend_id,
+        true,
+        worker_mode,
+        b_perms,
+        effective_profile_perms,
+        extra_profile_denies,
+        workspace_override,
+        tau_exe_override,
+    )
+    .map(Some)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_claude_plan_from_sources(
+    cfg: &ResolvedConfig,
+    profile_name: &str,
+    profile: &ProfileConfig,
+    backend_id: &str,
+    is_worker: bool,
+    mode: AgyPermissionMode,
+    b_perms: Option<&AgyPermissionsConfig>,
+    p_perms: Option<&AgyPermissionsConfig>,
+    extra_profile_denies: &[String],
+    workspace_override: Option<&Path>,
+    tau_exe_override: Option<&Path>,
+) -> Result<ManagedClaudePlan> {
+    let target_home = resolve_target_home(profile.run_as_user.as_deref())
+        .filter(|h| !h.as_os_str().is_empty() && h.is_absolute());
+    let process_home =
+        resolve_process_home().filter(|h| !h.as_os_str().is_empty() && h.is_absolute());
+
+    // Refuse Orchestrator and Locked plans when no valid absolute home directory is resolvable
+    // (otherwise sensitive home denies would silently disappear).
+    if matches!(
+        mode,
+        AgyPermissionMode::Orchestrator | AgyPermissionMode::Locked
+    ) && target_home.is_none()
+        && process_home.is_none()
+    {
+        return Err(anyhow!(
+            "cannot build Claude {:?} plan for profile '{}' without a valid absolute home directory",
+            mode,
+            profile_name
+        ));
+    }
+
+    let workspace = match workspace_override {
+        Some(ws) => ws.to_path_buf(),
+        None => expand_path_for_home(profile.workspace.trim(), target_home.as_deref())?,
+    };
+
+    let (auto_add_state_dir, seed_tau_commands, allow_memory_writes) = match mode {
+        AgyPermissionMode::Locked => (false, false, false),
+        AgyPermissionMode::Orchestrator => {
+            let src = p_perms.or_else(|| {
+                if b_perms.and_then(|b| b.mode) == Some(AgyPermissionMode::Orchestrator) {
+                    b_perms
+                } else {
+                    None
+                }
+            });
+            (
+                false,
+                src.and_then(|s| s.seed_tau_commands).unwrap_or(true),
+                src.and_then(|s| s.allow_memory_writes).unwrap_or(true),
+            )
+        }
+        AgyPermissionMode::Managed | AgyPermissionMode::Trusted => (
+            p_perms
+                .and_then(|p| p.auto_add_state_dir)
+                .or_else(|| b_perms.and_then(|b| b.auto_add_state_dir))
+                .unwrap_or(true),
+            p_perms
+                .and_then(|p| p.seed_tau_commands)
+                .or_else(|| b_perms.and_then(|b| b.seed_tau_commands))
+                .unwrap_or(true),
+            false,
+        ),
+    };
+
+    // Never inherit permissive backend allowlists/extra_dirs in Locked or Orchestrator modes.
+    let inherit_backend_allowlists = matches!(
+        mode,
+        AgyPermissionMode::Managed | AgyPermissionMode::Trusted
+    );
+
+    let collect_merged =
+        |f: fn(&AgyPermissionsConfig) -> &[String], inherit_backend: bool| -> Vec<String> {
+            let mut combined = Vec::new();
+            if inherit_backend {
+                if let Some(b) = b_perms {
+                    combined.extend(f(b).iter().cloned());
+                }
+            }
+            if let Some(p) = p_perms {
+                combined.extend(f(p).iter().cloned());
+            }
+            combined
+        };
+
+    let raw_extra_dirs = collect_merged(|c| &c.extra_dirs, inherit_backend_allowlists);
+    let raw_read_paths = collect_merged(|c| &c.read_paths, inherit_backend_allowlists);
+    let raw_write_paths = collect_merged(|c| &c.write_paths, inherit_backend_allowlists);
+    let raw_commands = collect_merged(|c| &c.allowed_commands, inherit_backend_allowlists);
+    let raw_allow = collect_merged(|c| &c.allow_raw, inherit_backend_allowlists);
+    let mut raw_deny = collect_merged(|c| &c.deny, true);
+    raw_deny.extend(extra_profile_denies.iter().cloned());
+
+    // Extra dirs only apply to Trusted and Managed modes (Orchestrator and Locked stay confined
+    // strictly to the profile workspace).
+    let mut extra_dirs: Vec<PathBuf> = Vec::new();
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+    if matches!(
+        mode,
+        AgyPermissionMode::Trusted | AgyPermissionMode::Managed
+    ) {
+        for raw in &raw_extra_dirs {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let expanded = expand_path_for_home(trimmed, target_home.as_deref())?;
+            if seen_dirs.insert(expanded.clone()) {
+                extra_dirs.push(expanded);
+            }
+        }
+        if auto_add_state_dir {
+            if let Some(state_dir) = cfg.state_db_path.parent() {
+                if !state_dir.as_os_str().is_empty() && seen_dirs.insert(state_dir.to_path_buf()) {
+                    extra_dirs.push(state_dir.to_path_buf());
+                }
+            }
+            // Do NOT auto-add the kanban board DB directory for delegated workers so workers
+            // cannot bypass `tau board` owner-only approval gates with direct SQLite writes.
+            if !is_worker {
+                if let Some(board_db) = cfg
+                    .raw
+                    .kanban
+                    .as_ref()
+                    .and_then(|k| k.board_db.as_deref())
+                {
+                    if let Ok(expanded_board) = expand_tilde_str(board_db) {
+                        if let Some(board_dir) = expanded_board.parent() {
+                            if !board_dir.as_os_str().is_empty()
+                                && seen_dirs.insert(board_dir.to_path_buf())
+                            {
+                                extra_dirs.push(board_dir.to_path_buf());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let tau_bins = collect_tau_command_names(tau_exe_override);
+
+    let mut allow_rules: Vec<String> = Vec::new();
+    let mut deny_rules: Vec<String> = Vec::new();
+
+    match mode {
+        AgyPermissionMode::Orchestrator => {
+            // Workspace-confined read-only tools (+ canonical path variant).
+            push_workspace_read_allows(&mut allow_rules, &workspace)?;
+
+            // Memory writes ONLY on <ws>/MEMORY.md, <ws>/STATE.md, and <ws>/memory/**.
+            if allow_memory_writes {
+                for ws_variant in path_with_canonical_variant(&workspace) {
+                    for file in ["MEMORY.md", "STATE.md"] {
+                        let p = ws_variant.join(file);
+                        let pat = try_claude_abs_path_pattern(&p)?;
+                        push_unique(&mut allow_rules, format!("Edit({pat})"));
+                        push_unique(&mut allow_rules, format!("Write({pat})"));
+                    }
+                    let mem_dir = ws_variant.join("memory");
+                    let mem_pat = format!("{}/**", try_claude_abs_path_pattern(&mem_dir)?);
+                    push_unique(&mut allow_rules, format!("Edit({mem_pat})"));
+                    push_unique(&mut allow_rules, format!("Write({mem_pat})"));
+                }
+            }
+
+            // Allowlisted safe `tau` subcommands (never `tau board approve`, never bare `tau board *`).
+            if seed_tau_commands {
+                for bin in &tau_bins {
+                    for sub in ORCHESTRATOR_TAU_SUBCOMMANDS {
+                        if sub == "board" {
+                            for action in SAFE_ORCHESTRATOR_BOARD_ACTIONS {
+                                push_unique(&mut allow_rules, format!("Bash({bin} board {action})"));
+                                push_unique(
+                                    &mut allow_rules,
+                                    format!("Bash({bin} board {action} *)"),
+                                );
+                            }
+                        } else {
+                            push_unique(&mut allow_rules, format!("Bash({bin} {sub})"));
+                            push_unique(&mut allow_rules, format!("Bash({bin} {sub} *)"));
+                        }
+                    }
+                }
+            }
+
+            // Explicit denies for owner-only `tau` commands/flags & flag-first evasions.
+            push_owner_only_tau_denies(&mut deny_rules, &tau_bins);
+
+            // Explicitly deny heavy/shell/build/mutation commands.
+            for cmd in ORCHESTRATOR_DENY_COMMANDS {
+                push_unique(&mut deny_rules, format!("Bash({cmd})"));
+                push_unique(&mut deny_rules, format!("Bash({cmd} *)"));
+            }
+
+            // Deny reads & writes to sensitive home, state, board DB, and /etc paths.
+            push_sensitive_denies(
+                &mut deny_rules,
+                &workspace,
+                cfg,
+                target_home.as_deref(),
+                process_home.as_deref(),
+            );
+
+            for raw in &raw_deny {
+                for translated in translate_configured_rule(raw, target_home.as_deref()) {
+                    push_unique(&mut deny_rules, translated);
+                }
+            }
+        }
+        AgyPermissionMode::Trusted => {
+            // `bypassPermissions` handles tool approval; still enforce owner-only `tau` denies
+            // and preserve explicit deny rules.
+            push_owner_only_tau_denies(&mut deny_rules, &tau_bins);
+            for raw in &raw_deny {
+                for translated in translate_configured_rule(raw, target_home.as_deref()) {
+                    push_unique(&mut deny_rules, translated);
+                }
+            }
+        }
+        AgyPermissionMode::Managed => {
+            push_unique(&mut allow_rules, "Read".to_string());
+            push_unique(&mut allow_rules, "Glob".to_string());
+            push_unique(&mut allow_rules, "Grep".to_string());
+
+            for raw in &raw_read_paths {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let expanded = expand_path_for_home(trimmed, target_home.as_deref())?;
+                for variant in path_with_canonical_variant(&expanded) {
+                    if let Ok(pat) = try_claude_abs_path_pattern(&variant) {
+                        push_unique(&mut allow_rules, format!("Read({pat})"));
+                        push_unique(&mut allow_rules, format!("Read({pat}/**)"));
+                    }
+                }
+            }
+            for raw in &raw_write_paths {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let expanded = expand_path_for_home(trimmed, target_home.as_deref())?;
+                for variant in path_with_canonical_variant(&expanded) {
+                    if let Ok(pat) = try_claude_abs_path_pattern(&variant) {
+                        push_unique(&mut allow_rules, format!("Edit({pat})"));
+                        push_unique(&mut allow_rules, format!("Edit({pat}/**)"));
+                        push_unique(&mut allow_rules, format!("Write({pat})"));
+                        push_unique(&mut allow_rules, format!("Write({pat}/**)"));
+                    }
+                }
+            }
+            for raw in &raw_commands {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                push_unique(&mut allow_rules, format!("Bash({trimmed})"));
+                if !trimmed.ends_with('*') {
+                    push_unique(&mut allow_rules, format!("Bash({trimmed} *)"));
+                }
+            }
+            if seed_tau_commands {
+                for bin in &tau_bins {
+                    for sub in ORCHESTRATOR_TAU_SUBCOMMANDS {
+                        // Never auto-allow unchecked `tau board` or `tau report` in Managed mode.
+                        if matches!(sub, "board" | "report") {
+                            continue;
+                        }
+                        push_unique(&mut allow_rules, format!("Bash({bin} {sub})"));
+                        push_unique(&mut allow_rules, format!("Bash({bin} {sub} *)"));
+                    }
+                }
+            }
+            // Enforce owner-only `tau` denies even if configured via `allowed_commands` / `allow_raw`.
+            push_owner_only_tau_denies(&mut deny_rules, &tau_bins);
+            for raw in &raw_allow {
+                for translated in translate_configured_rule(raw, target_home.as_deref()) {
+                    push_unique(&mut allow_rules, translated);
+                }
+            }
+            for raw in &raw_deny {
+                for translated in translate_configured_rule(raw, target_home.as_deref()) {
+                    push_unique(&mut deny_rules, translated);
+                }
+            }
+        }
+        AgyPermissionMode::Locked => {
+            // Strictly read-only inside workspace (`--restricted` also strips Bash/WebFetch
+            // and refuses `bypassPermissions`).
+            push_workspace_read_allows(&mut allow_rules, &workspace)?;
+
+            push_unique(&mut deny_rules, "Bash(*)".to_string());
+            push_unique(&mut deny_rules, "Edit(*)".to_string());
+            push_unique(&mut deny_rules, "Write(*)".to_string());
+
+            push_sensitive_denies(
+                &mut deny_rules,
+                &workspace,
+                cfg,
+                target_home.as_deref(),
+                process_home.as_deref(),
+            );
+            for raw in &raw_deny {
+                for translated in translate_configured_rule(raw, target_home.as_deref()) {
+                    push_unique(&mut deny_rules, translated);
+                }
+            }
+        }
+    }
+
+    // Never keep any explicitly denied rule in `allow_rules`.
+    if !deny_rules.is_empty() {
+        let deny_set: HashSet<&str> = deny_rules.iter().map(String::as_str).collect();
+        allow_rules.retain(|r| !deny_set.contains(r.as_str()));
+    }
+
+    let settings_json = render_claude_settings_json(&allow_rules, &deny_rules)?;
+
+    // Content-addressed filename eliminates TOCTOU overwrites across colliding sanitized profile
+    // names (`a.b` vs `a_b`) and concurrent chats in different workspaces.
+    let role_slug = if is_worker { "worker" } else { mode.as_str() };
+    let content_hash = hex::encode(Sha256::digest(settings_json.as_bytes()));
+    let short_hash = &content_hash[..16];
+    let settings_path = cfg.state_db_path.parent().and_then(|parent| {
+        if parent.as_os_str().is_empty() {
+            None
+        } else {
+            let fname = format!(
+                "{}-{}-{}-{}.json",
+                sanitize_filename_component(profile_name),
+                sanitize_filename_component(backend_id),
+                sanitize_filename_component(role_slug),
+                short_hash,
+            );
+            Some(parent.join("claude-settings").join(fname))
+        }
+    });
+
+    Ok(ManagedClaudePlan {
+        profile_name: profile_name.to_string(),
+        backend_id: backend_id.to_string(),
+        is_worker,
+        mode,
+        workspace,
+        extra_dirs,
+        allow_rules,
+        deny_rules,
+        settings_path,
+        settings_json,
+        strict_mcp_config: matches!(
+            mode,
+            AgyPermissionMode::Orchestrator | AgyPermissionMode::Locked
+        ),
+        restricted: mode == AgyPermissionMode::Locked,
+    })
+}
+
+fn render_claude_settings_json(allow_rules: &[String], deny_rules: &[String]) -> Result<String> {
+    let mut root = Map::new();
+    root.insert("disableAllHooks".to_string(), Value::Bool(true));
+
+    if !allow_rules.is_empty() || !deny_rules.is_empty() {
+        let mut perms = Map::new();
+        if !allow_rules.is_empty() {
+            perms.insert(
+                "allow".to_string(),
+                Value::Array(allow_rules.iter().cloned().map(Value::String).collect()),
+            );
+        }
+        if !deny_rules.is_empty() {
+            perms.insert(
+                "deny".to_string(),
+                Value::Array(deny_rules.iter().cloned().map(Value::String).collect()),
+            );
+        }
+        root.insert("permissions".to_string(), Value::Object(perms));
+    } else {
+        root.insert("permissions".to_string(), json!({}));
+    }
+
+    let mut out = serde_json::to_string_pretty(&Value::Object(root))?;
+    out.push('\n');
+    Ok(out)
+}
+
+/// Shared owner-only `tau` deny rules applied across `Orchestrator`, `Managed`, and `Trusted`
+/// modes so neither interactive sessions nor delegated workers can approve board cards or file
+/// public GitHub issues with `--confirm` / `--observed-file` / `--repo`.
+fn push_owner_only_tau_denies(deny_rules: &mut Vec<String>, tau_bins: &[String]) {
+    for bin in tau_bins {
+        push_unique(deny_rules, format!("Bash({bin} board approve*)"));
+        push_unique(deny_rules, format!("Bash({bin} board * approve*)"));
+        push_unique(deny_rules, format!("Bash({bin} board * approve)"));
+        push_unique(deny_rules, format!("Bash({bin} report --confirm*)"));
+        push_unique(deny_rules, format!("Bash({bin} report *--confirm*)"));
+        push_unique(deny_rules, format!("Bash({bin} report --observed-file*)"));
+        push_unique(deny_rules, format!("Bash({bin} report *--observed-file*)"));
+        push_unique(deny_rules, format!("Bash({bin} report --repo*)"));
+        push_unique(deny_rules, format!("Bash({bin} report *--repo*)"));
+    }
+}
+
+fn push_workspace_read_allows(allow_rules: &mut Vec<String>, workspace: &Path) -> Result<()> {
+    for ws_variant in path_with_canonical_variant(workspace) {
+        let pat = try_claude_abs_path_pattern(&ws_variant)?;
+        let tree = format!("{pat}/**");
+        for tool in ["Read", "Glob", "Grep"] {
+            push_unique(allow_rules, format!("{tool}({pat})"));
+            push_unique(allow_rules, format!("{tool}({tree})"));
+        }
+    }
+    Ok(())
+}
+
+fn push_sensitive_denies(
+    deny_rules: &mut Vec<String>,
+    workspace: &Path,
+    cfg: &ResolvedConfig,
+    target_home: Option<&Path>,
+    process_home: Option<&Path>,
+) {
+    if let Some(home) = target_home {
+        push_sensitive_home_denies(deny_rules, home);
+    }
+    if let Some(phome) = process_home {
+        if target_home != Some(phome) {
+            push_sensitive_home_denies(deny_rules, phome);
+        }
+    }
+
+    let ws_variants = path_with_canonical_variant(workspace);
+    let overlaps_workspace = |p: &Path| -> bool {
+        let cand_variants = path_with_canonical_variant(p);
+        ws_variants.iter().any(|ws| {
+            cand_variants
+                .iter()
+                .any(|cand| ws.starts_with(cand))
+        })
+    };
+
+    if let Some(state_dir) = cfg.state_db_path.parent() {
+        if !state_dir.as_os_str().is_empty()
+            && state_dir.is_absolute()
+            && !overlaps_workspace(state_dir)
+        {
+            push_sensitive_dir_deny(deny_rules, state_dir);
+        }
+    }
+    if let Some(board_db) = cfg
+        .raw
+        .kanban
+        .as_ref()
+        .and_then(|k| k.board_db.as_deref())
+    {
+        if let Ok(expanded_board) = expand_tilde_str(board_db) {
+            if let Some(board_dir) = expanded_board.parent() {
+                if !board_dir.as_os_str().is_empty()
+                    && board_dir.is_absolute()
+                    && !overlaps_workspace(board_dir)
+                {
+                    push_sensitive_dir_deny(deny_rules, board_dir);
+                }
+            }
+        }
+    }
+    let etc_path = Path::new("/etc");
+    if !overlaps_workspace(etc_path) {
+        push_sensitive_dir_deny(deny_rules, etc_path);
+    }
+}
+
+fn push_sensitive_dir_deny(deny_rules: &mut Vec<String>, dir: &Path) {
+    for variant in path_with_canonical_variant(dir) {
+        if let Ok(base) = try_claude_abs_path_pattern(&variant) {
+            let pat = format!("{base}/**");
+            push_unique(deny_rules, format!("Read({pat})"));
+            push_unique(deny_rules, format!("Edit({pat})"));
+            push_unique(deny_rules, format!("Write({pat})"));
+        }
+    }
+}
+
+fn push_sensitive_home_denies(deny_rules: &mut Vec<String>, home: &Path) {
+    for home_variant in path_with_canonical_variant(home) {
+        for rel in SENSITIVE_HOME_DIRS {
+            let p = home_variant.join(rel);
+            if let Ok(base) = try_claude_abs_path_pattern(&p) {
+                let pat = format!("{base}/**");
+                push_unique(deny_rules, format!("Read({pat})"));
+                push_unique(deny_rules, format!("Edit({pat})"));
+                push_unique(deny_rules, format!("Write({pat})"));
+            }
+        }
+        for rel in SENSITIVE_HOME_FILES {
+            let p = home_variant.join(rel);
+            if let Ok(pat) = try_claude_abs_path_pattern(&p) {
+                push_unique(deny_rules, format!("Read({pat})"));
+                push_unique(deny_rules, format!("Edit({pat})"));
+                push_unique(deny_rules, format!("Write({pat})"));
+            }
+        }
+    }
+}
+
+fn collect_tau_command_names(tau_exe_override: Option<&Path>) -> Vec<String> {
+    let mut out = vec!["tau".to_string()];
+    let candidate = match tau_exe_override {
+        Some(p) => Some(p.to_path_buf()),
+        None => std::env::current_exe().ok().filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "tau")
+        }),
+    };
+    if let Some(exe) = candidate {
+        for variant in path_with_canonical_variant(&exe) {
+            let s = variant.display().to_string();
+            if !s.is_empty() && s != "tau" {
+                push_unique(&mut out, s);
+            }
+        }
+    }
+    out
+}
+
+/// Escape glob/rule metacharacters (`*`, `?`, `(`, `)`) in a literal filesystem path segment.
+fn escape_claude_path_chars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '*' | '?' | '(' | ')' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Format an absolute path using Claude Code's `//abs/path` permission rule syntax
+/// (a single leading `/` in Claude permission rules means relative to project root).
+/// Rejects empty or relative paths and escapes glob/rule metacharacters (`*`, `?`, `(`, `)`).
+pub fn try_claude_abs_path_pattern(path: &Path) -> Result<String> {
+    if !path.is_absolute() {
+        return Err(anyhow!(
+            "refusing to emit Claude permission rule for relative path '{}'",
+            path.display()
+        ));
+    }
+    let raw = path.display().to_string();
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok("//".to_string());
+    }
+    let escaped = escape_claude_path_chars(trimmed);
+    if escaped.starts_with("//") {
+        Ok(escaped)
+    } else {
+        Ok(format!("/{escaped}"))
+    }
+}
+
+/// Format an absolute path using Claude Code's `//abs/path` permission rule syntax.
+pub fn claude_abs_path_pattern(path: &Path) -> String {
+    try_claude_abs_path_pattern(path).unwrap_or_else(|_| {
+        let raw = path.display().to_string();
+        escape_claude_path_chars(raw.trim_end_matches('/'))
+    })
+}
+
+fn path_with_canonical_variant(path: &Path) -> Vec<PathBuf> {
+    let mut out = vec![path.to_path_buf()];
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        if canon != path {
+            out.push(canon);
+        }
+    } else if let (Some(parent), Some(fname)) = (path.parent(), path.file_name()) {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let joined = canon_parent.join(fname);
+            if joined != path {
+                out.push(joined);
+            }
+        }
+    }
+    out
+}
+
+fn translate_configured_rule(raw: &str, target_home: Option<&Path>) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("command(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        return vec![format!("Bash({})", inner.trim())];
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("read_file(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let Ok(p) = expand_path_for_home(inner.trim(), target_home) else {
+            return Vec::new();
+        };
+        let Ok(pat) = try_claude_abs_path_pattern(&p) else {
+            return Vec::new();
+        };
+        return vec![format!("Read({pat})"), format!("Read({pat}/**)")];
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("write_file(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let Ok(p) = expand_path_for_home(inner.trim(), target_home) else {
+            return Vec::new();
+        };
+        let Ok(pat) = try_claude_abs_path_pattern(&p) else {
+            return Vec::new();
+        };
+        return vec![
+            format!("Edit({pat})"),
+            format!("Edit({pat}/**)"),
+            format!("Write({pat})"),
+            format!("Write({pat}/**)"),
+        ];
+    }
+    vec![trimmed.to_string()]
+}
+
+fn expand_path_for_home(raw: &str, target_home: Option<&Path>) -> Result<PathBuf> {
+    if raw == "~" {
+        if let Some(home) = target_home {
+            return Ok(home.to_path_buf());
+        }
+        return expand_tilde_str(raw);
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(home) = target_home {
+            return Ok(home.join(rest));
+        }
+        return expand_tilde_str(raw);
+    }
+    expand_tilde_str(raw)
+}
+
+fn sanitize_filename_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "default".to_string()
+    } else {
+        out
+    }
+}
+
+fn push_unique(vec: &mut Vec<String>, item: String) {
+    if !item.is_empty() && !vec.contains(&item) {
+        vec.push(item);
+    }
+}
+
+fn write_atomic_settings_file(path: &Path, content: &str) -> Result<()> {
+    // Content-addressed filenames are immutable: skip rewriting if identical bytes are already on disk.
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        if existing == content {
+            return Ok(());
+        }
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("settings path {} has no parent directory", path.display()))?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create directory {}", parent.display()))?;
+
+    let tmp_name = format!(
+        ".claude-settings.{}.{}.tmp",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let write_res = (|| -> Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
+        file.write_all(content.as_bytes())
+            .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to fsync temp file {}", tmp_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err)
+            .with_context(|| format!("failed to atomically replace {}", path.display()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agy_perms::{check_orchestrator_tau_command_line, OrchestratorCommandCheck};
+    use crate::config::TauConfig;
+    use tempfile::TempDir;
+
+    fn parse_resolved(toml_str: &str) -> ResolvedConfig {
+        let raw: TauConfig = toml::from_str(toml_str).expect("valid test toml");
+        ResolvedConfig::from_raw(raw).expect("valid resolved config")
+    }
+
+    #[test]
+    fn strip_claude_permission_flags_removes_static_overrides_and_tool_wideners() {
+        let args = vec![
+            "-p".to_string(),
+            "--model".to_string(),
+            "opus".to_string(),
+            "--output-format".to_string(),
+            "stream-json".to_string(),
+            "--verbose".to_string(),
+            "--permission-mode".to_string(),
+            "acceptEdits".to_string(),
+            "--dangerously-skip-permissions".to_string(),
+            "--allow-dangerously-skip-permissions".to_string(),
+            "--permission-prompts=host".to_string(),
+            "--permission-prompt-tool".to_string(),
+            "mcp__x".to_string(),
+            "--allowedTools".to_string(),
+            "Bash".to_string(),
+            "Write".to_string(),
+            "--disallowedTools".to_string(),
+            "Read".to_string(),
+            "--mcp-config".to_string(),
+            "a.json".to_string(),
+            "b.json".to_string(),
+            "--plugin-dir".to_string(),
+            "/tmp/plug".to_string(),
+            "--setting-sources".to_string(),
+            "user,project".to_string(),
+            "--settings".to_string(),
+            "/tmp/old.json".to_string(),
+            "--add-dir".to_string(),
+            "/tmp/extra1".to_string(),
+            "/tmp/extra2".to_string(),
+        ];
+
+        let kept_with_add_dir = strip_claude_permission_flags(&args, false);
+        assert_eq!(
+            kept_with_add_dir,
+            vec![
+                "-p",
+                "--model",
+                "opus",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--add-dir",
+                "/tmp/extra1",
+                "/tmp/extra2",
+            ]
+        );
+
+        let stripped_all = strip_claude_permission_flags(&args, true);
+        assert_eq!(
+            stripped_all,
+            vec![
+                "-p",
+                "--model",
+                "opus",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+            ]
+        );
+
+        let mut with_unknown = args.clone();
+        with_unknown.push("--unknown-widener".to_string());
+        with_unknown.push("foo".to_string());
+        with_unknown.push("--input-format=stream-json".to_string());
+        assert_eq!(
+            filter_claude_allowlisted_args(&with_unknown),
+            vec![
+                "-p",
+                "--model",
+                "opus",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--input-format=stream-json",
+            ]
+        );
+    }
+
+    #[test]
+    fn orchestrator_mode_generates_strict_settings_and_denies_approve_and_arbitrary_bash() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let state_db = tmp.path().join("state/tau.sqlite");
+        let fake_tau = tmp.path().join("bin/tau");
+
+        let cfg = parse_resolved(&format!(
+            r#"
+[hub]
+name = "test-hub"
+state_db = "{}"
+[security]
+allowed_telegram_user_ids = [12345]
+
+[backends.claude_pro]
+kind = "headless_cli"
+protocol = "claude_stream_json"
+command = "/usr/local/bin/claude"
+args = ["-p", "--model", "opus", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits"]
+
+[profiles.main]
+enabled = true
+workspace = "{}"
+primary_backend = "claude_pro"
+[profiles.main.permissions]
+mode = "orchestrator"
+worker_mode = "trusted"
+[profiles.main.worker_permissions]
+mode = "trusted"
+extra_dirs = ["{}"]
+[profiles.main.telegram]
+token_env = "TG_TOKEN"
+"#,
+            state_db.display(),
+            ws.display(),
+            tmp.path().join("repo").display(),
+        ));
+
+        let profile = &cfg.raw.profiles["main"];
+        let backend = &cfg.raw.backends["claude_pro"];
+        let plan = resolve_claude_plan_for_turn(
+            &cfg,
+            "main",
+            profile,
+            "claude_pro",
+            backend,
+            false,
+            None,
+            Some(&fake_tau),
+        )
+        .unwrap()
+        .expect("orchestrator plan");
+
+        assert_eq!(plan.mode, AgyPermissionMode::Orchestrator);
+        assert!(plan.strict_mcp_config);
+        assert!(!plan.restricted);
+        assert!(plan.extra_dirs.is_empty());
+
+        let settings_arg = plan.sync_settings_file().unwrap();
+        let flags = plan.build_cli_flags(&settings_arg);
+        assert!(flags.windows(2).any(|w| w == ["--permission-mode", "dontAsk"]));
+        assert!(flags.windows(2).any(|w| w == ["--permission-prompts", "none"]));
+        assert!(flags.windows(2).any(|w| w == ["--setting-sources", ""]));
+        assert!(flags.iter().any(|f| f == "--strict-mcp-config"));
+        assert!(!flags.iter().any(|f| f == "--bare"));
+        assert!(!flags.iter().any(|f| f == "bypassPermissions"));
+
+        let parsed: Value = serde_json::from_str(&plan.settings_json).unwrap();
+        assert_eq!(parsed["disableAllHooks"], Value::Bool(true));
+
+        let allow = parsed["permissions"]["allow"].as_array().unwrap();
+        let deny = parsed["permissions"]["deny"].as_array().unwrap();
+        let has_allow = |s: &str| allow.iter().any(|v| v.as_str() == Some(s));
+        let has_deny = |s: &str| deny.iter().any(|v| v.as_str() == Some(s));
+
+        // Bare whole-filesystem Read/Glob/Grep MUST NOT be emitted; scoped to workspace instead.
+        assert!(!has_allow("Read"));
+        assert!(!has_allow("Glob"));
+        assert!(!has_allow("Grep"));
+        let ws_pat = claude_abs_path_pattern(&ws);
+        assert!(has_allow(&format!("Read({ws_pat})")));
+        assert!(has_allow(&format!("Read({ws_pat}/**)")));
+        assert!(has_allow(&format!("Glob({ws_pat}/**)")));
+        assert!(has_allow(&format!("Grep({ws_pat}/**)")));
+        assert!(has_allow(&format!(
+            "Write({})",
+            claude_abs_path_pattern(&ws.join("MEMORY.md"))
+        )));
+        assert!(has_allow(&format!(
+            "Edit({})",
+            claude_abs_path_pattern(&ws.join("STATE.md"))
+        )));
+        assert!(has_allow(&format!(
+            "Write({}/**)",
+            claude_abs_path_pattern(&ws.join("memory"))
+        )));
+        assert!(has_allow("Bash(tau status)"));
+        assert!(has_allow("Bash(tau delegate *)"));
+        assert!(has_allow(&format!("Bash({} status)", fake_tau.display())));
+        assert!(has_allow("Bash(tau board list)"));
+        // Bare `tau board *` and `tau board approve` MUST NOT be allowed.
+        assert!(!has_allow("Bash(tau board *)"));
+        assert!(!has_allow("Bash(tau board approve)"));
+        assert!(!has_allow("Bash(tau board approve *)"));
+        // Explicit denies block approve (incl. flag-first), dangerous report flags, and arbitrary bash.
+        assert!(has_deny("Bash(tau board approve*)"));
+        assert!(has_deny("Bash(tau board * approve*)"));
+        assert!(has_deny("Bash(tau report *--confirm*)"));
+        assert!(has_deny("Bash(tau report *--observed-file*)"));
+        assert!(has_deny("Bash(tau report *--repo*)"));
+        assert!(has_deny("Bash(rm *)"));
+        assert!(has_deny("Bash(bash *)"));
+        assert!(has_deny("Bash(git *)"));
+
+        // Verify parity with `check_orchestrator_tau_command_line` on flag-first evasion.
+        assert_eq!(
+            check_orchestrator_tau_command_line("tau board --db /tmp/b.sqlite approve c1", &[]),
+            OrchestratorCommandCheck::DisallowedTauSubcommand("board approve".to_string())
+        );
+
+        // Verify dynamic home/state/etc denies exist (never hardcoded username).
+        assert!(has_deny(&format!(
+            "Read({}/**)",
+            claude_abs_path_pattern(state_db.parent().unwrap())
+        )));
+        assert!(has_deny("Read(//etc/**)"));
+        if let Some(home) = resolve_process_home() {
+            for rel in SENSITIVE_HOME_DIRS {
+                let pat = format!("{}/**", claude_abs_path_pattern(&home.join(rel)));
+                assert!(has_deny(&format!("Read({pat})")), "missing Read deny for {rel}");
+                assert!(has_deny(&format!("Write({pat})")), "missing Write deny for {rel}");
+            }
+            for rel in SENSITIVE_HOME_FILES {
+                let pat = claude_abs_path_pattern(&home.join(rel));
+                assert!(has_deny(&format!("Read({pat})")), "missing Read deny for {rel}");
+            }
+        }
+    }
+
+    #[test]
+    fn trusted_worker_mode_uses_bypass_permissions_and_add_dir() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let repo = tmp.path().join("repo");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let cfg = parse_resolved(&format!(
+            r#"
+[hub]
+name = "test-hub"
+state_db = "{}"
+[security]
+allowed_telegram_user_ids = [12345]
+
+[backends.claude_pro]
+kind = "headless_cli"
+protocol = "claude_stream_json"
+command = "/usr/local/bin/claude"
+args = ["-p", "--model", "opus", "--permission-mode", "acceptEdits"]
+
+[profiles.main]
+enabled = true
+workspace = "{}"
+primary_backend = "claude_pro"
+[profiles.main.permissions]
+mode = "orchestrator"
+[profiles.main.worker_permissions]
+mode = "trusted"
+extra_dirs = ["{}"]
+[profiles.main.telegram]
+token_env = "TG_TOKEN"
+"#,
+            state_dir.join("tau.sqlite").display(),
+            ws.display(),
+            repo.display(),
+        ));
+
+        let plan = resolve_claude_plan_for_turn(
+            &cfg,
+            "main",
+            &cfg.raw.profiles["main"],
+            "claude_pro",
+            &cfg.raw.backends["claude_pro"],
+            true,
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("trusted worker plan");
+
+        assert_eq!(plan.mode, AgyPermissionMode::Trusted);
+        assert!(plan.extra_dirs.contains(&repo));
+        assert!(plan.extra_dirs.contains(&state_dir));
+        // Owner-only tau denies must apply to Trusted workers too.
+        assert!(plan.deny_rules.contains(&"Bash(tau board approve*)".to_string()));
+        assert!(plan.deny_rules.contains(&"Bash(tau report *--confirm*)".to_string()));
+
+        let settings_arg = plan.sync_settings_file().unwrap();
+        let flags = plan.build_cli_flags(&settings_arg);
+        assert!(flags
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "bypassPermissions"]));
+        assert!(flags.windows(2).any(|w| w == ["--setting-sources", ""]));
+        assert!(flags
+            .windows(2)
+            .any(|w| w == ["--add-dir", repo.to_string_lossy().as_ref()]));
+        assert!(flags
+            .windows(2)
+            .any(|w| w == ["--add-dir", state_dir.to_string_lossy().as_ref()]));
+        assert!(!flags.iter().any(|f| f == "--bare"));
+        assert!(!flags.iter().any(|f| f == "--restricted"));
+
+        let parsed: Value = serde_json::from_str(&plan.settings_json).unwrap();
+        assert_eq!(parsed["disableAllHooks"], Value::Bool(true));
+    }
+
+    #[test]
+    fn managed_mode_translates_paths_commands_and_denies() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let docs = tmp.path().join("docs");
+        let out_dir = tmp.path().join("out");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let cfg = parse_resolved(&format!(
+            r#"
+[hub]
+name = "test-hub"
+state_db = "{}"
+[security]
+allowed_telegram_user_ids = [12345]
+
+[backends.claude_pro]
+kind = "headless_cli"
+protocol = "claude_stream_json"
+command = "/usr/local/bin/claude"
+args = ["-p"]
+
+[profiles.managed_prof]
+enabled = true
+workspace = "{}"
+primary_backend = "claude_pro"
+[profiles.managed_prof.permissions]
+mode = "managed"
+extra_dirs = ["{}"]
+read_paths = ["{}"]
+write_paths = ["{}"]
+allowed_commands = ["cargo test"]
+deny = ["command(rm -rf*)"]
+"#,
+            tmp.path().join("state/tau.sqlite").display(),
+            ws.display(),
+            docs.display(),
+            docs.display(),
+            out_dir.display(),
+        ));
+
+        let plan = resolve_claude_plan_for_turn(
+            &cfg,
+            "managed_prof",
+            &cfg.raw.profiles["managed_prof"],
+            "claude_pro",
+            &cfg.raw.backends["claude_pro"],
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("managed plan");
+
+        assert_eq!(plan.mode, AgyPermissionMode::Managed);
+        let flags = plan.build_cli_flags("/tmp/m.json");
+        assert!(flags.windows(2).any(|w| w == ["--permission-mode", "dontAsk"]));
+        assert!(flags.windows(2).any(|w| w == ["--permission-prompts", "none"]));
+        assert!(flags
+            .windows(2)
+            .any(|w| w == ["--add-dir", docs.to_string_lossy().as_ref()]));
+
+        assert!(plan.allow_rules.contains(&"Bash(cargo test)".to_string()));
+        assert!(plan.allow_rules.contains(&"Bash(cargo test *)".to_string()));
+        assert!(plan
+            .allow_rules
+            .contains(&format!("Read({})", claude_abs_path_pattern(&docs))));
+        assert!(plan
+            .allow_rules
+            .contains(&format!("Write({})", claude_abs_path_pattern(&out_dir))));
+        assert!(plan.deny_rules.contains(&"Bash(rm -rf*)".to_string()));
+        // Managed mode must NOT seed unchecked board/report and MUST include owner-only denies.
+        assert!(!plan.allow_rules.iter().any(|r| r.starts_with("Bash(tau board")));
+        assert!(!plan.allow_rules.iter().any(|r| r.starts_with("Bash(tau report")));
+        assert!(plan.deny_rules.contains(&"Bash(tau board approve*)".to_string()));
+        assert!(plan.deny_rules.contains(&"Bash(tau report *--confirm*)".to_string()));
+        assert!(plan.deny_rules.contains(&"Bash(tau report *--observed-file*)".to_string()));
+    }
+
+    #[test]
+    fn worker_inherits_profile_locked_merges_profile_deny_and_skips_board_dir() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let board_dir = tmp.path().join("board-only");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&board_dir).unwrap();
+
+        let cfg = parse_resolved(&format!(
+            r#"
+[hub]
+name = "test-hub"
+state_db = "{}"
+[kanban]
+mode = "live"
+board_db = "{}"
+[security]
+allowed_telegram_user_ids = [12345]
+
+[backends.claude_pro]
+kind = "headless_cli"
+protocol = "claude_stream_json"
+command = "/usr/local/bin/claude"
+args = ["-p"]
+
+[profiles.locked_prof]
+enabled = true
+workspace = "{}"
+primary_backend = "claude_pro"
+[profiles.locked_prof.permissions]
+mode = "locked"
+deny = ["command(curl *)"]
+[profiles.locked_prof.worker_permissions]
+mode = "trusted"
+
+[profiles.orch_prof]
+enabled = true
+workspace = "{}"
+primary_backend = "claude_pro"
+[profiles.orch_prof.permissions]
+mode = "orchestrator"
+deny = ["command(wget *)"]
+[profiles.orch_prof.worker_permissions]
+mode = "trusted"
+deny = ["command(nc *)"]
+"#,
+            tmp.path().join("state/tau.sqlite").display(),
+            board_dir.join("board.sqlite").display(),
+            ws.display(),
+            ws.display(),
+        ));
+
+        let locked_w = resolve_claude_plan_for_turn(
+            &cfg,
+            "locked_prof",
+            &cfg.raw.profiles["locked_prof"],
+            "claude_pro",
+            &cfg.raw.backends["claude_pro"],
+            true,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(locked_w.mode, AgyPermissionMode::Locked);
+        assert!(locked_w.deny_rules.contains(&"Bash(curl *)".to_string()));
+
+        let orch_w = resolve_claude_plan_for_turn(
+            &cfg,
+            "orch_prof",
+            &cfg.raw.profiles["orch_prof"],
+            "claude_pro",
+            &cfg.raw.backends["claude_pro"],
+            true,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(orch_w.mode, AgyPermissionMode::Trusted);
+        assert!(orch_w.deny_rules.contains(&"Bash(wget *)".to_string()));
+        assert!(orch_w.deny_rules.contains(&"Bash(nc *)".to_string()));
+        assert!(!orch_w.extra_dirs.contains(&board_dir));
+    }
+
+    #[test]
+    fn path_rules_escape_metachars_reject_relative_and_hash_settings_filenames() {
+        assert!(try_claude_abs_path_pattern(Path::new("rel/path")).is_err());
+        assert_eq!(
+            try_claude_abs_path_pattern(Path::new("/tmp/a*b?c(d)")).unwrap(),
+            "//tmp/a\\*b\\?c\\(d\\)"
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let ws1 = tmp.path().join("ws1");
+        let ws2 = tmp.path().join("ws2");
+        std::fs::create_dir_all(&ws1).unwrap();
+        std::fs::create_dir_all(&ws2).unwrap();
+
+        let cfg = parse_resolved(&format!(
+            r#"
+[hub]
+name = "test-hub"
+state_db = "{}"
+[security]
+allowed_telegram_user_ids = [12345]
+
+[backends.claude_pro]
+kind = "headless_cli"
+protocol = "claude_stream_json"
+command = "/usr/local/bin/claude"
+args = ["-p"]
+
+[profiles."a.b"]
+enabled = true
+workspace = "{}"
+primary_backend = "claude_pro"
+[profiles."a.b".permissions]
+mode = "orchestrator"
+
+[profiles."a_b"]
+enabled = true
+workspace = "{}"
+primary_backend = "claude_pro"
+[profiles."a_b".permissions]
+mode = "orchestrator"
+"#,
+            tmp.path().join("state/tau.sqlite").display(),
+            ws1.display(),
+            ws2.display(),
+        ));
+
+        let p1 = resolve_claude_plan_for_turn(
+            &cfg,
+            "a.b",
+            &cfg.raw.profiles["a.b"],
+            "claude_pro",
+            &cfg.raw.backends["claude_pro"],
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let p2 = resolve_claude_plan_for_turn(
+            &cfg,
+            "a_b",
+            &cfg.raw.profiles["a_b"],
+            "claude_pro",
+            &cfg.raw.backends["claude_pro"],
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_ne!(p1.settings_path, p2.settings_path);
+    }
+
+    #[test]
+    fn locked_and_deny_all_policy_locked_strictly_refuse_bypass_permissions() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let cfg = parse_resolved(&format!(
+            r#"
+[hub]
+name = "test-hub"
+state_db = "{}"
+[security]
+allowed_telegram_user_ids = [12345]
+
+[backends.claude_pro]
+kind = "headless_cli"
+protocol = "claude_stream_json"
+command = "/usr/local/bin/claude"
+args = ["-p", "--dangerously-skip-permissions", "--permission-mode", "bypassPermissions"]
+
+[profiles.untrusted_peer]
+enabled = true
+workspace = "{}"
+primary_backend = "claude_pro"
+approval_policy = "deny_all"
+policy_locked = true
+[profiles.untrusted_peer.permissions]
+mode = "trusted"
+worker_mode = "trusted"
+[profiles.untrusted_peer.worker_permissions]
+mode = "trusted"
+extra_dirs = ["/tmp/should-not-pass"]
+"#,
+            tmp.path().join("state/tau.sqlite").display(),
+            ws.display(),
+        ));
+
+        let profile = &cfg.raw.profiles["untrusted_peer"];
+        let backend = &cfg.raw.backends["claude_pro"];
+
+        // Both interactive AND worker turns must be forced to Locked!
+        for is_worker in [false, true] {
+            let plan = resolve_claude_plan_for_turn(
+                &cfg,
+                "untrusted_peer",
+                profile,
+                "claude_pro",
+                backend,
+                is_worker,
+                None,
+                None,
+            )
+            .unwrap()
+            .expect("locked plan");
+
+            assert_eq!(plan.mode, AgyPermissionMode::Locked);
+            assert!(plan.restricted);
+            assert!(plan.strict_mcp_config);
+            assert!(plan.extra_dirs.is_empty());
+
+            let flags = plan.build_cli_flags("/tmp/locked.json");
+            assert!(flags.iter().any(|f| f == "--restricted"));
+            assert!(flags.windows(2).any(|w| w == ["--permission-mode", "dontAsk"]));
+            assert!(flags.windows(2).any(|w| w == ["--permission-prompts", "none"]));
+            assert!(flags.windows(2).any(|w| w == ["--setting-sources", ""]));
+            assert!(flags.iter().any(|f| f == "--strict-mcp-config"));
+            assert!(!flags.iter().any(|f| f == "bypassPermissions"));
+            assert!(!flags.iter().any(|f| f == "--dangerously-skip-permissions"));
+            assert!(!flags.iter().any(|f| f == "--add-dir"));
+
+            assert!(plan.deny_rules.contains(&"Bash(*)".to_string()));
+            assert!(plan.deny_rules.contains(&"Write(*)".to_string()));
+            assert!(plan.deny_rules.contains(&"Edit(*)".to_string()));
+            assert!(!plan.allow_rules.contains(&"Read".to_string()));
+            let ws_pat = claude_abs_path_pattern(&ws);
+            assert!(plan.allow_rules.contains(&format!("Read({ws_pat}/**)")));
+            if let Some(home) = resolve_process_home() {
+                for rel in SENSITIVE_HOME_DIRS {
+                    let pat = format!("{}/**", claude_abs_path_pattern(&home.join(rel)));
+                    assert!(plan.deny_rules.contains(&format!("Read({pat})")));
+                    assert!(plan.deny_rules.contains(&format!("Write({pat})")));
+                }
+            }
+        }
+    }
+}

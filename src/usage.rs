@@ -3,17 +3,26 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::DateTime;
+#[cfg(unix)]
+use nix::sys::signal::{killpg, Signal};
+#[cfg(unix)]
+use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tracing::{debug, warn};
 
 use crate::config::{expand_tilde_str, BackendConfig, BackendKind, ResolvedConfig};
 use crate::db::{unix_now, Db};
 
-const AGY_USAGE_TIMEOUT: Duration = Duration::from_secs(12);
+const AGY_USAGE_TIMEOUT: Duration = Duration::from_secs(30);
+const USAGE_CACHE_FRESH_TTL_SECS: i64 = 30;
+const USAGE_CACHE_KV_NS: &str = "usage";
+const USAGE_CACHE_KV_KEY: &str = "last_quota_buckets";
 const MAX_NOTE_SNIPPET_CHARS: usize = 200;
 
 const KNOWN_WINDOWS: &[&str] = &[
@@ -87,6 +96,103 @@ pub fn strip_ansi_and_spinner(raw: &str) -> String {
     }
 
     out_lines.join("\n")
+}
+
+/// Parse structured `agy usage --json` output into [`QuotaBucket`] entries.
+///
+/// Supports `command.data.groups[].buckets[]` (preferred) as well as falling back to the
+/// embedded tabular `response` field if `groups` is absent. Returns `None` if `raw` is not
+/// valid usage JSON or contains no buckets.
+pub fn parse_agy_usage_json(raw: &str) -> Option<Vec<QuotaBucket>> {
+    let cleaned = strip_ansi_and_spinner(raw);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let val: Value = serde_json::from_str(trimmed).ok().or_else(|| {
+        trimmed
+            .lines()
+            .rev()
+            .find(|l| l.trim_start().starts_with('{'))
+            .and_then(|l| serde_json::from_str(l.trim()).ok())
+    })?;
+
+    if let Some(groups) = val
+        .get("command")
+        .and_then(|c| c.get("data"))
+        .and_then(|d| d.get("groups"))
+        .and_then(|g| g.as_array())
+    {
+        let mut buckets = Vec::new();
+        for group in groups {
+            let provider = group
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if provider.is_empty() {
+                continue;
+            }
+            let Some(group_buckets) = group.get("buckets").and_then(|b| b.as_array()) else {
+                continue;
+            };
+            for bucket in group_buckets {
+                let window = bucket
+                    .get("name")
+                    .or_else(|| bucket.get("window"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Quota")
+                    .to_string();
+
+                let remaining_pct = if let Some(frac) =
+                    bucket.get("remaining_fraction").and_then(|v| v.as_f64())
+                {
+                    if !frac.is_finite() {
+                        continue;
+                    }
+                    (frac.clamp(0.0, 1.0) * 100.0).round() as u8
+                } else if let Some(pct) = bucket
+                    .get("remaining_pct")
+                    .or_else(|| bucket.get("remaining_percent"))
+                    .and_then(|v| v.as_u64())
+                {
+                    pct.min(100) as u8
+                } else {
+                    continue;
+                };
+
+                let resets_at = bucket
+                    .get("reset_time")
+                    .or_else(|| bucket.get("resets_at"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+
+                buckets.push(QuotaBucket {
+                    provider: provider.to_string(),
+                    window,
+                    remaining_pct,
+                    resets_at,
+                });
+            }
+        }
+        if !buckets.is_empty() {
+            return Some(buckets);
+        }
+    }
+
+    if let Some(resp_text) = val.get("response").and_then(|v| v.as_str()) {
+        let parsed = parse_agy_usage_output(resp_text);
+        if !parsed.is_empty() {
+            return Some(parsed);
+        }
+    }
+
+    None
 }
 
 /// Parse `agy usage` tabular output into structured [`QuotaBucket`] entries.
@@ -207,22 +313,100 @@ pub fn format_usage_telegram(report: &UsageReport) -> String {
     out.trim_end().to_string()
 }
 
-/// Collect a [`UsageReport`] by probing the configured ACP `agy` CLI (bounded by a 12s timeout)
-/// and querying active backend cooldowns from SQLite. Never fails the overall report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CachedQuotaSnapshot {
+    backend_id: String,
+    collected_at_unix: i64,
+    buckets: Vec<QuotaBucket>,
+}
+
+enum ProbeOutcome {
+    Success(Vec<QuotaBucket>),
+    TimedOut,
+    Failed(String),
+}
+
+enum ProbeExecResult {
+    Finished {
+        status: std::process::ExitStatus,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+    TimedOut,
+    SpawnFailed(String),
+    IoError(String),
+}
+
+/// Collect a [`UsageReport`] by probing the configured ACP `agy` CLI (bounded by a 30s timeout,
+/// with short-TTL fresh caching and stale-on-timeout fallback in SQLite `hub_kv`) and querying
+/// active backend cooldowns from SQLite. Never fails the overall report.
 pub async fn collect_usage_report(cfg: &ResolvedConfig, db: &Db) -> UsageReport {
+    collect_usage_report_with_options(cfg, db, AGY_USAGE_TIMEOUT, unix_now()).await
+}
+
+async fn collect_usage_report_with_options(
+    cfg: &ResolvedConfig,
+    db: &Db,
+    timeout: Duration,
+    now_unix: i64,
+) -> UsageReport {
     let mut buckets = Vec::new();
     let mut notes = Vec::new();
 
     match find_agy_acp_backend(cfg) {
         Some((backend_id, cmd_path, backend_cfg)) => {
-            probe_agy_usage(
-                backend_id,
-                &cmd_path,
-                backend_cfg,
-                &mut buckets,
-                &mut notes,
-            )
-            .await;
+            let cached = load_cached_quota_snapshot(db, backend_id).await;
+            let cache_fresh = cached.as_ref().is_some_and(|snap| {
+                let age = now_unix.saturating_sub(snap.collected_at_unix);
+                !snap.buckets.is_empty() && (0..USAGE_CACHE_FRESH_TTL_SECS).contains(&age)
+            });
+
+            if cache_fresh {
+                if let Some(snap) = cached {
+                    debug!(
+                        backend_id,
+                        age_secs = now_unix.saturating_sub(snap.collected_at_unix),
+                        buckets = snap.buckets.len(),
+                        "serving fresh cached agy usage quota"
+                    );
+                    buckets = snap.buckets;
+                }
+            } else {
+                match probe_agy_usage(backend_id, &cmd_path, backend_cfg, timeout).await {
+                    ProbeOutcome::Success(live_buckets) => {
+                        save_cached_quota_snapshot(db, backend_id, now_unix, &live_buckets).await;
+                        buckets = live_buckets;
+                    }
+                    ProbeOutcome::TimedOut => {
+                        if let Some(snap) = cached.filter(|s| !s.buckets.is_empty()) {
+                            let age =
+                                format_cache_age(now_unix.saturating_sub(snap.collected_at_unix));
+                            buckets = snap.buckets;
+                            notes.push(format!(
+                                "Live probe timed out after {}s; showing cached quota from {age} ago.",
+                                timeout.as_secs()
+                            ));
+                        } else {
+                            notes.push(format!(
+                                "Quota probe ({backend_id}) timed out after {}s.",
+                                timeout.as_secs()
+                            ));
+                        }
+                    }
+                    ProbeOutcome::Failed(reason) => {
+                        if let Some(snap) = cached.filter(|s| !s.buckets.is_empty()) {
+                            let age =
+                                format_cache_age(now_unix.saturating_sub(snap.collected_at_unix));
+                            buckets = snap.buckets;
+                            notes.push(format!(
+                                "{reason} Showing cached quota from {age} ago."
+                            ));
+                        } else {
+                            notes.push(reason);
+                        }
+                    }
+                }
+            }
         }
         None => {
             notes.push("No ACP agy backend configured; skipped CLI quota probe.".to_string());
@@ -254,10 +438,58 @@ pub async fn collect_usage_report(cfg: &ResolvedConfig, db: &Db) -> UsageReport 
 
     UsageReport {
         hub: cfg.raw.hub.name.clone(),
-        collected_at_unix: unix_now(),
+        collected_at_unix: now_unix,
         buckets,
         cooldowns,
         notes,
+    }
+}
+
+async fn load_cached_quota_snapshot(db: &Db, backend_id: &str) -> Option<CachedQuotaSnapshot> {
+    let raw = db
+        .kv_get(USAGE_CACHE_KV_NS, USAGE_CACHE_KV_KEY)
+        .await
+        .ok()??;
+    let snap: CachedQuotaSnapshot = serde_json::from_str(&raw).ok()?;
+    if snap.backend_id == backend_id {
+        Some(snap)
+    } else {
+        None
+    }
+}
+
+async fn save_cached_quota_snapshot(
+    db: &Db,
+    backend_id: &str,
+    collected_at_unix: i64,
+    buckets: &[QuotaBucket],
+) {
+    let snap = CachedQuotaSnapshot {
+        backend_id: backend_id.to_string(),
+        collected_at_unix,
+        buckets: buckets.to_vec(),
+    };
+    if let Ok(raw) = serde_json::to_string(&snap) {
+        if let Err(err) = db.kv_set(USAGE_CACHE_KV_NS, USAGE_CACHE_KV_KEY, raw).await {
+            warn!(backend_id, error = %err, "failed to persist cached usage quota snapshot");
+        }
+    }
+}
+
+fn format_cache_age(age_secs: i64) -> String {
+    let secs = age_secs.max(0);
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else {
+        let hours = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        if mins > 0 {
+            format!("{hours}h {mins}m")
+        } else {
+            format!("{hours}h")
+        }
     }
 }
 
@@ -287,15 +519,14 @@ fn find_agy_acp_backend(cfg: &ResolvedConfig) -> Option<(&str, PathBuf, &Backend
     partial_match
 }
 
-async fn probe_agy_usage(
-    backend_id: &str,
+async fn run_agy_usage_cmd(
     cmd_path: &Path,
     backend_cfg: &BackendConfig,
-    buckets: &mut Vec<QuotaBucket>,
-    notes: &mut Vec<String>,
-) {
+    args: &[&str],
+    timeout: Duration,
+) -> ProbeExecResult {
     let mut cmd = Command::new(cmd_path);
-    cmd.arg("usage")
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -314,72 +545,200 @@ async fn probe_agy_usage(
         }
     }
 
-    debug!(backend_id, command = %cmd_path.display(), "probing agy usage");
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
 
-    let child = match cmd.spawn() {
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(err) => {
+        Err(err) => return ProbeExecResult::SpawnFailed(err.to_string()),
+    };
+
+    let child_pgid = child.id().map(|p| p as i32);
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
+    let start = std::time::Instant::now();
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => {
+            // Kill any surviving grandchildren holding stdout/stderr open so pipe reads cannot hang.
+            #[cfg(unix)]
+            if let Some(pgid) = child_pgid.filter(|&p| p > 0) {
+                let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+            }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            let stdout = match tokio::time::timeout(remaining, stdout_task).await {
+                Ok(Ok(buf)) => buf,
+                Ok(Err(_)) => Vec::new(),
+                Err(_) => {
+                    stderr_task.abort();
+                    return ProbeExecResult::TimedOut;
+                }
+            };
+            let remaining = timeout.saturating_sub(start.elapsed());
+            let stderr = match tokio::time::timeout(remaining, stderr_task).await {
+                Ok(Ok(buf)) => buf,
+                Ok(Err(_)) => Vec::new(),
+                Err(_) => {
+                    return ProbeExecResult::TimedOut;
+                }
+            };
+            ProbeExecResult::Finished {
+                status,
+                stdout,
+                stderr,
+            }
+        }
+        Ok(Err(err)) => {
+            #[cfg(unix)]
+            if let Some(pgid) = child_pgid.filter(|&p| p > 0) {
+                let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+            }
+            stdout_task.abort();
+            stderr_task.abort();
+            ProbeExecResult::IoError(err.to_string())
+        }
+        Err(_) => {
+            // Reap the entire child process group so nested language-server / updater children
+            // cannot leak after timeout.
+            #[cfg(unix)]
+            if let Some(pgid) = child_pgid.filter(|&p| p > 0) {
+                let target = Pid::from_raw(pgid);
+                let _ = killpg(target, Signal::SIGTERM);
+                if tokio::time::timeout(Duration::from_millis(250), child.wait())
+                    .await
+                    .is_err()
+                {
+                    let _ = killpg(target, Signal::SIGKILL);
+                    let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+            stdout_task.abort();
+            stderr_task.abort();
+            ProbeExecResult::TimedOut
+        }
+    }
+}
+
+async fn probe_agy_usage(
+    backend_id: &str,
+    cmd_path: &Path,
+    backend_cfg: &BackendConfig,
+    timeout: Duration,
+) -> ProbeOutcome {
+    debug!(backend_id, command = %cmd_path.display(), "probing agy usage --json");
+    let started = Instant::now();
+
+    let mut exec_res =
+        run_agy_usage_cmd(cmd_path, backend_cfg, &["usage", "--json"], timeout).await;
+
+    // If an older `agy` CLI rejects `--json`, retry once with plain `agy usage` inside remaining budget.
+    if let ProbeExecResult::Finished {
+        ref status,
+        ref stdout,
+        ref stderr,
+    } = exec_res
+    {
+        if !status.success() && stdout.is_empty() {
+            let err_lower = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+            if err_lower.contains("--json")
+                || err_lower.contains("unknown flag")
+                || err_lower.contains("unexpected argument")
+            {
+                let remaining = timeout.saturating_sub(started.elapsed());
+                if remaining >= Duration::from_secs(1) {
+                    debug!(
+                        backend_id,
+                        "agy rejected --json; falling back to tabular `agy usage`"
+                    );
+                    exec_res =
+                        run_agy_usage_cmd(cmd_path, backend_cfg, &["usage"], remaining).await;
+                }
+            }
+        }
+    }
+
+    let (status, stdout_bytes, stderr_bytes) = match exec_res {
+        ProbeExecResult::Finished {
+            status,
+            stdout,
+            stderr,
+        } => (status, stdout, stderr),
+        ProbeExecResult::SpawnFailed(err) => {
             warn!(backend_id, error = %err, "failed to spawn agy usage probe");
-            notes.push(format!(
+            return ProbeOutcome::Failed(format!(
                 "Quota probe ({backend_id}) unavailable: failed to spawn {}: {err}",
                 cmd_path.display()
             ));
-            return;
         }
-    };
-
-    let output = match tokio::time::timeout(AGY_USAGE_TIMEOUT, child.wait_with_output()).await {
-        Ok(Ok(out)) => out,
-        Ok(Err(err)) => {
+        ProbeExecResult::IoError(err) => {
             warn!(backend_id, error = %err, "agy usage probe I/O error");
-            notes.push(format!("Quota probe ({backend_id}) failed: {err}"));
-            return;
+            return ProbeOutcome::Failed(format!("Quota probe ({backend_id}) failed: {err}"));
         }
-        Err(_) => {
+        ProbeExecResult::TimedOut => {
             warn!(
                 backend_id,
-                timeout_secs = AGY_USAGE_TIMEOUT.as_secs(),
+                timeout_secs = timeout.as_secs(),
                 "agy usage probe timed out"
             );
-            notes.push(format!(
-                "Quota probe ({backend_id}) timed out after {}s.",
-                AGY_USAGE_TIMEOUT.as_secs()
-            ));
-            return;
+            return ProbeOutcome::TimedOut;
         }
     };
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let parsed = parse_agy_usage_output(&stdout);
-    buckets.extend(parsed);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
+    let parsed = parse_agy_usage_json(&stdout).unwrap_or_else(|| parse_agy_usage_output(&stdout));
 
-    if !output.status.success() {
-        let code = output
-            .status
+    if !parsed.is_empty() {
+        return ProbeOutcome::Success(parsed);
+    }
+
+    if !status.success() {
+        let code = status
             .code()
             .map(|c| c.to_string())
             .unwrap_or_else(|| "signal".to_string());
         let detail = compact_snippet(&strip_ansi_and_spinner(&stderr));
         if detail.is_empty() {
-            notes.push(format!(
+            ProbeOutcome::Failed(format!(
                 "Quota probe ({backend_id}) exited with status {code}."
-            ));
+            ))
         } else {
-            notes.push(format!(
+            ProbeOutcome::Failed(format!(
                 "Quota probe ({backend_id}) exited with status {code}: {detail}"
-            ));
+            ))
         }
-    } else if buckets.is_empty() {
+    } else {
         let detail = compact_snippet(&strip_ansi_and_spinner(&stderr));
         if detail.is_empty() {
-            notes.push(format!(
+            ProbeOutcome::Failed(format!(
                 "Quota probe ({backend_id}) succeeded but returned no quota buckets."
-            ));
+            ))
         } else {
-            notes.push(format!(
+            ProbeOutcome::Failed(format!(
                 "Quota probe ({backend_id}) returned no quota buckets: {detail}"
-            ));
+            ))
         }
     }
 }
@@ -810,24 +1169,66 @@ Single Space Provider Weekly Limit Remaining 100% 2026-12-24 00:00 UTC\n";
         assert!(!rendered.contains("**Notes**"));
     }
 
-    #[tokio::test]
-    async fn collect_usage_report_runs_mock_agy_and_reads_cooldowns() {
+    #[cfg(unix)]
+    fn write_exec_script(path: &Path, content: &str) {
+        use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
 
+        let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4().simple()));
+        let mut f = std::fs::File::create(&tmp).unwrap();
+        f.write_all(content.as_bytes()).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&tmp, path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_agy_usage_cmd_does_not_hang_when_grandchild_holds_stdout() {
         let dir = tempfile::tempdir().unwrap();
         let script_path = dir.path().join("agy");
-        std::fs::write(
+        write_exec_script(&script_path, "#!/bin/sh\n(sleep 30) &\nexit 0\n");
+        let backend_cfg = BackendConfig {
+            kind: BackendKind::HeadlessCli,
+            command: script_path.display().to_string(),
+            args: vec![],
+            protocol: None,
+            acp_model: None,
+            acp_thought_level: None,
+            acp_mode: None,
+            cooldown_secs_on_rate_limit: 60,
+            daily_turn_budget: None,
+            allowed_origins: vec![],
+            env: BTreeMap::new(),
+            permissions: None,
+        };
+        let started = std::time::Instant::now();
+        let res = run_agy_usage_cmd(&script_path, &backend_cfg, &[], Duration::from_secs(2)).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "pipe read hung on grandchild: {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(
+            res,
+            ProbeExecResult::Finished { .. } | ProbeExecResult::TimedOut
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn collect_usage_report_runs_mock_agy_and_reads_cooldowns() {
+        let dir = tempfile::tempdir().unwrap();
+        let script_path = dir.path().join("agy");
+        write_exec_script(
             &script_path,
             "#!/bin/sh\n\
              if [ \"$1\" = \"usage\" ]; then\n\
                printf '\\033[36m⠋ Fetching usage...\\033[0m\\r\\033[2K'\n\
                printf 'Gemini Models          Five Hour Limit Remaining  79%%  2026-12-16 13:53 CST\\n'\n\
              fi\n",
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script_path, perms).unwrap();
+        );
 
         let db_path = dir.path().join("state.db");
         let db = Db::open(&db_path).unwrap();
@@ -953,5 +1354,175 @@ Single Space Provider Weekly Limit Remaining 100% 2026-12-24 00:00 UTC\n";
         assert!(report.cooldowns.is_empty());
         assert_eq!(report.notes.len(), 1);
         assert!(report.notes[0].contains("No ACP agy backend configured"));
+    }
+
+    #[test]
+    fn parse_agy_usage_json_parses_structured_groups_and_fractions() {
+        let sample = r#"{
+            "conversation_id": "",
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.11637,
+                                    "reset_time": "2026-12-20T22:42:58Z"
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.7556
+                                }
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {
+                                    "id": "3p-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 1
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }"#;
+
+        let buckets = parse_agy_usage_json(sample).expect("parsed JSON buckets");
+        assert_eq!(buckets.len(), 3);
+        assert_eq!(buckets[0].provider, "Gemini Models");
+        assert_eq!(buckets[0].window, "Weekly Limit Remaining");
+        assert_eq!(buckets[0].remaining_pct, 12);
+        assert_eq!(buckets[0].resets_at, "2026-12-20T22:42:58Z");
+        assert_eq!(buckets[1].remaining_pct, 76);
+        assert_eq!(buckets[1].resets_at, "");
+        assert_eq!(buckets[2].provider, "Claude and GPT models");
+        assert_eq!(buckets[2].remaining_pct, 100);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn collect_usage_report_caches_fresh_results_and_falls_back_to_stale_on_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls_file = dir.path().join("calls.log");
+        let slow_flag = dir.path().join("slow.flag");
+        let script_path = dir.path().join("agy");
+        write_exec_script(
+            &script_path,
+            &format!(
+                "#!/bin/sh\n\
+                 echo call >> '{}'\n\
+                 if [ -f '{}' ]; then\n\
+                   sleep 30 &\n\
+                   wait $!\n\
+                 fi\n\
+                 printf '{{\"status\":\"SUCCESS\",\"command\":{{\"name\":\"usage\",\"data\":{{\"groups\":[{{\"name\":\"Gemini Models\",\"buckets\":[{{\"name\":\"Weekly Limit Remaining\",\"remaining_fraction\":0.64,\"reset_time\":\"2026-12-21T00:00:00Z\"}}]}}]}}}}}}\\n'\n",
+                calls_file.display(),
+                slow_flag.display(),
+            ),
+        );
+
+        let db_path = dir.path().join("state.db");
+        let db = Db::open(&db_path).unwrap();
+
+        let mut backends = BTreeMap::new();
+        backends.insert(
+            "acp_agy".to_string(),
+            BackendConfig {
+                kind: BackendKind::Acp,
+                command: script_path.to_string_lossy().to_string(),
+                args: vec![],
+                protocol: None,
+                acp_model: None,
+                acp_thought_level: None,
+                acp_mode: None,
+                cooldown_secs_on_rate_limit: 1800,
+                daily_turn_budget: None,
+                allowed_origins: vec!["telegram".to_string()],
+                env: BTreeMap::new(),
+                permissions: None,
+            },
+        );
+        let raw_cfg = TauConfig {
+            hub: HubConfig {
+                name: "cache-hub".to_string(),
+                state_db: db_path.to_string_lossy().to_string(),
+                log_level: "info".to_string(),
+                timezone: "UTC".to_string(),
+                quiet_hours_start: "23:00".to_string(),
+                quiet_hours_end: "05:00".to_string(),
+                max_warm_processes: 2,
+                process_idle_ttl_secs: 1800,
+                max_background_workers: 2,
+                update_job_wait_secs: 600,
+                update_repo: None,
+                update_source: None,
+                service_name: None,
+                codesign_identity: None,
+                auto_update: false,
+                auto_update_hour: 4,
+                auto_update_jitter_mins: 15,
+            },
+            security: SecurityConfig {
+                allowed_telegram_user_ids: vec![10001],
+                gateway_secrets_file: None,
+                forbidden_workspace_prefixes: vec![],
+            },
+            http: None,
+            backends,
+            profiles: BTreeMap::new(),
+            kanban: None,
+            memory: Default::default(),
+            browser: None,
+            peers: BTreeMap::new(),
+        };
+        let cfg = ResolvedConfig::from_raw(raw_cfg).unwrap();
+
+        // 1. Cold call probes live and populates cache.
+        let r1 = collect_usage_report_with_options(&cfg, &db, Duration::from_secs(5), 1_000).await;
+        assert_eq!(r1.buckets.len(), 1);
+        assert_eq!(r1.buckets[0].remaining_pct, 64);
+        assert!(r1.notes.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&calls_file).unwrap().lines().count(),
+            1
+        );
+
+        // 2. Within 30s fresh TTL (t = 1015): returns cached buckets immediately with 0 new spawns.
+        let r2 = collect_usage_report_with_options(&cfg, &db, Duration::from_secs(5), 1_015).await;
+        assert_eq!(r2.buckets, r1.buckets);
+        assert!(r2.notes.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&calls_file).unwrap().lines().count(),
+            1
+        );
+
+        // 3. After fresh TTL expires (t = 1180 = 3m later), probe times out -> serves stale cache + clear note!
+        std::fs::write(&slow_flag, "1").unwrap();
+        let r3 =
+            collect_usage_report_with_options(&cfg, &db, Duration::from_millis(300), 1_180).await;
+        assert_eq!(r3.buckets, r1.buckets);
+        assert_eq!(r3.notes.len(), 1);
+        assert!(
+            r3.notes[0].contains("Live probe timed out")
+                && r3.notes[0].contains("showing cached quota from 3m ago"),
+            "unexpected timeout fallback note: {}",
+            r3.notes[0]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&calls_file).unwrap().lines().count(),
+            2
+        );
     }
 }

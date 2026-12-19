@@ -1026,11 +1026,28 @@ impl ProfileRunner {
                 None,
                 None,
             )?;
-            let effective_plan_mode = effective_plan.as_ref().map(|p| p.mode);
+            let claude_plan = crate::claude_perms::resolve_claude_plan_for_turn(
+                &self.config,
+                &self.profile_name,
+                &self.profile_cfg,
+                backend_id,
+                backend_cfg,
+                opts.use_worker_permissions,
+                Some(workspace),
+                None,
+            )?;
+            if let Some(ref cplan) = claude_plan {
+                let _ = cplan.sync_settings_file()?;
+            }
+            let effective_plan_mode = effective_plan
+                .as_ref()
+                .map(|p| p.mode)
+                .or_else(|| claude_plan.as_ref().map(|p| p.mode));
             let orchestrator_enforce = !opts.use_worker_permissions
                 && effective_plan_mode == Some(AgyPermissionMode::Orchestrator);
 
-            let (handle, opened_fresh) = if let Some(ref existing) = opts.reuse_session {
+            let mut session_created_at = unix_now();
+            let (mut handle, opened_fresh) = if let Some(ref existing) = opts.reuse_session {
                 (existing.clone(), false)
             } else {
                 let existing_vs = if opts.persist_session {
@@ -1040,11 +1057,20 @@ impl ProfileRunner {
                 } else {
                     None
                 };
+                if let Some(ref evs) = existing_vs {
+                    session_created_at = evs.created_at;
+                }
 
                 let resume_id = opts
                     .resume_vendor_session_id
                     .as_deref()
-                    .or_else(|| existing_vs.as_ref().map(|v| v.vendor_session_id.as_str()));
+                    .filter(|sid| !sid.is_empty() && !sid.starts_with("pending-"))
+                    .or_else(|| {
+                        existing_vs
+                            .as_ref()
+                            .map(|v| v.vendor_session_id.as_str())
+                            .filter(|sid| !sid.is_empty() && !sid.starts_with("pending-"))
+                    });
                 let mut env = self.config.build_child_env(&self.profile_cfg, backend_cfg)?;
                 if let Some(ref jid) = opts.job_id {
                     env.insert(crate::jobs::JOB_ID_ENV.to_string(), jid.clone());
@@ -1065,6 +1091,7 @@ impl ProfileRunner {
                     mode: mode_override,
                     run_as_user: self.profile_cfg.run_as_user.clone(),
                     acp_args,
+                    claude_plan,
                     process_key: opts.process_key.clone(),
                 };
 
@@ -1283,7 +1310,21 @@ impl ProfileRunner {
                 )
                 .ok()
                 .flatten()
-                .map(|wp| wp.mode);
+                .map(|wp| wp.mode)
+                .or_else(|| {
+                    crate::claude_perms::resolve_claude_worker_plan(
+                        &self.config,
+                        &self.profile_name,
+                        &self.profile_cfg,
+                        backend_id,
+                        backend_cfg,
+                        Some(workspace),
+                        None,
+                    )
+                    .ok()
+                    .flatten()
+                    .map(|wp| wp.mode)
+                });
                 let note = format_orchestrator_session_note(&self.profile_name, worker_mode);
                 attempt_input.text = format!("{note}\n\n{}", attempt_input.text);
             }
@@ -1535,6 +1576,73 @@ impl ProfileRunner {
                                 break;
                             };
                             match ev {
+                                ControlEvent::SessionIdObserved { session_id } => {
+                                    let trimmed = session_id.trim();
+                                    if !trimmed.is_empty()
+                                        && !trimmed.starts_with("pending-")
+                                        && handle.vendor_session_id != trimmed
+                                    {
+                                        let expected_vendor_id = handle.vendor_session_id.clone();
+                                        let now_sid = unix_now();
+                                        let persist_allowed = if opts.persist_session {
+                                            let key = (
+                                                opts.session_scope.clone(),
+                                                chat_id,
+                                                backend_id.clone(),
+                                            );
+                                            let mut live = self.live_sessions.lock().await;
+                                            match live.get(&key) {
+                                                Some(existing)
+                                                    if existing.process_epoch
+                                                        == handle.process_epoch
+                                                        && existing.vendor_session_id
+                                                            == expected_vendor_id =>
+                                                {
+                                                    let mut updated = handle.clone();
+                                                    updated.vendor_session_id = trimmed.to_string();
+                                                    updated.resumed = true;
+                                                    live.insert(key, updated);
+                                                    true
+                                                }
+                                                _ => false,
+                                            }
+                                        } else {
+                                            false
+                                        };
+                                        handle.vendor_session_id = trimmed.to_string();
+                                        handle.resumed = true;
+                                        if let Some(meta) =
+                                            self.active_turns.lock().await.get_mut(&opts.turn_key)
+                                        {
+                                            meta.session.vendor_session_id = trimmed.to_string();
+                                            meta.session.resumed = true;
+                                        }
+                                        if persist_allowed {
+                                            let _ = self
+                                                .db
+                                                .upsert_vendor_session(VendorSessionRow {
+                                                    profile_name: opts.session_scope.clone(),
+                                                    chat_id,
+                                                    backend_id: backend_id.clone(),
+                                                    vendor_session_id: trimmed.to_string(),
+                                                    cwd: workspace.display().to_string(),
+                                                    load_may_fail: false,
+                                                    created_at: session_created_at,
+                                                    last_used_at: now_sid,
+                                                })
+                                                .await;
+                                        }
+                                        if let Some(ref jid) = opts.job_id {
+                                            let _ = self
+                                                .db
+                                                .update_background_job_vendor_session(
+                                                    jid.clone(),
+                                                    trimmed.to_string(),
+                                                )
+                                                .await;
+                                        }
+                                    }
+                                }
                                 ControlEvent::ToolActivitySeen => {
                                     tool_seen = true;
                                 }
@@ -2066,6 +2174,24 @@ impl ProfileRunner {
                                     break;
                                 }
                                 ControlEvent::FatalError { message } => {
+                                    if interrupt_cancel_sent {
+                                        cancelled = true;
+                                        let recorded_cause = self
+                                            .active_turns
+                                            .lock()
+                                            .await
+                                            .get(&opts.turn_key)
+                                            .and_then(|m| m.interrupt_cause);
+                                        let effective_cause =
+                                            recorded_cause.unwrap_or(InterruptCause::UserCancel);
+                                        final_interrupt_cause = Some(effective_cause);
+                                        final_output = if effective_cause.is_user_steer() {
+                                            None
+                                        } else {
+                                            Some(effective_cause.cancel_notice().to_string())
+                                        };
+                                        break;
+                                    }
                                     failed = true;
                                     fatal_err_raw = Some(message.clone());
                                     final_output = Some(crate::retry::gloss_vendor_error(
@@ -2171,10 +2297,28 @@ impl ProfileRunner {
 
                 if final_output.is_none() && !cancelled && !timed_out && rate_limited.is_none() {
                     if let Ok(Err(err)) = prompt_res {
-                        let raw = err.to_string();
-                        failed = true;
-                        fatal_err_raw = Some(raw.clone());
-                        final_output = Some(crate::retry::gloss_vendor_error(backend_id, &raw));
+                        if interrupt_cancel_sent {
+                            cancelled = true;
+                            let recorded_cause = self
+                                .active_turns
+                                .lock()
+                                .await
+                                .get(&opts.turn_key)
+                                .and_then(|m| m.interrupt_cause);
+                            let effective_cause =
+                                recorded_cause.unwrap_or(InterruptCause::UserCancel);
+                            final_interrupt_cause = Some(effective_cause);
+                            final_output = if effective_cause.is_user_steer() {
+                                None
+                            } else {
+                                Some(effective_cause.cancel_notice().to_string())
+                            };
+                        } else {
+                            let raw = err.to_string();
+                            failed = true;
+                            fatal_err_raw = Some(raw.clone());
+                            final_output = Some(crate::retry::gloss_vendor_error(backend_id, &raw));
+                        }
                     }
                 }
 
