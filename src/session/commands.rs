@@ -1015,7 +1015,7 @@ impl ProfileRunner {
                     • `/mode [interactive|auto|deny]` — switch approval policy\n\
                     • `/workspace [path|default]` — switch working directory (forces `/new`)\n\
                     • `/bg <task>` / `/delegate <task>` — run a task in a detached background worker\n\
-                    • `/browser [--backend <name>] <task>` — background browser worker (defaults to Sonnet / `browser_backend`)\n\
+                    • `/browser [--backend <name>] <task>` — background browser worker (defaults to the profile `browser_backend`)\n\
                     • `/jobs` — live background jobs card (peek, refresh, cancel)\n\
                     • `/steer [job_id|bg] <msg>` — soft-steer active turn or running background job mid-flight\n\
                     • `/followup <msg>` — queue a follow-up message to run right after the current turn without interrupting\n\

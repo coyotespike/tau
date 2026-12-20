@@ -642,12 +642,114 @@ fn strip_echoed_worker_preamble(output: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Opening/closing Markdown code-fence marker on `line`: `(fence char, run length, info string)`.
+/// Per CommonMark a backtick fence's info string may not contain a backtick, so a one-line
+/// "```bash ls```" is not a fence.
+fn markdown_fence_marker(line: &str) -> Option<(u8, usize, &str)> {
+    let t = line.trim_start();
+    let ch = *t.as_bytes().first()?;
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let run = t.bytes().take_while(|&b| b == ch).count();
+    if run < 3 {
+        return None;
+    }
+    let info = t[run..].trim();
+    if ch == b'`' && info.contains('`') {
+        return None;
+    }
+    Some((ch, run, info))
+}
+
+/// Replace every byte inside Markdown inline code spans (`` `...` `` on one line) and closed
+/// fenced code blocks with ASCII spaces. Output has the same byte length as `text`, so offsets
+/// found in the masked string index the same positions in `text`.
+///
+/// Left unmasked: an unpaired backtick, an unclosed fence (a stray ``` must not swallow a real
+/// trailing tag), and an inline span that is the whole trimmed content of one of the last
+/// three non-empty lines (a worker ending its reply with `` `[NEEDS_HUMAN: ...]` ``).
+fn mask_markdown_code(text: &str) -> String {
+    let mut lines: Vec<(usize, &str)> = Vec::new();
+    let mut off = 0usize;
+    for line in text.split_inclusive('\n') {
+        lines.push((off, line));
+        off += line.len();
+    }
+
+    // Pair fences first so an unclosed opening fence is treated as plain text.
+    let mut fenced = vec![false; lines.len()];
+    let mut i = 0usize;
+    while i < lines.len() {
+        if let Some((ch, run, _)) = markdown_fence_marker(lines[i].1) {
+            let close = (i + 1..lines.len()).find(|&j| {
+                markdown_fence_marker(lines[j].1)
+                    .is_some_and(|(c, r, info)| c == ch && r >= run && info.is_empty())
+            });
+            if let Some(j) = close {
+                fenced[i..=j].fill(true);
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    let tail_lines: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, (_, l))| !l.trim().is_empty())
+        .take(3)
+        .map(|(idx, _)| idx)
+        .collect();
+
+    let mut out: Vec<u8> = text.as_bytes().to_vec();
+    for (idx, &(line_start, line)) in lines.iter().enumerate() {
+        let line_end = line_start + line.len();
+        if fenced[idx] {
+            out[line_start..line_end].fill(b' ');
+            continue;
+        }
+        let trimmed = line.trim();
+        if tail_lines.contains(&idx)
+            && trimmed.len() >= 2
+            && trimmed.starts_with('`')
+            && trimmed.ends_with('`')
+            && !trimmed[1..trimmed.len() - 1].contains('`')
+        {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut k = 0usize;
+        while k < bytes.len() {
+            if bytes[k] == b'`' {
+                match bytes[k + 1..].iter().position(|&b| b == b'`') {
+                    Some(rel) => {
+                        let j = k + 1 + rel;
+                        out[line_start + k..=line_start + j].fill(b' ');
+                        k = j + 1;
+                    }
+                    None => break,
+                }
+            } else {
+                k += 1;
+            }
+        }
+    }
+    // Only whole UTF-8 sequences were replaced (backticks and newlines are ASCII boundaries).
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
 /// Parse an explicit structured worker stop tag (`[NEEDS_HUMAN: ...]`, `[EXHAUSTED: ...]`,
 /// or `[ESCALATE_BROWSER: ...]`) from worker output.
 pub fn parse_worker_stop_tag(output: &str) -> Option<WorkerStopTag> {
     let cleaned = strip_echoed_worker_preamble(output);
     let text = cleaned.as_ref();
-    let upper = text.to_ascii_uppercase();
+    // Tags quoted inside inline code or fenced blocks are documentation, not stop signals
+    // (job-4512c168's report quoted `[ESCALATE_BROWSER: …]` and raised a false browser-gate
+    // action). Masking keeps byte offsets aligned with `text`.
+    let upper = mask_markdown_code(text).to_ascii_uppercase();
     for (tag_prefix, kind_code) in [
         ("[NEEDS_HUMAN:", 0u8),
         ("[ESCALATE_BROWSER:", 1u8),
@@ -689,9 +791,21 @@ pub fn parse_worker_stop_tag(output: &str) -> Option<WorkerStopTag> {
     None
 }
 
-/// Detect whether worker output indicates a CAPTCHA or browser-gate blocker that should be
-/// immediately re-delegated to `tau browser` (configured `browser_backend`).
-pub fn detect_browser_escalation(output: &str) -> Option<String> {
+/// Job statuses where the worker did not finish its task on its own (failed, timed out or cut
+/// off; `stalled` is accepted for forward compatibility). Only these may trigger the
+/// keyword-based browser-gate heuristic.
+pub fn is_unsuccessful_job_status(status: &str) -> bool {
+    matches!(status, "failed" | "timed_out" | "interrupted" | "stalled")
+}
+
+/// Detect whether a finished job should be re-delegated to `tau browser` (configured
+/// `browser_backend`) because of a CAPTCHA or browser gate.
+///
+/// Structured signals only for successful jobs: an explicit `[ESCALATE_BROWSER: ...]` stop tag
+/// always fires, but the keyword heuristic runs only when the worker failed, stalled or timed out
+/// (see [`is_unsuccessful_job_status`]). A completed report that merely *mentions* CAPTCHAs
+/// (e.g. a changelog or a bug-fix summary) must never raise a browser-gate action.
+pub fn detect_browser_escalation_for_status(status: &str, output: &str) -> Option<String> {
     if let Some(WorkerStopTag::EscalateBrowser(reason)) = parse_worker_stop_tag(output) {
         return Some(if reason.is_empty() {
             "CAPTCHA / browser gate".to_string()
@@ -699,6 +813,19 @@ pub fn detect_browser_escalation(output: &str) -> Option<String> {
             reason
         });
     }
+    let worker_gave_up = matches!(
+        parse_worker_stop_tag(output),
+        Some(WorkerStopTag::Exhausted(_))
+    );
+    if !(is_unsuccessful_job_status(status) || worker_gave_up) {
+        return None;
+    }
+    detect_browser_gate_keywords(output)
+}
+
+/// Keyword heuristic for unstructured CAPTCHA/browser-gate blocker text. Callers must gate this
+/// on an unsuccessful worker exit; use [`detect_browser_escalation_for_status`].
+fn detect_browser_gate_keywords(output: &str) -> Option<String> {
     let cleaned = strip_echoed_worker_preamble(output);
     let lower = cleaned.to_ascii_lowercase();
     let gate_signals = [
@@ -2068,6 +2195,11 @@ impl JobManager {
                         attempt,
                         max_orch_retries,
                         is_browser_job,
+                        crate::browser::default_browser_backend(
+                            &runner.config.raw,
+                            &profile_name,
+                        )
+                        .as_deref(),
                     );
                     let direct_msg = format_job_completion_telegram(
                         &job_id_bg,
@@ -3450,6 +3582,10 @@ impl JobManager {
                 .profile_cfg
                 .persistence
                 .effective_max_orchestrator_retries();
+            let browser_backend = crate::browser::default_browser_backend(
+                &runner.config.raw,
+                &rec.row.profile_name,
+            );
 
             if matches!(rec.outcome, ReconcileOutcome::Interrupted) {
                 let empty_forensics = JobForensics::default();
@@ -3625,6 +3761,7 @@ impl JobManager {
                             .prompt_full
                             .as_deref()
                             .is_some_and(is_browser_job_prompt),
+                        browser_backend.as_deref(),
                     ),
                     format_job_completion_telegram(
                         &rec.row.job_id,
@@ -3654,6 +3791,7 @@ impl JobManager {
                             .prompt_full
                             .as_deref()
                             .is_some_and(is_browser_job_prompt),
+                        browser_backend.as_deref(),
                     ),
                     format_job_completion_telegram(
                         &rec.row.job_id,
@@ -4261,6 +4399,7 @@ pub fn format_job_completion_injection_with_meta(
         attempt,
         max_orchestrator_retries,
         false,
+        None,
     )
 }
 
@@ -4279,6 +4418,7 @@ pub fn format_job_completion_injection_with_meta_for_job(
     attempt: u8,
     max_orchestrator_retries: u8,
     is_browser_job: bool,
+    browser_backend: Option<&str>,
 ) -> String {
     let report_path = result_path.unwrap_or("(no file)");
     let excerpt = truncate_report_excerpt(full_body, MAX_INJECTED_REPORT_EXCERPT_CHARS);
@@ -4303,12 +4443,16 @@ pub fn format_job_completion_injection_with_meta_for_job(
             "\n[Action: worker stopped at hard-stop boundary ({kind}). Report concisely to the user and ask for confirmation or clarification.]"
         ));
     } else if let Some(reason) = (!is_browser_job)
-        .then(|| detect_browser_escalation(full_body))
+        .then(|| detect_browser_escalation_for_status(status, full_body))
         .flatten()
     {
         if retries_used < eff_max_retries {
+            let backend_note = match browser_backend.map(str::trim).filter(|b| !b.is_empty()) {
+                Some(b) => format!("browser backend `{b}`"),
+                None => "configured browser backend".to_string(),
+            };
             out.push_str(&format!(
-                "\n[Action: CAPTCHA/browser-gate blocker ({reason}) on attempt {eff_attempt}/{max_attempts}. Do NOT stop or ask the user — immediately re-delegate via `tau browser{profile_flag} --task \"...\" --retry-of {job_id}` (configured browser backend).]"
+                "\n[Action: CAPTCHA/browser-gate blocker ({reason}) on attempt {eff_attempt}/{max_attempts}. Do NOT stop or ask the user — immediately re-delegate via `tau browser{profile_flag} --task \"...\" --retry-of {job_id}` ({backend_note}).]"
             ));
         } else {
             out.push_str(&format!(
@@ -5362,16 +5506,18 @@ mod tests {
             1,
             2,
             is_browser_job_prompt(&browser_prompt),
+            Some("local_qwen_browser"),
         );
         assert!(!inj.contains("[Action: CAPTCHA/browser-gate"));
         assert!(!inj.contains("Do NOT re-delegate to `tau browser`"));
         assert!(!inj.contains("--retry-of job-brw1"));
 
-        // Non-browser job reporting a CAPTCHA still injects the escalation cue.
+        // A failed non-browser job reporting a CAPTCHA still injects the escalation cue and
+        // names the configured browser backend (never a hardcoded model).
         let non_browser_inj = format_job_completion_injection_with_meta_for_job(
             "main",
             "job-reg1",
-            "completed",
+            "failed",
             10,
             "Fetch docs",
             Some("/tmp/ws/.tau-jobs/job-reg1.md"),
@@ -5379,8 +5525,117 @@ mod tests {
             1,
             2,
             is_browser_job_prompt("Fetch docs"),
+            Some("local_qwen_browser"),
         );
         assert!(non_browser_inj.contains("immediately re-delegate via `tau browser"));
+        assert!(non_browser_inj.contains("browser backend `local_qwen_browser`"));
+        assert!(!non_browser_inj.contains("Sonnet"));
+    }
+
+    /// Regression (job-4512c168): a *completed* job whose report merely discusses CAPTCHA and
+    /// browser-gate handling as a topic must not raise the CAPTCHA/browser-gate action.
+    #[test]
+    fn completed_report_mentioning_captcha_does_not_raise_browser_gate_action() {
+        let body = include_str!("../tests/fixtures/job-4512c168-report.md");
+        assert!(body.to_ascii_lowercase().contains("captcha"));
+        assert_eq!(detect_browser_escalation_for_status("completed", body), None);
+        let inj = format_job_completion_injection_with_meta_for_job(
+            "main",
+            "job-4512c168",
+            "completed",
+            3600,
+            "Fix 3 tau bugs found in orchestrator session today",
+            Some("/tmp/ws/.tau-jobs/job-4512c168.md"),
+            body,
+            1,
+            2,
+            false,
+            Some("local_qwen_browser"),
+        );
+        assert!(!inj.contains("[Action: CAPTCHA/browser-gate"), "{inj}");
+        assert!(!inj.contains("re-delegate via `tau browser"));
+        assert!(!inj.contains("Sonnet backend"));
+
+        // The same text on a failed job may still use the keyword heuristic.
+        assert!(detect_browser_escalation_for_status("failed", body).is_some());
+    }
+
+    #[test]
+    fn stop_tags_in_code_are_ignored_unless_they_end_the_reply() {
+        // Mid-prose backticked tag: documentation, not a stop signal.
+        assert_eq!(
+            parse_worker_stop_tag(
+                "Workers emit `[ESCALATE_BROWSER: reason]` on a gate.\nAll tests pass.\nDone."
+            ),
+            None
+        );
+        // A worker ending its reply with a backticked tag (copying the nudge format) still stops.
+        assert_eq!(
+            parse_worker_stop_tag(
+                "Checkout needs a card.\n\n`[NEEDS_HUMAN: spend | $49 checkout]`\n"
+            ),
+            Some(WorkerStopTag::NeedsHuman {
+                kind: "spend".into(),
+                reason: "$49 checkout".into(),
+            })
+        );
+        // Closed fenced blocks are masked.
+        assert_eq!(
+            parse_worker_stop_tag("```text\n[EXHAUSTED: example]\n```\nShipped.\nAll green.\nOk."),
+            None
+        );
+        // A one-line ```code``` is not a fence and must not swallow a real trailing tag.
+        assert_eq!(
+            parse_worker_stop_tag("Ran ```bash ls``` first.\n[EXHAUSTED: tried API + CLI]"),
+            Some(WorkerStopTag::Exhausted("tried API + CLI".into()))
+        );
+        // An unclosed stray fence must not swallow a real trailing tag either.
+        assert_eq!(
+            parse_worker_stop_tag("Log:\n```\nerror 403\n[EXHAUSTED: every route blocked]"),
+            Some(WorkerStopTag::Exhausted("every route blocked".into()))
+        );
+        // Multibyte text around masked spans keeps offsets aligned.
+        assert_eq!(
+            parse_worker_stop_tag("Résumé — `naïve […]` ok\n[ESCALATE_BROWSER: hCaptcha — vendor]"),
+            Some(WorkerStopTag::EscalateBrowser("hCaptcha — vendor".into()))
+        );
+    }
+
+    #[test]
+    fn browser_escalation_fires_on_structured_signals_only_for_completed_jobs() {
+        // Explicit tag fires regardless of exit status.
+        assert_eq!(
+            detect_browser_escalation_for_status(
+                "completed",
+                "Login wall.\n[ESCALATE_BROWSER: hCaptcha on vendor portal]"
+            )
+            .as_deref(),
+            Some("hCaptcha on vendor portal")
+        );
+        // Keyword text on a completed job: no fire.
+        assert_eq!(
+            detect_browser_escalation_for_status("completed", "Blocked by a reCAPTCHA; stopped."),
+            None
+        );
+        // Keyword text on failed / timed-out / interrupted / stalled jobs: fires.
+        for st in ["failed", "timed_out", "interrupted", "stalled"] {
+            assert!(
+                detect_browser_escalation_for_status(st, "Blocked by a reCAPTCHA; stopped.")
+                    .is_some(),
+                "{st}"
+            );
+        }
+        // Explicit EXHAUSTED give-up with gate keywords: fires even on exit 0.
+        assert!(detect_browser_escalation_for_status(
+            "completed",
+            "Blocked by Cloudflare Turnstile.\n[EXHAUSTED: captcha on every route]"
+        )
+        .is_some());
+        // Unconfigured browser backend falls back to neutral wording.
+        let inj = format_job_completion_injection_with_meta_for_job(
+            "", "job-x", "failed", 1, "p", None, "Blocked by hCaptcha.", 1, 2, false, None,
+        );
+        assert!(inj.contains("(configured browser backend)"));
     }
 
     #[test]

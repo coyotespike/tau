@@ -33,7 +33,7 @@ use tau::config::{
 use tau::db::{unix_now, BackgroundJobRow, Db};
 use tau::http::{build_router, HttpState};
 use tau::jobs::{
-    build_worker_prompt, detect_browser_escalation, detects_premature_surrender,
+    build_worker_prompt, detect_browser_escalation_for_status, detects_premature_surrender,
     format_fresh_session_job_context, format_job_completion_injection_with_meta,
     is_empty_job_output, parse_worker_stop_tag, DelegateRequest, JobManager, ReconcileOutcome,
     WorkerStopTag, WORKER_PREAMBLE_MARKER,
@@ -543,7 +543,7 @@ fn worker_preamble_stop_tags_escalation_and_surrender_heuristics() {
     // Echoed preamble must NOT false-trigger stop-tag or browser escalation parsers!
     let echoed = format!("ECHO:{framed}");
     assert_eq!(parse_worker_stop_tag(&echoed), None);
-    assert_eq!(detect_browser_escalation(&echoed), None);
+    assert_eq!(detect_browser_escalation_for_status("failed", &echoed), None);
 
     // Explicit stop tags parse cleanly.
     assert_eq!(
@@ -566,17 +566,34 @@ fn worker_preamble_stop_tags_escalation_and_surrender_heuristics() {
         ))
     );
 
-    // CAPTCHA / browser-gate detection works both via tag and prose blocker.
+    // CAPTCHA / browser-gate detection: explicit tag always; prose blocker only when the
+    // worker failed/stalled (a completed report that mentions CAPTCHAs never escalates).
     assert_eq!(
-        detect_browser_escalation("Blocked by reCAPTCHA on the reservation page."),
+        detect_browser_escalation_for_status(
+            "failed",
+            "Blocked by reCAPTCHA on the reservation page."
+        ),
         Some("recaptcha".into())
     );
     assert_eq!(
-        detect_browser_escalation("Page showed Verify you are human challenge and stopped."),
+        detect_browser_escalation_for_status(
+            "timed_out",
+            "Page showed Verify you are human challenge and stopped."
+        ),
         Some("verify you are human".into())
     );
     assert_eq!(
-        detect_browser_escalation("Documented captcha configuration in README."),
+        detect_browser_escalation_for_status(
+            "completed",
+            "Blocked by reCAPTCHA on the reservation page."
+        ),
+        None
+    );
+    assert_eq!(
+        detect_browser_escalation_for_status(
+            "failed",
+            "Documented captcha configuration in README."
+        ),
         None
     );
 
