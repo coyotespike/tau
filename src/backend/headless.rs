@@ -1325,6 +1325,71 @@ mod tests {
         );
     }
 
+    /// Live capture (Claude Code 2.1.311, `claude -p --output-format stream-json --verbose`,
+    /// `--settings` with `deny: ["Read(//<tmp>/denied/**)"]`, a harmless Read of a dummy file):
+    /// the real `result` line must surface the denial and reach tau's recovery decision.
+    #[test]
+    fn live_captured_claude_permission_denial_result_reaches_recovery() {
+        use crate::agy_perms::OrchestratorToolDialect;
+        use crate::session::{
+            build_denied_call_signature, decide_denial_recovery_action,
+            format_permission_denial_recovery_prompt, DenialRecoveryAction, DeniedToolCall,
+        };
+
+        let raw = include_str!("../../tests/fixtures/claude-2.1.311-permission-denial-result.json");
+        let ev: Value = serde_json::from_str(raw.trim()).unwrap();
+        let (view_tx, _view_rx) = watch::channel(TurnView::default());
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+        let sink = TurnSink {
+            view_tx,
+            control_tx,
+        };
+        let (mut text, mut final_res, mut tool_latched, mut rl, mut obs_sid) =
+            (String::new(), None, false, None, None);
+        parse_headless_event(
+            &ev,
+            &mut text,
+            &mut final_res,
+            &mut tool_latched,
+            &mut rl,
+            &mut obs_sid,
+            &sink,
+        );
+        let mut calls = Vec::new();
+        while let Ok(ev) = control_rx.try_recv() {
+            if let ControlEvent::ToolDenied {
+                tool_name,
+                raw_input,
+            } = ev
+            {
+                assert_eq!(tool_name, "Read");
+                assert_eq!(
+                    raw_input["file_path"],
+                    "/private/tmp/tau-denytest.XXXX/denied/dummy.txt"
+                );
+                calls.push(DeniedToolCall {
+                    title: tool_name.clone(),
+                    reason: format!("`{tool_name}` denied by the generated permission rules"),
+                    signature: build_denied_call_signature(&tool_name, "", &raw_input, &[]),
+                    tool_name,
+                });
+            }
+        }
+        assert_eq!(calls.len(), 1);
+        let mut seen = std::collections::HashSet::new();
+        assert_eq!(
+            decide_denial_recovery_action(true, 0, false, &calls, &mut seen),
+            DenialRecoveryAction::RetryWithTools
+        );
+        let prompt = format_permission_denial_recovery_prompt(
+            "main",
+            true,
+            &calls,
+            OrchestratorToolDialect::Claude,
+        );
+        assert!(prompt.contains("`Read` denied"));
+    }
+
     /// Claude Code 2.1.311 `result` event shape (stream-json). The `permission_denials` element
     /// schema in the installed CLI is `{tool_name: string, tool_use_id: string, tool_input:
     /// record<string, unknown>}`; path-scoped deny rules on Read/Edit/Write are included since
