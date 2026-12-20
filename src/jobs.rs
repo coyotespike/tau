@@ -438,6 +438,11 @@ pub const MAX_WORKER_BROWSER_ESCALATIONS: usize = 2;
 
 /// Guard worker-spawned `tau browser` jobs: depth 1 (a `tau browser` job can never spawn another
 /// `tau browser` job) and at most `MAX_WORKER_BROWSER_ESCALATIONS` per calling worker job.
+/// Job slots reserved for `tau browser` sub-jobs of running workers (on top of
+/// `max_background_workers`). Children cannot spawn further browser jobs (depth 1), so one
+/// reserved slot always drains: with N parents waiting, their children run one after another.
+pub const RESERVED_BROWSER_CHILD_SLOTS: usize = 1;
+
 pub fn check_browser_escalation_guard(
     is_browser_job: bool,
     caller: Option<&BackgroundJobRow>,
@@ -1034,6 +1039,10 @@ pub(crate) async fn run_verify_command(
 pub struct JobManager {
     db: Db,
     semaphore: Arc<Semaphore>,
+    /// Reserved slot(s) for `tau browser` sub-jobs spawned by a *running* worker (depth 1, see
+    /// [`check_browser_escalation_guard`]). The parent keeps its own slot while it `--wait`s, so
+    /// drawing children from the shared pool deadlocks once every slot holds a waiting parent.
+    browser_child_semaphore: Arc<Semaphore>,
     runners: RwLock<HashMap<String, Weak<ProfileRunner>>>,
     active_jobs: Mutex<HashMap<String, ActiveJobControl>>,
     shutting_down: Arc<AtomicBool>,
@@ -1050,6 +1059,7 @@ impl JobManager {
         Self {
             db,
             semaphore: Arc::new(Semaphore::new(max_background_workers.max(1))),
+            browser_child_semaphore: Arc::new(Semaphore::new(RESERVED_BROWSER_CHILD_SLOTS)),
             runners: RwLock::new(HashMap::new()),
             active_jobs: Mutex::new(HashMap::new()),
             shutting_down: Arc::new(AtomicBool::new(false)),
@@ -1188,7 +1198,9 @@ impl JobManager {
         let prompt_full = req.prompt.clone();
         let is_browser_job = is_browser_job_prompt(&req.prompt);
         let thread_id = normalize_thread_id(req.thread_id);
-        let initial_status = if self.semaphore.available_permits() > 0 {
+        let slot_pool = Arc::clone(&self.semaphore);
+        let initial_status_pool_free = slot_pool.available_permits() > 0;
+        let initial_status = if initial_status_pool_free {
             "running"
         } else {
             "queued"
@@ -1200,6 +1212,7 @@ impl JobManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        let mut uses_browser_child_slot = false;
         if is_browser_job {
             if let Some(ref caller_id) = caller_job_id {
                 let caller = self
@@ -1219,8 +1232,25 @@ impl JobManager {
                     .count();
                 check_browser_escalation_guard(true, caller.as_ref(), browser_children)
                     .map_err(|e| anyhow::anyhow!(e))?;
+                uses_browser_child_slot = caller
+                    .as_ref()
+                    .is_some_and(|c| is_non_terminal_job_status(&c.status));
             }
         }
+        let slot_pool = if uses_browser_child_slot {
+            Arc::clone(&self.browser_child_semaphore)
+        } else {
+            slot_pool
+        };
+        let initial_status = if uses_browser_child_slot {
+            if slot_pool.available_permits() > 0 {
+                "running"
+            } else {
+                "queued"
+            }
+        } else {
+            initial_status
+        };
 
         let (parent_job_id, attempt) = match req
             .retry_of
@@ -1410,7 +1440,7 @@ impl JobManager {
                         manager.active_jobs.lock().await.remove(&job_id_bg);
                         return;
                     }
-                    match manager.semaphore.clone().acquire_owned().await {
+                    match slot_pool.clone().acquire_owned().await {
                         Ok(p) => p,
                         Err(_) => {
                             manager.active_jobs.lock().await.remove(&job_id_bg);
@@ -1418,7 +1448,7 @@ impl JobManager {
                         }
                     }
                 }
-                res = manager.semaphore.clone().acquire_owned() => {
+                res = slot_pool.clone().acquire_owned() => {
                     match res {
                         Ok(p) => p,
                         Err(_) => {

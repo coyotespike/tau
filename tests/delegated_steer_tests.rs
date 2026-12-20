@@ -908,3 +908,65 @@ primary_backend = "agy_default"
         plan.allow_rules
     );
 }
+
+/// Browser-slot deadlock: both job slots are held by workers that each run
+/// `tau browser ... --retry-of $TAU_JOB_ID --wait`. The browser sub-jobs must still start (reserved
+/// child slot) and complete while both parents are still holding their slots.
+#[tokio::test]
+async fn busy_workers_waiting_on_browser_sub_jobs_do_not_deadlock() {
+    let tmp = TempDir::new().unwrap();
+    let tg = MockTelegramHarness::start("worker_prof").await;
+    let (runner, _acp, db, _ws) = build_steer_test_runner(&tmp, Arc::clone(&tg.client), 2);
+
+    let base = DelegateRequest {
+        profile_name: "worker_prof".into(),
+        attachments: Vec::new(),
+        chat_id: 123456789,
+        notify: false,
+        origin: "delegate".into(),
+        ..Default::default()
+    };
+    let mut parents = Vec::new();
+    for i in 0..2 {
+        let ready = tmp.path().join(format!("parent{i}_ready.txt"));
+        let accepted = runner
+            .jobs
+            .submit(DelegateRequest {
+                prompt: format!("parent task TRIGGER_DELAY_MS:6000:P{i}:{}", ready.display()),
+                ..base.clone()
+            })
+            .await
+            .unwrap();
+        wait_for_ready_file(&ready, Duration::from_secs(6)).await;
+        parents.push(accepted.job_id);
+    }
+
+    let mut children = Vec::new();
+    for parent in &parents {
+        let accepted = runner
+            .jobs
+            .submit(DelegateRequest {
+                prompt: tau::browser::build_browser_prompt("read the page title", None, None, &[]),
+                caller_job_id: Some(parent.clone()),
+                retry_of: Some(parent.clone()),
+                ..base.clone()
+            })
+            .await
+            .unwrap();
+        children.push(accepted.job_id);
+    }
+
+    for child in &children {
+        let row = wait_for_job_terminal(&db, child, Duration::from_secs(5)).await;
+        assert_eq!(row.status, "completed", "{child}: {row:?}");
+    }
+    // Both parents still hold their slots: the children did not wait for a parent to finish.
+    for parent in &parents {
+        let row = db.get_background_job(parent.clone()).await.unwrap().unwrap();
+        assert_eq!(row.status, "running", "{parent}");
+    }
+    for parent in &parents {
+        let row = wait_for_job_terminal(&db, parent, Duration::from_secs(15)).await;
+        assert_eq!(row.status, "completed");
+    }
+}
