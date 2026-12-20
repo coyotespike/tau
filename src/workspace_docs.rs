@@ -395,17 +395,51 @@ pub fn render_managed_block_for_version(
         ));
     }
 
-    if cfg
+    let has_browser_cdp = cfg
         .raw
         .browser
         .as_ref()
         .and_then(|b| b.cdp_url.as_deref())
         .map(str::trim)
-        .is_some_and(|s| !s.is_empty())
-    {
-        lines.push(format!(
-            "- **Browser:** CDP browser automation enabled; use `tau browser --profile {profile_name} --task \"...\"` (or `/browser`) for browser flows."
-        ));
+        .is_some_and(|s| !s.is_empty());
+    let browser_sites = crate::browser::configured_browser_sites(&cfg.raw);
+    if has_browser_cdp || !browser_sites.is_empty() {
+        let mode_note = if has_browser_cdp {
+            "CDP browser automation enabled"
+        } else {
+            "Browser automation configured"
+        };
+        if browser_sites.is_empty() {
+            lines.push(format!(
+                "- **Browser:** {mode_note}. Keep routine web searches/reading on `tau delegate`; route interactive browser and checkout flows to `tau browser --profile {profile_name} --task '...'` (or `/browser`)."
+            ));
+        } else {
+            const MAX_RENDERED_SITES: usize = 10;
+            const MAX_RENDERED_SITES_CHARS: usize = 240;
+            let mut shown: Vec<&str> = Vec::new();
+            let mut used_chars = 0usize;
+            for site in &browser_sites {
+                if shown.len() >= MAX_RENDERED_SITES {
+                    break;
+                }
+                let add_len = site.len() + if shown.is_empty() { 0 } else { 2 };
+                if !shown.is_empty() && used_chars + add_len > MAX_RENDERED_SITES_CHARS {
+                    break;
+                }
+                shown.push(site.as_str());
+                used_chars += add_len;
+            }
+            let extra = browser_sites.len().saturating_sub(shown.len());
+            let suffix = if extra > 0 {
+                format!(", +{extra} more")
+            } else {
+                String::new()
+            };
+            lines.push(format!(
+                "- **Browser:** {mode_note}. Keep routine web searches/reading on `tau delegate`; route checkout flows and configured sites ({}{suffix}) to `tau browser --profile {profile_name} --task '...'` (or `/browser`).",
+                shown.join(", ")
+            ));
+        }
     }
 
     let has_update = cfg
@@ -1402,6 +1436,103 @@ mode = "locked"
 
         // Restore write permission so TempDir cleanup succeeds
         std::fs::set_permissions(&ro_ws, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn browser_routing_cue_omits_empty_sites_and_lists_configured_sites() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        // Configured [browser] with cdp_url only (empty sites): includes checkout routing cue, omits sites list.
+        let cdp_only_cfg = base_config(
+            &ws,
+            "",
+            r#"
+[browser]
+cdp_url = "http://127.0.0.1:9333"
+sites = ["  ", "\r\n"]
+"#,
+        );
+        let cdp_only_block =
+            render_managed_block(&cdp_only_cfg, "main", &cdp_only_cfg.raw.profiles["main"]);
+        let cdp_only_line = cdp_only_block
+            .lines()
+            .find(|l| l.starts_with("- **Browser:**"))
+            .expect("expected Browser bullet when cdp_url is configured");
+        assert!(cdp_only_line.contains("tau delegate"));
+        assert!(cdp_only_line.contains("checkout flows"));
+        assert!(cdp_only_line.contains("tau browser --profile main --task '...'"));
+        assert!(!cdp_only_line.contains("configured sites"));
+
+        // Configured [browser] with cdp_url + populated sites (including whitespace/newlines):
+        // renders sanitized sites + checkout routing cue on one crisp line.
+        let with_sites_cfg = base_config(
+            &ws,
+            "",
+            r#"
+[browser]
+cdp_url = "http://127.0.0.1:9333"
+sites = [" shop.example.com\r\n", "", "portal.\nexample.org "]
+"#,
+        );
+        let with_sites_block =
+            render_managed_block(&with_sites_cfg, "main", &with_sites_cfg.raw.profiles["main"]);
+        let with_sites_line = with_sites_block
+            .lines()
+            .find(|l| l.starts_with("- **Browser:**"))
+            .expect("expected Browser bullet when cdp_url and sites are configured");
+        assert!(with_sites_line.contains("tau delegate"));
+        assert!(with_sites_line.contains("checkout flows"));
+        assert!(with_sites_line.contains("configured sites (shop.example.com, portal.example.org)"));
+        assert!(with_sites_line.contains("tau browser --profile main --task '...'"));
+
+        // Configured [browser] with sites only (e.g. remote SSH browser host without local cdp_url):
+        // still renders routing cue + configured sites.
+        let sites_only_cfg = base_config(
+            &ws,
+            "",
+            r#"
+[browser]
+sites = ["orders.example.net"]
+"#,
+        );
+        let sites_only_block =
+            render_managed_block(&sites_only_cfg, "main", &sites_only_cfg.raw.profiles["main"]);
+        let sites_only_line = sites_only_block
+            .lines()
+            .find(|l| l.starts_with("- **Browser:**"))
+            .expect("expected Browser bullet when sites are configured without cdp_url");
+        assert!(sites_only_line.contains("tau delegate"));
+        assert!(sites_only_line.contains("checkout flows"));
+        assert!(sites_only_line.contains("configured sites (orders.example.net)"));
+        assert!(sites_only_line.contains("tau browser --profile main --task '...'"));
+
+        // Sanitization & length cap: control chars, Unicode line separators (U+0085, U+2028,
+        // U+2029), and backticks are stripped; long lists are capped cleanly with `+{extra} more`.
+        let mut many_sites: Vec<String> = (1..=15)
+            .map(|i| format!("\"site-{i}.example.com\""))
+            .collect();
+        many_sites[0] = "\"`clean.example.com`\\u0085\\u2028\\u2029\\u0007\"".to_string();
+        let capped_cfg = base_config(
+            &ws,
+            "",
+            &format!("\n[browser]\nsites = [{}]\n", many_sites.join(", ")),
+        );
+        let capped_block =
+            render_managed_block(&capped_cfg, "main", &capped_cfg.raw.profiles["main"]);
+        let capped_line = capped_block
+            .lines()
+            .find(|l| l.starts_with("- **Browser:**"))
+            .expect("expected Browser bullet");
+        assert!(capped_line.contains("clean.example.com"));
+        assert!(!capped_line.contains("`clean"));
+        assert!(!capped_line.contains('\u{0085}'));
+        assert!(!capped_line.contains('\u{2028}'));
+        assert!(!capped_line.contains('\u{2029}'));
+        assert!(!capped_line.contains('\x07'));
+        assert!(capped_line.contains("+5 more"));
+        assert!(!capped_line.contains("site-15.example.com"));
     }
 
     #[test]

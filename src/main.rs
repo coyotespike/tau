@@ -49,6 +49,11 @@ use tau::self_review::{rollback_review_snapshot, state_dir_from_db_path};
 use tau::session::ProfileRunner;
 use tau::skills_audit::{audit_skill_roots, format_skills_audit_report};
 use tau::browser::{build_browser_prompt, configured_browser_sites, default_browser_backend};
+use tau::browser_local::{
+    run_local_browser_setup, run_remote_browser_setup, LocalBrowserSetupOptions,
+    RemoteBrowserSetupOptions, DEFAULT_LOCAL_BROWSER_IDLE_TIMEOUT_SECS,
+    DEFAULT_LOCAL_BROWSER_MODEL, DEFAULT_REMOTE_BROWSER_BACKEND_NAME, DEFAULT_REMOTE_BROWSER_CMD,
+};
 use tau::telegram::TelegramClient;
 use tau::update::{
     auto_update_target_minute_of_day, format_minute_of_day, migrate_legacy_profile_keys,
@@ -574,18 +579,50 @@ enum SkillsAction {
 
 #[derive(Debug, Subcommand)]
 enum BrowserAction {
-    /// Register Chrome DevTools MCP server with `agy mcp add` pointing at a CDP endpoint
+    /// Register Chrome DevTools MCP server with `agy mcp add`, pass `--local` to bootstrap the
+    /// standalone local MLX Qwen browser harness, or pass `--ssh <target>` to install a remote SSH
+    /// browser wrapper
     Setup {
+        /// Bootstrap the local MLX Qwen browser harness instead of registering Chrome DevTools MCP
+        #[arg(long, default_value_t = false, conflicts_with = "ssh")]
+        local: bool,
+        /// Install a remote SSH browser wrapper targeting `user@host` or an SSH config alias
+        #[arg(long, conflicts_with = "local")]
+        ssh: Option<String>,
+        /// Remote browser executable path invoked over SSH (for `--ssh`)
+        #[arg(long, default_value = DEFAULT_REMOTE_BROWSER_CMD)]
+        remote_cmd: String,
+        /// Backend name registered in config.toml (for `--ssh`)
+        #[arg(long, default_value = DEFAULT_REMOTE_BROWSER_BACKEND_NAME)]
+        backend_name: String,
         /// Chrome DevTools Protocol HTTP endpoint (e.g. http://127.0.0.1:9333; falls back to [browser].cdp_url)
         #[arg(long)]
         cdp_url: Option<String>,
-        /// MCP server name in `agy`
+        /// MCP server name in `agy` (ignored with --local or --ssh)
         #[arg(long, default_value = "chrome-devtools")]
         name: String,
-        /// Pass `--background-new-pages` to chrome-devtools-mcp
+        /// Pass `--background-new-pages` to chrome-devtools-mcp (ignored with --local or --ssh)
         #[arg(long, default_value_t = false)]
         background_new_pages: bool,
-        /// Print the exact `agy mcp add` command without executing it
+        /// Hugging Face MLX VLM model ID for `--local`
+        #[arg(long, default_value = DEFAULT_LOCAL_BROWSER_MODEL)]
+        model: String,
+        /// Idle timeout in seconds before auto-unloading `mlx_vlm.server` (for `--local`)
+        #[arg(long, default_value_t = DEFAULT_LOCAL_BROWSER_IDLE_TIMEOUT_SECS)]
+        idle_timeout: u64,
+        /// Optional 1Password vault name/ID filter for `list_1pw`/`fill_1pw` (for `--local`)
+        #[arg(long)]
+        op_vault: Option<String>,
+        /// Also set `browser_backend` on `--profile` or default profile (for `--local` or `--ssh`)
+        #[arg(long, default_value_t = false)]
+        set_default: bool,
+        /// Optional profile name when using `--set-default` with `--local` or `--ssh`
+        #[arg(long)]
+        profile: Option<String>,
+        /// Pre-download the Hugging Face model into cache via the isolated venv (for `--local`)
+        #[arg(long, default_value_t = false)]
+        download: bool,
+        /// Print the exact actions/commands without executing or modifying files
         #[arg(long, default_value_t = false)]
         dry_run: bool,
     },
@@ -1312,7 +1349,7 @@ async fn main() -> Result<()> {
         ..
     } = cli.command
     {
-        return run_browser_command(&cli.config, action);
+        return run_browser_command(&cli.config, action).await;
     }
 
     // Handle `tau skills` before strict config loading so `--dir <PATH>` works standalone.
@@ -3324,14 +3361,51 @@ fn build_browser_mcp_add_args(
     Ok(args)
 }
 
-fn run_browser_command(config_path: &Path, action: BrowserAction) -> Result<()> {
+async fn run_browser_command(config_path: &Path, action: BrowserAction) -> Result<()> {
     match action {
         BrowserAction::Setup {
+            local,
+            ssh,
+            remote_cmd,
+            backend_name,
             cdp_url,
             name,
             background_new_pages,
+            model,
+            idle_timeout,
+            op_vault,
+            set_default,
+            profile,
+            download,
             dry_run,
         } => {
+            if local {
+                return run_local_browser_setup(&LocalBrowserSetupOptions {
+                    config_path: config_path.to_path_buf(),
+                    cdp_url,
+                    model,
+                    idle_timeout,
+                    op_vault,
+                    set_default,
+                    profile,
+                    download,
+                    dry_run,
+                })
+                .await;
+            }
+            if let Some(ssh_target) = ssh {
+                return run_remote_browser_setup(&RemoteBrowserSetupOptions {
+                    config_path: config_path.to_path_buf(),
+                    ssh_target,
+                    remote_cmd,
+                    backend_name,
+                    set_default,
+                    profile,
+                    dry_run,
+                })
+                .await;
+            }
+
             let resolved_url = match cdp_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
                 Some(u) => u,
                 None => ResolvedConfig::load(config_path)
@@ -5246,6 +5320,7 @@ mod tests {
             br.command,
             Commands::Browser {
                 action: Some(BrowserAction::Setup {
+                    local: false,
                     cdp_url: Some(_),
                     background_new_pages: true,
                     dry_run: true,
@@ -5254,6 +5329,165 @@ mod tests {
                 ..
             }
         ));
+
+        let br_local = Cli::try_parse_from([
+            "tau",
+            "browser",
+            "setup",
+            "--local",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(matches!(
+            br_local.command,
+            Commands::Browser {
+                action: Some(BrowserAction::Setup {
+                    local: true,
+                    cdp_url: None,
+                    idle_timeout: 600,
+                    set_default: false,
+                    profile: None,
+                    download: false,
+                    dry_run: true,
+                    ..
+                }),
+                ..
+            }
+        ));
+
+        let br_local_full = Cli::try_parse_from([
+            "tau",
+            "browser",
+            "setup",
+            "--local",
+            "--model",
+            "mlx-community/custom-vlm",
+            "--idle-timeout",
+            "300",
+            "--cdp-url",
+            "http://127.0.0.1:9444",
+            "--set-default",
+            "--profile",
+            "work",
+            "--download",
+            "--dry-run",
+        ])
+        .unwrap();
+        match br_local_full.command {
+            Commands::Browser {
+                action:
+                    Some(BrowserAction::Setup {
+                        local,
+                        cdp_url,
+                        model,
+                        idle_timeout,
+                        set_default,
+                        profile,
+                        download,
+                        dry_run,
+                        ..
+                    }),
+                ..
+            } => {
+                assert!(local);
+                assert_eq!(cdp_url.as_deref(), Some("http://127.0.0.1:9444"));
+                assert_eq!(model, "mlx-community/custom-vlm");
+                assert_eq!(idle_timeout, 300);
+                assert!(set_default);
+                assert_eq!(profile.as_deref(), Some("work"));
+                assert!(download);
+                assert!(dry_run);
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let br_ssh = Cli::try_parse_from([
+            "tau",
+            "browser",
+            "setup",
+            "--ssh",
+            "user@example-host",
+            "--dry-run",
+        ])
+        .unwrap();
+        match br_ssh.command {
+            Commands::Browser {
+                action:
+                    Some(BrowserAction::Setup {
+                        local,
+                        ssh,
+                        remote_cmd,
+                        backend_name,
+                        set_default,
+                        profile,
+                        dry_run,
+                        ..
+                    }),
+                ..
+            } => {
+                assert!(!local);
+                assert_eq!(ssh.as_deref(), Some("user@example-host"));
+                assert_eq!(remote_cmd, DEFAULT_REMOTE_BROWSER_CMD);
+                assert_eq!(backend_name, DEFAULT_REMOTE_BROWSER_BACKEND_NAME);
+                assert!(!set_default);
+                assert_eq!(profile, None);
+                assert!(dry_run);
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let br_ssh_full = Cli::try_parse_from([
+            "tau",
+            "browser",
+            "setup",
+            "--ssh",
+            "mac-alias",
+            "--remote-cmd",
+            "/usr/local/bin/tau-local-browser",
+            "--backend-name",
+            "mac_browser",
+            "--set-default",
+            "--profile",
+            "work",
+            "--dry-run",
+        ])
+        .unwrap();
+        match br_ssh_full.command {
+            Commands::Browser {
+                action:
+                    Some(BrowserAction::Setup {
+                        local,
+                        ssh,
+                        remote_cmd,
+                        backend_name,
+                        set_default,
+                        profile,
+                        dry_run,
+                        ..
+                    }),
+                ..
+            } => {
+                assert!(!local);
+                assert_eq!(ssh.as_deref(), Some("mac-alias"));
+                assert_eq!(remote_cmd, "/usr/local/bin/tau-local-browser");
+                assert_eq!(backend_name, "mac_browser");
+                assert!(set_default);
+                assert_eq!(profile.as_deref(), Some("work"));
+                assert!(dry_run);
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        // `--ssh` conflicts with `--local`.
+        assert!(Cli::try_parse_from([
+            "tau",
+            "browser",
+            "setup",
+            "--local",
+            "--ssh",
+            "user@example-host",
+        ])
+        .is_err());
 
         let args = build_browser_mcp_add_args("chrome-devtools", "http://127.0.0.1:9333/", true)
             .expect("valid browser mcp args");

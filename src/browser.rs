@@ -11,11 +11,25 @@ use crate::config::TauConfig;
 /// Standing scope, method, checkout, and reporting notes prepended to every `browser` task.
 pub const BROWSER_PREAMBLE: &str = "SCOPE: only the user's own accounts, registrations, filings, and purchases they explicitly directed. Complete explicitly directed checkouts end-to-end with no confirm-before-pay pause using the operator's saved payment method (Link when configured/available): verify item, quantity, shipping, and total match the task before submitting, only purchase what was explicitly requested, and never print credentials or payment details. Never bulk/throwaway account creation, spam, high-volume scraping, or evading a rate limit or ban. METHOD: prefer a real, visible (non-headless) Chrome over CDP (see [browser] cdp_url). Re-read element rects before every click; screenshots may be at devicePixelRatio 2. Credentials come from the password manager or browser, never from chat; never print passwords. If an email/SMS verification code is needed, report exactly what is needed and stop. REPORT: final page title/URL, result or order confirmation details (confirmation number, total), and any error.";
 
+const MAX_BROWSER_SITE_LEN: usize = 128;
+
 fn sanitize_browser_site(raw: &str) -> String {
-    raw.replace(['\r', '\n'], "").trim().to_string()
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| {
+            !c.is_control() && !matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}' | '`')
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() > MAX_BROWSER_SITE_LEN {
+        trimmed.chars().take(MAX_BROWSER_SITE_LEN).collect()
+    } else {
+        trimmed.to_string()
+    }
 }
 
-/// Return trimmed, newline-stripped, non-empty sites from `[browser].sites`.
+/// Return trimmed, sanitized (control chars, Unicode line separators, backticks stripped),
+/// non-empty sites from `[browser].sites`.
 pub fn configured_browser_sites(cfg: &TauConfig) -> Vec<String> {
     cfg.browser
         .as_ref()
@@ -145,20 +159,26 @@ mod tests {
                 " example.com\r\n ".into(),
                 "\r\n   ".into(),
                 "portal.\nexample.\rorg".into(),
+                "`evil.example`\u{0085}\u{2028}\u{2029}\x07\x1b[31m".into(),
             ],
         });
         assert_eq!(
             configured_browser_sites(&cfg),
-            vec!["example.com", "portal.example.org"]
+            vec!["example.com", "portal.example.org", "evil.example[31m"]
         );
         let p = build_browser_prompt(
             "check",
             None,
             None,
-            &["a.example\r\n".into(), "b.\nexample".into()],
+            &[
+                "a.example\r\n".into(),
+                "b.\n`example`\u{2028}".into(),
+            ],
         );
         assert!(p.contains("SITES: a.example, b.example\n"));
         assert!(!p.contains('\r'));
+        assert!(!p.contains('`'));
+        assert!(!p.contains('\u{2028}'));
     }
 
     #[test]
