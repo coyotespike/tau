@@ -1169,6 +1169,7 @@ mod tests {
                 AgyPermissionMode::Orchestrator | AgyPermissionMode::Locked
             ),
             restricted: mode == AgyPermissionMode::Locked,
+            instruction_doc_path: None,
         }
     }
 
@@ -1654,5 +1655,30 @@ mod tests {
         assert!(!argv[..dd_pos].contains(&"--mcp-config".to_string()));
         assert!(!argv[..dd_pos].contains(&"--dangerously-skip-permissions".to_string()));
         assert!(argv[..dd_pos].contains(&"--resume=valid-id_1".to_string()));
+
+        // Verify --append-system-prompt-file is emitted before `--` on both fresh and resumed turns.
+        let doc_path = tmp.path().join("AGENTS.md");
+        std::fs::write(&doc_path, "# Rules\n").unwrap();
+        let mut plan_with_doc = test_plan(tmp.path(), AgyPermissionMode::Orchestrator);
+        plan_with_doc.instruction_doc_path = Some(doc_path.clone());
+        let expected_doc = doc_path.display().to_string();
+        for resume in [None, Some("valid-id_1")] {
+            let argv_doc = widened_backend
+                .build_argv("hello", resume, Some(&plan_with_doc), Some("/tmp/s.json"))
+                .unwrap();
+            let dd = argv_doc.iter().position(|a| a == "--").unwrap();
+            assert!(
+                argv_doc[..dd]
+                    .windows(2)
+                    .any(|w| w == ["--setting-sources", ""]),
+                "must keep --setting-sources \"\" before `--`"
+            );
+            assert!(
+                argv_doc[..dd]
+                    .windows(2)
+                    .any(|w| w[0] == "--append-system-prompt-file" && w[1] == expected_doc),
+                "must emit --append-system-prompt-file before `--`, got {argv_doc:?}"
+            );
+        }
     }
 }

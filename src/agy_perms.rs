@@ -127,7 +127,7 @@ pub fn format_orchestrator_session_note(
 ) -> String {
     let worker_desc = worker_mode.map(|m| m.as_str()).unwrap_or("trusted");
     format!(
-        "[Runtime permissions: orchestrator mode — read-only workspace + memory writes + fast `tau` CLI commands only (use `BypassSandbox=true` for allowlisted `tau` CLI commands if the sandbox blocks `~/.config/tau` or localhost HTTP). Rules: (1) run strictly ONE allowlisted `tau` command per `run_command` call — no shell chaining, pipes, or redirection (`&&`, `;`, `|`, `>`, `<`); (2) `~/.config/tau` and files outside the workspace are forbidden to `read_file` (use `tau status`, `tau doctor`, `tau peer list`, or delegate instead); (3) direct shell/code/file edits outside memory and `tau board approve` are auto-denied here — delegate heavy work with `tau delegate --profile {profile_name} --prompt '...'` (prefer single quotes so backticks, `<`/`>`, `;`, `|`, and `$(...)` stay literal; background workers run with `{worker_desc}` permissions). Auto-recovery: if a worker fails, times out, returns empty, or stalls on a soft obstacle, diagnose and immediately re-delegate with a distinct approach (`--retry-of <job_id>`, alternate `--backend` only if not user-pinned) without asking the user; if a worker hits a CAPTCHA/browser gate or `[ESCALATE_BROWSER: ...]`, immediately re-delegate via `tau browser --profile {profile_name} --task '...' --retry-of <job_id>`. Respect `AGENTS.md` Change Boundary hard stops (ask first before real spend/payment, data/history loss or irreversible actions, weakening security or self-escalation, public/external actions, interrupting active services, overriding deliberate restrictions, or genuinely ambiguous intent).]"
+        "[Runtime permissions: orchestrator mode — read-only workspace + memory writes + fast `tau` CLI commands only (use `BypassSandbox=true` for allowlisted `tau` CLI commands if the sandbox blocks `~/.config/tau` or localhost HTTP). Rules: (1) run strictly ONE allowlisted `tau` command per `run_command` call — no shell chaining, pipes, or redirection (`&&`, `;`, `|`, `>`, `<`); (2) `~/.config/tau` and files outside the workspace are forbidden to `read_file` (use `tau status`, `tau doctor`, `tau peer list`, `tau job list`, `tau job show <id>`, or delegate instead); (3) direct shell/code/file edits outside memory and `tau board approve` are auto-denied here — delegate heavy work with `tau delegate --profile {profile_name} --prompt '...'` (prefer single quotes so backticks, `<`/`>`, `;`, `|`, and `$(...)` stay literal; background workers run with `{worker_desc}` permissions) and manage/inspect delegated jobs with `tau job list`, `tau job show <id>`, `tau job steer <id> --prompt '...'`, `tau job continue <id> --prompt '...'`, or `tau job cancel <id>`. Auto-recovery: if a worker fails, times out, returns empty, or stalls on a soft obstacle, diagnose and immediately re-delegate with a distinct approach (`--retry-of <job_id>`, alternate `--backend` only if not user-pinned) without asking the user; if a worker hits a CAPTCHA/browser gate or `[ESCALATE_BROWSER: ...]`, immediately re-delegate via `tau browser --profile {profile_name} --task '...' --retry-of <job_id>`. Respect `AGENTS.md` Change Boundary hard stops (ask first before real spend/payment, data/history loss or irreversible actions, weakening security or self-escalation, public/external actions, interrupting active services, overriding deliberate restrictions, or genuinely ambiguous intent).]"
     )
 }
 
@@ -3064,6 +3064,14 @@ cli_dir_name = "tau-main-worker"
 
         let note = format_orchestrator_session_note("antigravity", Some(AgyPermissionMode::Trusted));
         assert!(note.contains("tau delegate --profile antigravity --prompt"));
+        assert!(note.contains("tau status"));
+        assert!(note.contains("tau doctor"));
+        assert!(note.contains("tau peer list"));
+        assert!(note.contains("tau job list"));
+        assert!(note.contains("tau job show <id>"));
+        assert!(note.contains("tau job steer <id> --prompt"));
+        assert!(note.contains("tau job continue <id> --prompt"));
+        assert!(note.contains("tau job cancel <id>"));
         assert!(note.contains("trusted"));
         crate::kanban::lint_prompt_is_compliant(&note)
             .expect("orchestrator runtime note must pass G1 compliance lint");

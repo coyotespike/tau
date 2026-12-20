@@ -21,8 +21,8 @@ use crate::agy_perms::{
     ORCHESTRATOR_TAU_SUBCOMMANDS,
 };
 use crate::config::{
-    expand_tilde_str, AgyPermissionMode, AgyPermissionsConfig, ApprovalPolicy, BackendConfig,
-    ProfileConfig, ResolvedConfig,
+    check_workspace_not_forbidden, expand_tilde_str, AgyPermissionMode, AgyPermissionsConfig,
+    ApprovalPolicy, BackendConfig, ProfileConfig, ResolvedConfig,
 };
 
 /// Safe `tau board` sub-actions allowed in `mode = "orchestrator"`.
@@ -84,6 +84,10 @@ pub struct ManagedClaudePlan {
     pub settings_json: String,
     pub strict_mcp_config: bool,
     pub restricted: bool,
+    /// Canonical path to the workspace instruction doc (`CLAUDE.md` or fallback `AGENTS.md`)
+    /// injected via `--append-system-prompt-file` so `--setting-sources ""` still delivers
+    /// workspace instructions without leaking personal `.claude/settings.json` hooks/rules.
+    pub instruction_doc_path: Option<PathBuf>,
 }
 
 impl ManagedClaudePlan {
@@ -158,8 +162,90 @@ impl ManagedClaudePlan {
                 flags.push(settings_arg.to_string());
             }
         }
+        if let Some(ref doc_path) = self.instruction_doc_path {
+            flags.push("--append-system-prompt-file".to_string());
+            flags.push(doc_path.display().to_string());
+        }
         flags
     }
+}
+
+/// Resolve the workspace instruction document (`CLAUDE.md`, falling back to `AGENTS.md`)
+/// to inject via `--append-system-prompt-file`.
+///
+/// Canonicalizes the candidate, `workspace`, and `allowed_roots`, requiring the canonical file
+/// to stay inside canonical `workspace` or one of `allowed_roots` (blocking symlink escapes to
+/// `/etc`, `~/.ssh`, `~/.config/tau`, etc.), be a regular non-empty file (`is_file()` and
+/// `len() > 0`), and be readable by the current process. Gracefully returns `None` when missing,
+/// empty, outside allowed roots, sensitive, or unreadable (e.g. `run_as_user` boundary).
+pub fn resolve_workspace_instruction_doc(
+    workspace: &Path,
+    allowed_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    let canon_ws = std::fs::canonicalize(workspace).ok()?;
+    if !canon_ws.is_dir() {
+        return None;
+    }
+
+    let mut canon_roots = vec![canon_ws];
+    for root in allowed_roots {
+        if let Ok(canon_root) = std::fs::canonicalize(root) {
+            if canon_root.is_dir() && !canon_roots.contains(&canon_root) {
+                canon_roots.push(canon_root);
+            }
+        }
+    }
+
+    let process_home =
+        resolve_process_home().filter(|h| !h.as_os_str().is_empty() && h.is_absolute());
+
+    for filename in ["CLAUDE.md", "AGENTS.md"] {
+        let candidate = workspace.join(filename);
+        let Ok(canon_doc) = std::fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if !canon_roots.iter().any(|root| canon_doc.starts_with(root)) {
+            continue;
+        }
+        if is_sensitive_instruction_doc_path(&canon_doc, process_home.as_deref()) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&canon_doc) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        // Check openability strictly AFTER confirming `is_file()` so FIFOs/sockets never block.
+        if std::fs::File::open(&canon_doc).is_err() {
+            continue;
+        }
+        return Some(canon_doc);
+    }
+    None
+}
+
+fn is_sensitive_instruction_doc_path(canon_doc: &Path, home: Option<&Path>) -> bool {
+    for etc_variant in path_with_canonical_variant(Path::new("/etc")) {
+        if canon_doc.starts_with(&etc_variant) {
+            return true;
+        }
+    }
+    if let Some(h) = home {
+        for home_variant in path_with_canonical_variant(h) {
+            for rel in SENSITIVE_HOME_DIRS {
+                if canon_doc.starts_with(home_variant.join(rel)) {
+                    return true;
+                }
+            }
+            for rel in SENSITIVE_HOME_FILES {
+                if canon_doc == home_variant.join(rel) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Strip static permission/settings/isolation/tool-widening flags from `args` before injecting
@@ -757,6 +843,35 @@ fn build_claude_plan_from_sources(
         }
     });
 
+    let instruction_allowed_roots: Vec<PathBuf> = if mode == AgyPermissionMode::Locked {
+        Vec::new()
+    } else {
+        profile
+            .allowed_workspace_roots
+            .iter()
+            .filter_map(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let expanded = expand_path_for_home(trimmed, target_home.as_deref()).ok()?;
+                check_workspace_not_forbidden(&expanded, &cfg.forbidden_prefixes).ok()?;
+                Some(expanded)
+            })
+            .collect()
+    };
+
+    let instruction_doc_path =
+        resolve_workspace_instruction_doc(&workspace, &instruction_allowed_roots).filter(|doc| {
+            if is_sensitive_instruction_doc_path(doc, target_home.as_deref()) {
+                return false;
+            }
+            if check_workspace_not_forbidden(doc, &cfg.forbidden_prefixes).is_err() {
+                return false;
+            }
+            true
+        });
+
     Ok(ManagedClaudePlan {
         profile_name: profile_name.to_string(),
         backend_id: backend_id.to_string(),
@@ -773,6 +888,7 @@ fn build_claude_plan_from_sources(
             AgyPermissionMode::Orchestrator | AgyPermissionMode::Locked
         ),
         restricted: mode == AgyPermissionMode::Locked,
+        instruction_doc_path,
     })
 }
 
@@ -1812,5 +1928,203 @@ extra_dirs = ["/tmp/should-not-pass"]
                 }
             }
         }
+    }
+
+    #[test]
+    fn instruction_doc_resolution_handles_symlink_fallback_escape_empty_and_all_four_modes() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let outside = tmp.path().join("outside");
+        let allowed_shared = tmp.path().join("shared-docs");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&allowed_shared).unwrap();
+
+        // 1. Missing both CLAUDE.md and AGENTS.md -> None
+        assert_eq!(resolve_workspace_instruction_doc(&ws, &[]), None);
+
+        // 2. Empty AGENTS.md -> None
+        let agents = ws.join("AGENTS.md");
+        std::fs::write(&agents, "").unwrap();
+        assert_eq!(resolve_workspace_instruction_doc(&ws, &[]), None);
+
+        // 3. Non-empty AGENTS.md fallback when CLAUDE.md missing -> canonical AGENTS.md
+        std::fs::write(&agents, "# Workspace Rules\nPlain markdown, no tables.\n").unwrap();
+        let canon_agents = std::fs::canonicalize(&agents).unwrap();
+        assert_eq!(
+            resolve_workspace_instruction_doc(&ws, &[]),
+            Some(canon_agents.clone())
+        );
+
+        // 4. CLAUDE.md -> AGENTS.md symlink inside workspace -> resolves to canonical AGENTS.md
+        #[cfg(unix)]
+        {
+            let claude_link = ws.join("CLAUDE.md");
+            std::os::unix::fs::symlink("AGENTS.md", &claude_link).unwrap();
+            assert_eq!(
+                resolve_workspace_instruction_doc(&ws, &[]),
+                Some(canon_agents.clone())
+            );
+
+            // 5. Symlink escape outside workspace (and outside allowed_roots) is rejected!
+            let secret_outside = outside.join("secret.md");
+            std::fs::write(&secret_outside, "TOP SECRET\n").unwrap();
+            let escape_ws = tmp.path().join("ws-escape");
+            std::fs::create_dir_all(&escape_ws).unwrap();
+            std::os::unix::fs::symlink(&secret_outside, escape_ws.join("CLAUDE.md")).unwrap();
+            assert_eq!(resolve_workspace_instruction_doc(&escape_ws, &[]), None);
+
+            // Symlink to /etc/hosts (if present) is rejected even if /etc were somehow passed in allowed_roots
+            let etc_hosts = Path::new("/etc/hosts");
+            if etc_hosts.is_file() {
+                let etc_ws = tmp.path().join("ws-etc");
+                std::fs::create_dir_all(&etc_ws).unwrap();
+                std::os::unix::fs::symlink(etc_hosts, etc_ws.join("CLAUDE.md")).unwrap();
+                assert_eq!(
+                    resolve_workspace_instruction_doc(&etc_ws, &[PathBuf::from("/etc")]),
+                    None
+                );
+            }
+
+            // Symlink inside explicit allowed_roots succeeds when allowed, fails when empty
+            let shared_doc = allowed_shared.join("SHARED_AGENTS.md");
+            std::fs::write(&shared_doc, "# Shared Rules\n").unwrap();
+            let shared_ws = tmp.path().join("ws-shared");
+            std::fs::create_dir_all(&shared_ws).unwrap();
+            std::os::unix::fs::symlink(&shared_doc, shared_ws.join("CLAUDE.md")).unwrap();
+            assert_eq!(resolve_workspace_instruction_doc(&shared_ws, &[]), None);
+            assert_eq!(
+                resolve_workspace_instruction_doc(&shared_ws, std::slice::from_ref(&allowed_shared)),
+                Some(std::fs::canonicalize(&shared_doc).unwrap())
+            );
+
+            // Unreadable file (0000) returns None gracefully (skip assertion if running as root)
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let unrd_ws = tmp.path().join("ws-unreadable");
+                std::fs::create_dir_all(&unrd_ws).unwrap();
+                let unrd_doc = unrd_ws.join("CLAUDE.md");
+                std::fs::write(&unrd_doc, "# Secret\n").unwrap();
+                std::fs::set_permissions(&unrd_doc, std::fs::Permissions::from_mode(0o000))
+                    .unwrap();
+                if std::fs::File::open(&unrd_doc).is_err() {
+                    assert_eq!(resolve_workspace_instruction_doc(&unrd_ws, &[]), None);
+                }
+                // Restore permissions so TempDir cleans up cleanly
+                let _ =
+                    std::fs::set_permissions(&unrd_doc, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+
+        // 6. All 4 modes (Orchestrator, Trusted, Managed, Locked) emit --append-system-prompt-file
+        //    while keeping --setting-sources "" intact.
+        let cfg = parse_resolved(&format!(
+            r#"
+[hub]
+name = "test-hub"
+state_db = "{}"
+[security]
+allowed_telegram_user_ids = [12345]
+
+[backends.claude_pro]
+kind = "headless_cli"
+protocol = "claude_stream_json"
+command = "/usr/local/bin/claude"
+args = ["-p", "--model", "opus"]
+
+[profiles.p_orch]
+enabled = true
+workspace = "{}"
+primary_backend = "claude_pro"
+[profiles.p_orch.permissions]
+mode = "orchestrator"
+
+[profiles.p_trusted]
+enabled = true
+workspace = "{}"
+primary_backend = "claude_pro"
+[profiles.p_trusted.permissions]
+mode = "trusted"
+
+[profiles.p_managed]
+enabled = true
+workspace = "{}"
+primary_backend = "claude_pro"
+[profiles.p_managed.permissions]
+mode = "managed"
+
+[profiles.p_locked]
+enabled = true
+workspace = "{}"
+primary_backend = "claude_pro"
+[profiles.p_locked.permissions]
+mode = "locked"
+"#,
+            tmp.path().join("state/tau.sqlite").display(),
+            ws.display(),
+            ws.display(),
+            ws.display(),
+            ws.display(),
+        ));
+
+        let backend = &cfg.raw.backends["claude_pro"];
+        let expected_str = canon_agents.display().to_string();
+        for (prof_name, expected_mode) in [
+            ("p_orch", AgyPermissionMode::Orchestrator),
+            ("p_trusted", AgyPermissionMode::Trusted),
+            ("p_managed", AgyPermissionMode::Managed),
+            ("p_locked", AgyPermissionMode::Locked),
+        ] {
+            let plan = resolve_claude_plan_for_turn(
+                &cfg,
+                prof_name,
+                &cfg.raw.profiles[prof_name],
+                "claude_pro",
+                backend,
+                false,
+                None,
+                None,
+            )
+            .unwrap()
+            .expect("claude plan");
+            assert_eq!(plan.mode, expected_mode);
+            assert_eq!(plan.instruction_doc_path, Some(canon_agents.clone()));
+
+            let flags = plan.build_cli_flags("/tmp/s.json");
+            assert!(
+                flags.windows(2).any(|w| w == ["--setting-sources", ""]),
+                "{prof_name}: must preserve --setting-sources \"\""
+            );
+            assert!(
+                flags
+                    .windows(2)
+                    .any(|w| w[0] == "--append-system-prompt-file" && w[1] == expected_str),
+                "{prof_name}: must emit --append-system-prompt-file {expected_str}, got {flags:?}"
+            );
+        }
+
+        // 7. When workspace has no instruction doc, flag is omitted cleanly.
+        let empty_ws = tmp.path().join("empty-ws");
+        std::fs::create_dir_all(&empty_ws).unwrap();
+        let no_doc_plan = resolve_claude_plan_for_turn(
+            &cfg,
+            "p_orch",
+            &cfg.raw.profiles["p_orch"],
+            "claude_pro",
+            backend,
+            false,
+            Some(&empty_ws),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(no_doc_plan.instruction_doc_path, None);
+        let no_doc_flags = no_doc_plan.build_cli_flags("/tmp/s.json");
+        assert!(no_doc_flags
+            .windows(2)
+            .any(|w| w == ["--setting-sources", ""]));
+        assert!(!no_doc_flags
+            .iter()
+            .any(|f| f == "--append-system-prompt-file"));
     }
 }

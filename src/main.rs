@@ -26,7 +26,9 @@ use tau::board::{
 use tau::chat_update::{daemon_config_path, set_daemon_config_path, validate_update_source_dir};
 use tau::config::{expand_tilde, expand_tilde_str, BackendKind, KanbanMode, ResolvedConfig};
 use tau::db::{unix_now, Db, ScheduleRow, StandingIntentRow};
-use tau::doctor::{collect_insights, format_doctor_report, format_insights_report, run_doctor};
+use tau::doctor::{
+    collect_insights, format_doctor_report, format_insights_report, run_doctor_with_options,
+};
 use tau::http::{resolve_http_tokens, run_deferred_delivery_loop, serve_http, HttpState};
 use tau::init::{run_init, InitOptions};
 use tau::jobs::JobManager;
@@ -357,6 +359,9 @@ enum Commands {
         /// Sync stale/missing managed workspace instruction blocks (GEMINI.md / CLAUDE.md) before auditing
         #[arg(long, default_value_t = false)]
         sync_docs: bool,
+        /// Run opt-in live instruction-delivery probes against configured interactive backends
+        #[arg(long, default_value_t = false)]
+        probe_instructions: bool,
     },
     /// Sync version-tagged managed instruction blocks in enabled profile workspaces (GEMINI.md / CLAUDE.md)
     SyncDocs {
@@ -649,6 +654,19 @@ enum JobAction {
         profile: Option<String>,
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        #[arg(long)]
+        token_name: Option<String>,
+        /// Optional env var name holding the Bearer token directly
+        #[arg(long)]
+        token_env: Option<String>,
+    },
+    /// Show details and output preview for one background job (`GET /jobs/{job_id}`)
+    #[command(alias = "status")]
+    Show {
+        /// Background job ID (e.g. `job-1a2b3c4d`)
+        job_id: String,
         #[arg(long, default_value_t = false)]
         json: bool,
         #[arg(long)]
@@ -1394,6 +1412,7 @@ async fn main() -> Result<()> {
     if let Commands::Doctor {
         json: as_json,
         sync_docs,
+        probe_instructions,
     } = cli.command
     {
         if sync_docs {
@@ -1408,7 +1427,7 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        let report = run_doctor(&cli.config).await;
+        let report = run_doctor_with_options(&cli.config, probe_instructions).await;
         if as_json {
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else {
@@ -2089,6 +2108,68 @@ async fn main() -> Result<()> {
                             .map(|c| format!(" [cohort:{c}]"))
                             .unwrap_or_default();
                         println!("{jid}\t[{st}]\t{prof}{peer_info}{cohort_info}\t{preview}");
+                    }
+                }
+                Ok(())
+            }
+            JobAction::Show {
+                job_id,
+                json: as_json,
+                token_name,
+                token_env,
+            } => {
+                let clean_id = job_id.trim();
+                if clean_id.is_empty()
+                    || clean_id.contains('/')
+                    || clean_id.contains("..")
+                    || clean_id.contains('?')
+                    || clean_id.contains('#')
+                    || clean_id.chars().any(char::is_whitespace)
+                {
+                    bail!("invalid job_id '{job_id}'");
+                }
+                let (bind, secret) = resolve_job_http_token(
+                    &cfg,
+                    token_name.as_deref(),
+                    token_env.as_deref(),
+                    None,
+                    false,
+                )?;
+                let url = format!("http://{bind}/jobs/{clean_id}");
+                let resp = reqwest::Client::new()
+                    .get(&url)
+                    .header("Authorization", format!("Bearer {secret}"))
+                    .send()
+                    .await
+                    .with_context(|| format!("failed GET to {url}"))?;
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    bail!("job show failed ({status}): {text}");
+                }
+                if as_json {
+                    println!("{text}");
+                    return Ok(());
+                }
+                let val: serde_json::Value = serde_json::from_str(&text)
+                    .with_context(|| format!("invalid JSON from /jobs/{clean_id}: {text}"))?;
+                let jid = val.get("job_id").and_then(|v| v.as_str()).unwrap_or(clean_id);
+                let st = val.get("status").and_then(|v| v.as_str()).unwrap_or("-");
+                let prof = val
+                    .get("profile_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-");
+                let bid = val.get("backend_id").and_then(|v| v.as_str()).unwrap_or("-");
+                println!("Job: {jid} [{st}] (profile={prof}, backend={bid})");
+                if let Some(act) = val.get("current_activity").and_then(|v| v.as_str()) {
+                    println!("Activity: {act}");
+                }
+                if let Some(path) = val.get("result_path").and_then(|v| v.as_str()) {
+                    println!("Result path: {path}");
+                }
+                if let Some(preview) = val.get("result_preview").and_then(|v| v.as_str()) {
+                    if !preview.is_empty() {
+                        println!("\n{preview}");
                     }
                 }
                 Ok(())
@@ -5069,6 +5150,17 @@ mod tests {
             }
             other => panic!("expected Job::Cancel, got {other:?}"),
         }
+
+        let c4 = Cli::try_parse_from(["tau", "job", "show", "job-deadbeef", "--json"]).unwrap();
+        match c4.command {
+            Commands::Job {
+                action: JobAction::Show { job_id, json, .. },
+            } => {
+                assert_eq!(job_id, "job-deadbeef");
+                assert!(json);
+            }
+            other => panic!("expected Job::Show, got {other:?}"),
+        }
     }
 
     #[test]
@@ -5126,7 +5218,8 @@ mod tests {
             c3.command,
             Commands::Doctor {
                 json: true,
-                sync_docs: false
+                sync_docs: false,
+                probe_instructions: false,
             }
         ));
 
@@ -5135,7 +5228,18 @@ mod tests {
             c3b.command,
             Commands::Doctor {
                 json: false,
-                sync_docs: true
+                sync_docs: true,
+                probe_instructions: false,
+            }
+        ));
+
+        let c3d = Cli::try_parse_from(["tau", "doctor", "--probe-instructions"]).unwrap();
+        assert!(matches!(
+            c3d.command,
+            Commands::Doctor {
+                json: false,
+                sync_docs: false,
+                probe_instructions: true,
             }
         ));
 

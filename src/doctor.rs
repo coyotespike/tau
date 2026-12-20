@@ -2,18 +2,32 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::{mpsc, watch};
 
+use crate::agy_perms::resolve_effective_plan_for_turn;
+use crate::backend::acp::AcpBackend;
+use crate::backend::{
+    AgentBackend, ControlEvent, PermissionDecision, PromptInput, SessionOverrides, TurnSink,
+    TurnView,
+};
 use crate::builtin_skills::{
     audit_builtin_skills, check_shorts_prereqs, venv_setup_command, BuiltinSkillProfileAudit,
     ShortsPrereqStatus,
 };
+use crate::claude_perms::{
+    filter_claude_allowlisted_args, resolve_claude_plan_for_turn, strip_claude_permission_flags,
+};
 use crate::config::{
-    check_workspace_not_forbidden, expand_tilde, expand_tilde_str, ResolvedConfig,
+    check_workspace_not_forbidden, expand_tilde, expand_tilde_str, AgyPermissionMode,
+    BackendConfig, BackendKind, ProfileConfig, ResolvedConfig,
 };
 use crate::db::{unix_now, Db, TurnMetricRow};
 use crate::memory::{inspect_workspace_budgets, resolve_optional_board_db};
@@ -100,6 +114,15 @@ pub struct InsightsReport {
 
 /// Run the full read-only `tau doctor` audit against `config_path`.
 pub async fn run_doctor(config_path: &Path) -> DoctorReport {
+    run_doctor_with_options(config_path, false).await
+}
+
+/// Run `tau doctor` against `config_path`, optionally running opt-in live instruction-delivery
+/// probes (`probe_instructions = true`) against configured interactive backends.
+pub async fn run_doctor_with_options(
+    config_path: &Path,
+    probe_instructions: bool,
+) -> DoctorReport {
     let mut checks = Vec::new();
 
     // 1. config.toml parse & validation
@@ -149,6 +172,11 @@ pub async fn run_doctor(config_path: &Path) -> DoctorReport {
 
     // 3b. Managed workspace instruction blocks (GEMINI.md / CLAUDE.md) version & capability freshness
     checks.push(check_workspace_docs(&cfg));
+
+    // 3b2. Static Claude instruction-delivery verification (--append-system-prompt-file)
+    if let Some(claude_inst_check) = check_claude_instruction_delivery(&cfg) {
+        checks.push(claude_inst_check);
+    }
 
     // 3c. Built-in Tau skills (short-brief-video) sync state & uv/ffmpeg/.venv readiness
     checks.push(check_builtin_skills(&cfg));
@@ -207,6 +235,11 @@ pub async fn run_doctor(config_path: &Path) -> DoctorReport {
     // 11. Optional built-in daily auto-update configuration & state check (only when auto_update = true)
     if cfg.raw.hub.auto_update {
         checks.push(check_auto_update(&cfg));
+    }
+
+    // 12. Opt-in live instruction-delivery probes (--probe-instructions; off by default)
+    if probe_instructions {
+        checks.extend(run_instruction_probes(&cfg).await);
     }
 
     DoctorReport::from_checks(checks)
@@ -407,6 +440,849 @@ fn check_workspace_docs(cfg: &ResolvedConfig) -> DoctorCheck {
             ),
         }
     }
+}
+
+const INSTRUCTION_PROBE_PROMPT: &str = "Do NOT call any tools. Quote verbatim the first non-empty heading or line of your workspace instruction document (CLAUDE.md / GEMINI.md / AGENTS.md) that is already loaded in your system context. If no workspace instruction document is loaded, reply exactly: NO_INSTRUCTIONS_LOADED";
+const INSTRUCTION_PROBE_TIMEOUT_SECS: u64 = 60;
+
+/// Fast, zero-quota static check: for every enabled profile referencing any `claude_stream_json`
+/// backend (primary, worker, or fallback), verify `resolve_claude_plan_for_turn` resolves a
+/// non-empty `instruction_doc_path` and emits `--append-system-prompt-file` in `build_cli_flags`
+/// while preserving `--setting-sources ""`.
+pub fn check_claude_instruction_delivery(cfg: &ResolvedConfig) -> Option<DoctorCheck> {
+    let mut profile_names: Vec<&String> = cfg
+        .raw
+        .profiles
+        .iter()
+        .filter(|(_, p)| p.enabled)
+        .map(|(k, _)| k)
+        .collect();
+    profile_names.sort();
+
+    let mut targets: Vec<(&str, &ProfileConfig, &str, &BackendConfig, bool)> = Vec::new();
+    for pname in profile_names {
+        let pcfg = &cfg.raw.profiles[pname];
+        let mut seen: HashSet<(&str, bool)> = HashSet::new();
+
+        let mut candidates: Vec<(&str, bool)> = vec![(pcfg.primary_backend.as_str(), false)];
+        if let Some(ref wb) = pcfg.worker_backend {
+            candidates.push((wb.as_str(), true));
+        }
+        for fb in &pcfg.fallback_backends {
+            candidates.push((fb.as_str(), false));
+        }
+        for (bid, is_worker) in candidates {
+            if let Some(bcfg) = cfg.raw.backends.get(bid) {
+                if bcfg.is_claude_stream_json_backend() && seen.insert((bid, is_worker)) {
+                    targets.push((pname.as_str(), pcfg, bid, bcfg, is_worker));
+                }
+            }
+        }
+    }
+
+    if targets.is_empty() {
+        return None;
+    }
+
+    let mut ok_count = 0usize;
+    let mut warns = Vec::new();
+
+    for (pname, pcfg, bid, bcfg, is_worker) in targets {
+        let role = if is_worker { "worker" } else { "interactive" };
+        let label = format!("{pname}/{bid} ({role})");
+        match resolve_claude_plan_for_turn(cfg, pname, pcfg, bid, bcfg, is_worker, None, None) {
+            Err(err) => {
+                warns.push(format!("{label}: failed to resolve Claude plan ({err})"));
+            }
+            Ok(None) => {
+                warns.push(format!("{label}: Claude plan resolved to None"));
+            }
+            Ok(Some(plan)) => match plan.instruction_doc_path {
+                None => {
+                    warns.push(format!(
+                        "{label}: no readable in-workspace CLAUDE.md/AGENTS.md resolved (instruction_doc_path=None)"
+                    ));
+                }
+                Some(ref doc_path) => {
+                    let flags = plan.build_cli_flags("settings.json");
+                    let doc_str = doc_path.display().to_string();
+                    let has_doc_flag = flags
+                        .windows(2)
+                        .any(|w| w[0] == "--append-system-prompt-file" && w[1] == doc_str);
+                    let has_empty_sources = flags.windows(2).any(|w| w == ["--setting-sources", ""]);
+                    if has_doc_flag && has_empty_sources {
+                        ok_count += 1;
+                    } else {
+                        warns.push(format!(
+                            "{label}: build_cli_flags missing --append-system-prompt-file or --setting-sources \"\""
+                        ));
+                    }
+                }
+            },
+        }
+    }
+
+    if !warns.is_empty() {
+        Some(DoctorCheck {
+            name: "claude_instructions".to_string(),
+            status: CheckStatus::Warn,
+            detail: warns.join("; "),
+        })
+    } else {
+        Some(DoctorCheck {
+            name: "claude_instructions".to_string(),
+            status: CheckStatus::Pass,
+            detail: format!(
+                "{ok_count} Claude profile/backend target(s) resolve --append-system-prompt-file"
+            ),
+        })
+    }
+}
+
+fn normalize_probe_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Verify that a no-tools live probe reply quotes a distinctive heading or early line from at
+/// least one workspace instruction document (rejecting empty replies and `NO_INSTRUCTIONS_LOADED`).
+pub fn verify_instruction_probe_reply(reply: &str, doc_contents: &[&str]) -> bool {
+    let trimmed = reply.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed
+        .to_ascii_uppercase()
+        .contains("NO_INSTRUCTIONS_LOADED")
+    {
+        return false;
+    }
+    let norm_reply = normalize_probe_text(trimmed);
+    if norm_reply.is_empty() {
+        return false;
+    }
+
+    for doc in doc_contents {
+        let mut in_html_comment = false;
+        let mut checked_lines = 0usize;
+        for line in doc.lines() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if in_html_comment {
+                if t.contains("-->") {
+                    in_html_comment = false;
+                }
+                continue;
+            }
+            if t.starts_with("<!--") {
+                if !t.contains("-->") {
+                    in_html_comment = true;
+                }
+                continue;
+            }
+            if t.chars().all(|c| c == '-' || c == '=' || c == '*') {
+                continue;
+            }
+
+            let norm_line = normalize_probe_text(t);
+            if norm_line.is_empty() {
+                continue;
+            }
+            checked_lines += 1;
+            if (norm_line.len() >= 4 && norm_reply.contains(&norm_line))
+                || (norm_line.len() < 4 && norm_reply == norm_line)
+            {
+                return true;
+            }
+            if checked_lines >= 5 {
+                break;
+            }
+        }
+    }
+    false
+}
+
+fn extract_claude_probe_reply(stdout: &str) -> (String, bool) {
+    let mut saw_json = false;
+    let mut saw_tool_use = false;
+    let mut result_text: Option<String> = None;
+    let mut assistant_text = String::new();
+
+    for line in stdout.lines() {
+        let t = line.trim();
+        if !t.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(t) else {
+            continue;
+        };
+        saw_json = true;
+        match val.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+            "result" => {
+                if let Some(res) = val.get("result").and_then(|v| v.as_str()) {
+                    result_text = Some(res.to_string());
+                }
+            }
+            "assistant" => {
+                if let Some(blocks) = val
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(|c| c.as_array())
+                {
+                    for b in blocks {
+                        match b.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                            "tool_use" => saw_tool_use = true,
+                            "text" => {
+                                if let Some(txt) = b.get("text").and_then(|v| v.as_str()) {
+                                    assistant_text.push_str(txt);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if saw_json {
+        let text = result_text.unwrap_or(assistant_text).trim().to_string();
+        (text, saw_tool_use)
+    } else {
+        (stdout.trim().to_string(), false)
+    }
+}
+
+fn preview_snippet(raw: &str, max_chars: usize) -> String {
+    let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.chars().count() <= max_chars {
+        compact
+    } else {
+        let mut s: String = compact.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
+async fn run_instruction_probes(cfg: &ResolvedConfig) -> Vec<DoctorCheck> {
+    let mut profile_names: Vec<&String> = cfg
+        .raw
+        .profiles
+        .iter()
+        .filter(|(_, p)| p.enabled)
+        .map(|(k, _)| k)
+        .collect();
+    profile_names.sort();
+
+    let mut checks = Vec::new();
+    for pname in profile_names {
+        let pcfg = &cfg.raw.profiles[pname];
+        let mut seen_backends: HashSet<&str> = HashSet::new();
+        let mut interactive_ids: Vec<&str> = Vec::new();
+        if seen_backends.insert(pcfg.primary_backend.as_str()) {
+            interactive_ids.push(pcfg.primary_backend.as_str());
+        }
+        for fb in &pcfg.fallback_backends {
+            if seen_backends.insert(fb.as_str()) {
+                interactive_ids.push(fb.as_str());
+            }
+        }
+
+        for bid in interactive_ids {
+            let Some(bcfg) = cfg.raw.backends.get(bid) else {
+                continue;
+            };
+            if bcfg.is_claude_stream_json_backend() {
+                checks.push(probe_claude_instructions(cfg, pname, pcfg, bid, bcfg).await);
+            } else if bcfg.kind == BackendKind::Acp {
+                checks.push(probe_acp_instructions(cfg, pname, pcfg, bid, bcfg).await);
+            }
+        }
+    }
+
+    if checks.is_empty() {
+        checks.push(DoctorCheck {
+            name: "probe_instructions".to_string(),
+            status: CheckStatus::Warn,
+            detail: "no enabled interactive claude_stream_json or acp backends to probe".to_string(),
+        });
+    }
+    checks
+}
+
+async fn probe_claude_instructions(
+    cfg: &ResolvedConfig,
+    profile_name: &str,
+    pcfg: &ProfileConfig,
+    backend_id: &str,
+    bcfg: &BackendConfig,
+) -> DoctorCheck {
+    let check_name = format!("probe_instructions:{profile_name}/{backend_id}");
+    let plan = match resolve_claude_plan_for_turn(
+        cfg,
+        profile_name,
+        pcfg,
+        backend_id,
+        bcfg,
+        false,
+        None,
+        None,
+    ) {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            return DoctorCheck {
+                name: check_name,
+                status: CheckStatus::Fail,
+                detail: "failed to resolve ManagedClaudePlan (returned None)".to_string(),
+            };
+        }
+        Err(err) => {
+            return DoctorCheck {
+                name: check_name,
+                status: CheckStatus::Fail,
+                detail: format!("failed to resolve ManagedClaudePlan: {err}"),
+            };
+        }
+    };
+
+    let Some(ref doc_path) = plan.instruction_doc_path else {
+        return DoctorCheck {
+            name: check_name,
+            status: CheckStatus::Fail,
+            detail: "no readable in-workspace CLAUDE.md/AGENTS.md resolved".to_string(),
+        };
+    };
+
+    let doc_content = match std::fs::read_to_string(doc_path) {
+        Ok(c) if !c.trim().is_empty() => c,
+        Ok(_) => {
+            return DoctorCheck {
+                name: check_name,
+                status: CheckStatus::Fail,
+                detail: format!("instruction doc {} is empty/whitespace", doc_path.display()),
+            };
+        }
+        Err(err) => {
+            return DoctorCheck {
+                name: check_name,
+                status: CheckStatus::Fail,
+                detail: format!("failed to read {}: {err}", doc_path.display()),
+            };
+        }
+    };
+
+    let cmd_path = match expand_tilde_str(&bcfg.command) {
+        Ok(p) => p,
+        Err(err) => {
+            return DoctorCheck {
+                name: check_name,
+                status: CheckStatus::Fail,
+                detail: format!("failed to expand backend command '{}': {err}", bcfg.command),
+            };
+        }
+    };
+
+    let settings_arg = plan
+        .sync_settings_file()
+        .unwrap_or_else(|_| plan.settings_json.clone());
+
+    let mut argv = match plan.mode {
+        AgyPermissionMode::Orchestrator | AgyPermissionMode::Locked => {
+            filter_claude_allowlisted_args(&bcfg.args)
+        }
+        AgyPermissionMode::Trusted | AgyPermissionMode::Managed => {
+            strip_claude_permission_flags(&bcfg.args, false)
+        }
+    };
+    if !argv.iter().any(|a| a == "-p" || a == "--print") {
+        argv.insert(0, "-p".to_string());
+    }
+    if !argv
+        .iter()
+        .any(|a| a == "--output-format" || a.starts_with("--output-format="))
+    {
+        argv.push("--output-format".to_string());
+        argv.push("stream-json".to_string());
+    }
+    if !argv.iter().any(|a| a == "--verbose") {
+        argv.push("--verbose".to_string());
+    }
+    argv.extend(plan.build_cli_flags(&settings_arg));
+    if !argv.iter().any(|a| a == "--no-session-persistence") {
+        argv.push("--no-session-persistence".to_string());
+    }
+    argv.push("--".to_string());
+    argv.push(INSTRUCTION_PROBE_PROMPT.to_string());
+
+    let mut env = match cfg.build_child_env(pcfg, bcfg) {
+        Ok(e) => e,
+        Err(err) => {
+            return DoctorCheck {
+                name: check_name,
+                status: CheckStatus::Fail,
+                detail: format!("failed to build child env: {err}"),
+            };
+        }
+    };
+    if !env.contains_key("HOME") {
+        if let Ok(home) = std::env::var("HOME") {
+            env.insert("HOME".to_string(), home);
+        }
+    }
+    if !env.contains_key("USER") {
+        if let Ok(user) = std::env::var("USER") {
+            env.insert("USER".to_string(), user);
+        }
+    }
+
+    let mut cmd = tokio::process::Command::new(&cmd_path);
+    cmd.args(&argv)
+        .current_dir(&plan.workspace)
+        .env_clear()
+        .envs(&env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            return DoctorCheck {
+                name: check_name,
+                status: CheckStatus::Fail,
+                detail: format!("failed to spawn {}: {err}", cmd_path.display()),
+            };
+        }
+    };
+
+    let child_pid = child.id();
+    let Some(mut stdout_pipe) = child.stdout.take() else {
+        return DoctorCheck {
+            name: check_name,
+            status: CheckStatus::Fail,
+            detail: "missing stdout pipe".to_string(),
+        };
+    };
+    let Some(mut stderr_pipe) = child.stderr.take() else {
+        return DoctorCheck {
+            name: check_name,
+            status: CheckStatus::Fail,
+            detail: "missing stderr pipe".to_string(),
+        };
+    };
+
+    let io_future = async {
+        use tokio::io::AsyncReadExt;
+        let mut out_buf = Vec::new();
+        let mut err_buf = Vec::new();
+        let (r_out, r_err, wait_res) = tokio::join!(
+            stdout_pipe.read_to_end(&mut out_buf),
+            stderr_pipe.read_to_end(&mut err_buf),
+            child.wait()
+        );
+        let _ = r_out;
+        let _ = r_err;
+        (wait_res, out_buf, err_buf)
+    };
+
+    let (wait_res, out_buf, err_buf) =
+        match tokio::time::timeout(Duration::from_secs(INSTRUCTION_PROBE_TIMEOUT_SECS), io_future)
+            .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                #[cfg(unix)]
+                if let Some(pid) = child_pid {
+                    let _ = nix::sys::signal::killpg(
+                        nix::unistd::Pid::from_raw(pid as i32),
+                        nix::sys::signal::Signal::SIGKILL,
+                    );
+                }
+                let _ = child.kill().await;
+                return DoctorCheck {
+                    name: check_name,
+                    status: CheckStatus::Fail,
+                    detail: format!(
+                        "claude probe timed out after {INSTRUCTION_PROBE_TIMEOUT_SECS}s"
+                    ),
+                };
+            }
+        };
+
+    let status = match wait_res {
+        Ok(s) => s,
+        Err(err) => {
+            return DoctorCheck {
+                name: check_name,
+                status: CheckStatus::Fail,
+                detail: format!("failed waiting on claude probe process: {err}"),
+            };
+        }
+    };
+
+    let stdout_str = String::from_utf8_lossy(&out_buf);
+    let stderr_str = String::from_utf8_lossy(&err_buf);
+    let (reply, saw_tool_use) = extract_claude_probe_reply(&stdout_str);
+
+    if !status.success() && reply.is_empty() {
+        return DoctorCheck {
+            name: check_name,
+            status: CheckStatus::Fail,
+            detail: format!(
+                "claude probe exited {:?}: {}",
+                status.code(),
+                preview_snippet(&stderr_str, 160)
+            ),
+        };
+    }
+
+    if saw_tool_use {
+        return DoctorCheck {
+            name: check_name,
+            status: CheckStatus::Fail,
+            detail: "claude probe attempted a tool call instead of answering from system context"
+                .to_string(),
+        };
+    }
+
+    if verify_instruction_probe_reply(&reply, &[&doc_content]) {
+        let doc_name = doc_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("instruction doc");
+        DoctorCheck {
+            name: check_name,
+            status: CheckStatus::Pass,
+            detail: format!(
+                "verified {doc_name} in context (--no-session-persistence; reply: {:?})",
+                preview_snippet(&reply, 80)
+            ),
+        }
+    } else {
+        DoctorCheck {
+            name: check_name,
+            status: CheckStatus::Fail,
+            detail: format!(
+                "workspace instruction doc not reflected in reply (got: {:?})",
+                preview_snippet(&reply, 120)
+            ),
+        }
+    }
+}
+
+fn collect_acp_instruction_docs(
+    cfg: &ResolvedConfig,
+    pcfg: &ProfileConfig,
+    workspace: &Path,
+) -> Vec<(PathBuf, String)> {
+    let Ok(canon_ws) = std::fs::canonicalize(workspace) else {
+        return Vec::new();
+    };
+    if !canon_ws.is_dir() {
+        return Vec::new();
+    }
+
+    let mut canon_roots = vec![canon_ws];
+    for raw in &pcfg.allowed_workspace_roots {
+        if let Ok(exp) = expand_tilde_str(raw.trim()) {
+            if check_workspace_not_forbidden(&exp, &cfg.forbidden_prefixes).is_ok() {
+                if let Ok(c) = std::fs::canonicalize(&exp) {
+                    if c.is_dir() && !canon_roots.contains(&c) {
+                        canon_roots.push(c);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut docs = Vec::new();
+    for filename in ["GEMINI.md", "AGENTS.md", "CLAUDE.md"] {
+        let candidate = workspace.join(filename);
+        let Ok(canon_doc) = std::fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if !canon_roots.iter().any(|r| canon_doc.starts_with(r)) {
+            continue;
+        }
+        if check_workspace_not_forbidden(&canon_doc, &cfg.forbidden_prefixes).is_err() {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&canon_doc) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        if !seen.insert(canon_doc.clone()) {
+            continue;
+        }
+        if let Ok(content) = std::fs::read_to_string(&canon_doc) {
+            if !content.trim().is_empty() {
+                docs.push((canon_doc, content));
+            }
+        }
+    }
+    docs
+}
+
+async fn probe_acp_instructions(
+    cfg: &ResolvedConfig,
+    profile_name: &str,
+    pcfg: &ProfileConfig,
+    backend_id: &str,
+    bcfg: &BackendConfig,
+) -> DoctorCheck {
+    let check_name = format!("probe_instructions:{profile_name}/{backend_id}");
+    let workspace = match expand_tilde_str(&pcfg.workspace) {
+        Ok(ws) => ws,
+        Err(err) => {
+            return DoctorCheck {
+                name: check_name,
+                status: CheckStatus::Fail,
+                detail: format!("failed to expand workspace: {err}"),
+            };
+        }
+    };
+
+    let docs = collect_acp_instruction_docs(cfg, pcfg, &workspace);
+    if docs.is_empty() {
+        return DoctorCheck {
+            name: check_name,
+            status: CheckStatus::Fail,
+            detail: "no readable in-workspace GEMINI.md/AGENTS.md/CLAUDE.md found".to_string(),
+        };
+    }
+
+    let effective_plan = match resolve_effective_plan_for_turn(
+        cfg,
+        profile_name,
+        pcfg,
+        backend_id,
+        bcfg,
+        false,
+        None,
+        None,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            return DoctorCheck {
+                name: check_name,
+                status: CheckStatus::Fail,
+                detail: format!("failed to resolve ACP permission plan: {err}"),
+            };
+        }
+    };
+
+    let env = match cfg.build_child_env(pcfg, bcfg) {
+        Ok(e) => e,
+        Err(err) => {
+            return DoctorCheck {
+                name: check_name,
+                status: CheckStatus::Fail,
+                detail: format!("failed to build child env: {err}"),
+            };
+        }
+    };
+
+    let backend = Arc::new(AcpBackend::new(backend_id.to_string(), bcfg.clone(), 1));
+    let overrides = SessionOverrides {
+        model: None,
+        thought_level: None,
+        mode: None,
+        run_as_user: pcfg.run_as_user.clone(),
+        acp_args: effective_plan
+            .as_ref()
+            .map(|p| p.build_effective_args(&bcfg.args)),
+        claude_plan: None,
+        process_key: Some(format!(
+            "{profile_name}::job:doctor-probe-{}",
+            uuid::Uuid::new_v4().simple()
+        )),
+    };
+
+    let handle = match tokio::time::timeout(
+        Duration::from_secs(INSTRUCTION_PROBE_TIMEOUT_SECS),
+        backend.open_session(profile_name, &workspace, None, &overrides, &env),
+    )
+    .await
+    {
+        Ok(Ok(h)) => h,
+        Ok(Err(err)) => {
+            backend.shutdown().await;
+            return DoctorCheck {
+                name: check_name,
+                status: CheckStatus::Fail,
+                detail: format!("failed to open ephemeral ACP session: {err}"),
+            };
+        }
+        Err(_) => {
+            backend.shutdown().await;
+            return DoctorCheck {
+                name: check_name,
+                status: CheckStatus::Fail,
+                detail: format!(
+                    "ACP session open timed out after {INSTRUCTION_PROBE_TIMEOUT_SECS}s"
+                ),
+            };
+        }
+    };
+
+    let (view_tx, _view_rx) = watch::channel(TurnView::default());
+    let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+    let sink = TurnSink {
+        view_tx,
+        control_tx,
+    };
+
+    let b_ctrl = Arc::clone(&backend);
+    let h_ctrl = handle.clone();
+    let ctrl_task = tokio::spawn(async move {
+        let mut final_text = String::new();
+        let mut fatal_err: Option<String> = None;
+        let mut saw_tool = false;
+        while let Some(ev) = control_rx.recv().await {
+            match ev {
+                ControlEvent::PermissionRequest {
+                    process_epoch,
+                    request_id,
+                    options,
+                    ..
+                } => {
+                    saw_tool = true;
+                    let decision = options
+                        .iter()
+                        .find(|o| o.kind == "reject_once" || o.kind == "reject_always")
+                        .map(|o| PermissionDecision::Selected {
+                            option_id: o.option_id.clone(),
+                        })
+                        .unwrap_or(PermissionDecision::Cancelled);
+                    let _ = b_ctrl
+                        .respond_permission(&h_ctrl, process_epoch, &request_id, decision)
+                        .await;
+                }
+                ControlEvent::ToolActivitySeen | ControlEvent::ToolCallCounted => {
+                    saw_tool = true;
+                }
+                ControlEvent::TurnComplete {
+                    final_text: txt, ..
+                } => {
+                    final_text = txt;
+                    break;
+                }
+                ControlEvent::FatalError { message } => {
+                    fatal_err = Some(message);
+                    break;
+                }
+                ControlEvent::RateLimited { message, .. } => {
+                    fatal_err = Some(format!("rate limited: {message}"));
+                    break;
+                }
+                _ => {}
+            }
+        }
+        (final_text, fatal_err, saw_tool)
+    });
+
+    let prompt_res = tokio::time::timeout(
+        Duration::from_secs(INSTRUCTION_PROBE_TIMEOUT_SECS),
+        backend.prompt(
+            &handle,
+            PromptInput {
+                text: INSTRUCTION_PROBE_PROMPT.to_string(),
+                attachments: vec![],
+            },
+            sink,
+        ),
+    )
+    .await;
+
+    let check = match prompt_res {
+        Ok(Ok(())) => match ctrl_task.await {
+            Ok((reply, None, false)) => {
+                let doc_refs: Vec<&str> = docs.iter().map(|(_, c)| c.as_str()).collect();
+                if verify_instruction_probe_reply(&reply, &doc_refs) {
+                    DoctorCheck {
+                        name: check_name,
+                        status: CheckStatus::Pass,
+                        detail: format!(
+                            "verified workspace instruction doc in ephemeral ACP session (reply: {:?})",
+                            preview_snippet(&reply, 80)
+                        ),
+                    }
+                } else {
+                    DoctorCheck {
+                        name: check_name,
+                        status: CheckStatus::Fail,
+                        detail: format!(
+                            "workspace instruction doc not reflected in ACP reply (got: {:?})",
+                            preview_snippet(&reply, 120)
+                        ),
+                    }
+                }
+            }
+            Ok((_, None, true)) => DoctorCheck {
+                name: check_name,
+                status: CheckStatus::Fail,
+                detail: "ACP probe attempted a tool call instead of answering from system context"
+                    .to_string(),
+            },
+            Ok((_, Some(err), _)) => DoctorCheck {
+                name: check_name,
+                status: CheckStatus::Fail,
+                detail: format!("ACP probe failed: {}", preview_snippet(&err, 160)),
+            },
+            Err(err) => DoctorCheck {
+                name: check_name,
+                status: CheckStatus::Fail,
+                detail: format!("ACP probe listener join error: {err}"),
+            },
+        },
+        Ok(Err(err)) => {
+            ctrl_task.abort();
+            DoctorCheck {
+                name: check_name,
+                status: CheckStatus::Fail,
+                detail: format!("ACP prompt failed: {err}"),
+            }
+        }
+        Err(_) => {
+            let _ = backend.cancel(&handle).await;
+            ctrl_task.abort();
+            DoctorCheck {
+                name: check_name,
+                status: CheckStatus::Fail,
+                detail: format!("ACP probe timed out after {INSTRUCTION_PROBE_TIMEOUT_SECS}s"),
+            }
+        }
+    };
+
+    let _ = backend.close_session(&handle).await;
+    backend.shutdown().await;
+    check
 }
 
 fn check_builtin_skills(cfg: &ResolvedConfig) -> DoctorCheck {
@@ -1342,5 +2218,234 @@ sync_builtin_skills = false
         assert_eq!(report.by_backend.len(), 2);
         assert_eq!(report.by_backend["agy_a"].turns, 4);
         assert_eq!(report.by_backend["agy_b"].cooldown_hits, 1);
+    }
+
+    #[test]
+    fn static_claude_instruction_check_passes_warns_and_skips_non_claude() {
+        let dir = TempDir::new().unwrap();
+        let ws_ok = dir.path().join("ws_ok");
+        let ws_empty = dir.path().join("ws_empty");
+        std::fs::create_dir_all(&ws_ok).unwrap();
+        std::fs::create_dir_all(&ws_empty).unwrap();
+        std::fs::write(ws_ok.join("AGENTS.md"), "# Jarvis Rules\nPlain markdown, no tables.\n")
+            .unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("AGENTS.md", ws_ok.join("CLAUDE.md")).unwrap();
+        }
+        let state_db = dir.path().join("state/tau.sqlite");
+
+        // 1. All readable workspaces resolve -> PASS (covers primary, worker, and fallback Claude)
+        let cfg_ok_raw: crate::config::TauConfig = toml::from_str(&format!(
+            r#"
+[hub]
+name = "test"
+state_db = {:?}
+[security]
+allowed_telegram_user_ids = [1]
+forbidden_workspace_prefixes = []
+[backends.claude_primary]
+kind = "headless_cli"
+protocol = "claude_stream_json"
+command = "/usr/local/bin/claude"
+args = ["-p"]
+[backends.claude_worker]
+kind = "headless_cli"
+protocol = "claude_stream_json"
+command = "/usr/local/bin/claude"
+args = ["-p"]
+[backends.claude_fb]
+kind = "headless_cli"
+protocol = "claude_stream_json"
+command = "/usr/local/bin/claude"
+args = ["-p"]
+[profiles.main]
+enabled = true
+workspace = {:?}
+primary_backend = "claude_primary"
+worker_backend = "claude_worker"
+fallback_backends = ["claude_fb"]
+"#,
+            state_db.display().to_string(),
+            ws_ok.display().to_string(),
+        ))
+        .unwrap();
+        let cfg_ok = ResolvedConfig::from_raw(cfg_ok_raw).unwrap();
+        let chk_ok = check_claude_instruction_delivery(&cfg_ok).expect("expected check");
+        assert_eq!(chk_ok.name, "claude_instructions");
+        assert_eq!(chk_ok.status, CheckStatus::Pass);
+        assert!(chk_ok.detail.contains("3 Claude profile/backend target(s)"));
+
+        // 2. Missing CLAUDE.md/AGENTS.md -> WARN
+        let cfg_warn_raw: crate::config::TauConfig = toml::from_str(&format!(
+            r#"
+[hub]
+name = "test"
+state_db = {:?}
+[security]
+allowed_telegram_user_ids = [1]
+forbidden_workspace_prefixes = []
+[backends.claude_primary]
+kind = "headless_cli"
+protocol = "claude_stream_json"
+command = "/usr/local/bin/claude"
+args = ["-p"]
+[profiles.empty]
+enabled = true
+workspace = {:?}
+primary_backend = "claude_primary"
+"#,
+            state_db.display().to_string(),
+            ws_empty.display().to_string(),
+        ))
+        .unwrap();
+        let cfg_warn = ResolvedConfig::from_raw(cfg_warn_raw).unwrap();
+        let chk_warn = check_claude_instruction_delivery(&cfg_warn).expect("expected check");
+        assert_eq!(chk_warn.status, CheckStatus::Warn);
+        assert!(chk_warn.detail.contains("empty/claude_primary"));
+
+        // 3. Non-Claude config -> None
+        let cfg_acp_raw: crate::config::TauConfig = toml::from_str(&format!(
+            r#"
+[hub]
+name = "test"
+state_db = {:?}
+[security]
+allowed_telegram_user_ids = [1]
+forbidden_workspace_prefixes = []
+[backends.agy]
+kind = "acp"
+command = "/usr/local/bin/agy"
+args = ["acp", "--stdio"]
+[profiles.main]
+enabled = true
+workspace = {:?}
+primary_backend = "agy"
+"#,
+            state_db.display().to_string(),
+            ws_ok.display().to_string(),
+        ))
+        .unwrap();
+        let cfg_acp = ResolvedConfig::from_raw(cfg_acp_raw).unwrap();
+        assert!(check_claude_instruction_delivery(&cfg_acp).is_none());
+    }
+
+    #[test]
+    fn verify_instruction_probe_reply_matches_heading_and_rejects_sentinel() {
+        let doc = "<!-- comment -->\n\n# Personal Assistant Workspace (`alpha`)\nPlain markdown, no tables.\n";
+        assert!(verify_instruction_probe_reply(
+            "# Personal Assistant Workspace (`alpha`)",
+            &[doc]
+        ));
+        assert!(verify_instruction_probe_reply(
+            "Personal Assistant Workspace (alpha)",
+            &[doc]
+        ));
+        assert!(verify_instruction_probe_reply(
+            "Plain markdown, no tables.",
+            &[doc]
+        ));
+        assert!(!verify_instruction_probe_reply("NO_INSTRUCTIONS_LOADED", &[doc]));
+        assert!(!verify_instruction_probe_reply("", &[doc]));
+        assert!(!verify_instruction_probe_reply(
+            "I do not see any workspace instructions loaded.",
+            &[doc]
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn doctor_probe_instructions_runs_ephemeral_claude_probe_and_detects_pass_and_fail() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            ws.join("AGENTS.md"),
+            "# Probe Workspace Sentinel Heading\nPlain markdown, no tables.\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("AGENTS.md", ws.join("CLAUDE.md")).unwrap();
+
+        let args_log = dir.path().join("probe-args.log");
+        let bin_ok = dir.path().join("mock-claude-ok.sh");
+        std::fs::write(
+            &bin_ok,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"--help\" ]; then echo '--permission-prompts --restricted --setting-sources'; exit 0; fi\n\
+                 printf '%s\\n' \"$@\" > {:?}\n\
+                 echo '{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"# Probe Workspace Sentinel Heading\"}}'\n",
+                args_log.display().to_string(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin_ok, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let secrets_path = dir.path().join("secrets.env");
+        std::fs::write(&secrets_path, "TELEGRAM_BOT_TOKEN=test\n").unwrap();
+        std::fs::set_permissions(&secrets_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let state_db = dir.path().join("tau.sqlite");
+        {
+            let _db = Db::open(&state_db).unwrap();
+            let _mem = MemoryStore::open(&dir.path().join("memory.sqlite")).unwrap();
+        }
+
+        let cfg_path = write_test_config(dir.path(), &ws, &secrets_path, &bin_ok, &state_db);
+        let loaded = ResolvedConfig::load(&cfg_path).unwrap();
+        crate::workspace_docs::sync_all_workspace_docs(&loaded, None, false);
+
+        // Default run_doctor must NOT run live probes
+        let default_rep = run_doctor(&cfg_path).await;
+        assert!(!default_rep
+            .checks
+            .iter()
+            .any(|c| c.name.starts_with("probe_instructions")));
+        assert!(!args_log.exists());
+
+        // Opt-in --probe-instructions runs the probe with --no-session-persistence + --append-system-prompt-file
+        let probed = run_doctor_with_options(&cfg_path, true).await;
+        assert!(probed.ok, "expected probe PASS, got: {probed:?}");
+        assert!(probed
+            .checks
+            .iter()
+            .any(|c| c.name == "probe_instructions:default/mock_backend"
+                && c.status == CheckStatus::Pass));
+
+        let logged = std::fs::read_to_string(&args_log).unwrap();
+        let logged_lines: Vec<&str> = logged.lines().collect();
+        assert!(logged_lines.contains(&"--no-session-persistence"));
+        assert!(logged_lines
+            .windows(2)
+            .any(|w| w == ["--setting-sources", ""]));
+        let canon_doc = std::fs::canonicalize(ws.join("AGENTS.md"))
+            .unwrap()
+            .display()
+            .to_string();
+        assert!(logged_lines
+            .windows(2)
+            .any(|w| w[0] == "--append-system-prompt-file" && w[1] == canon_doc));
+
+        // Failing probe (model attempts tool_use) must report FAIL
+        let bin_tool = dir.path().join("mock-claude-tool.sh");
+        std::fs::write(
+            &bin_tool,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--help\" ]; then echo '--permission-prompts --restricted --setting-sources'; exit 0; fi\n\
+             echo '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{}}]}}'\n\
+             echo '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"# Probe Workspace Sentinel Heading\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg_tool = write_test_config(dir.path(), &ws, &secrets_path, &bin_tool, &state_db);
+        let tool_rep = run_doctor_with_options(&cfg_tool, true).await;
+        assert!(!tool_rep.ok);
+        assert!(tool_rep.checks.iter().any(|c| {
+            c.name == "probe_instructions:default/mock_backend"
+                && c.status == CheckStatus::Fail
+                && c.detail.contains("tool call")
+        }));
     }
 }
