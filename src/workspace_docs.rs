@@ -213,13 +213,63 @@ pub fn render_managed_block(
     render_managed_block_for_version(cfg, profile_name, profile, env!("CARGO_PKG_VERSION"))
 }
 
-/// Render the version-tagged managed instruction block for an explicit `version` string.
+/// Which vendor CLI reads a managed doc: `GEMINI.md` is read by `agy`, `CLAUDE.md` by Claude
+/// Code; `Shared` when both names resolve to one file (e.g. symlinks to `AGENTS.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocAudience {
+    Gemini,
+    Claude,
+    Shared,
+}
+
+impl DocAudience {
+    pub fn for_file(filename: &str, shared: bool) -> Self {
+        if shared {
+            Self::Shared
+        } else if filename == "CLAUDE.md" {
+            Self::Claude
+        } else {
+            Self::Gemini
+        }
+    }
+}
+
+/// True when `GEMINI.md` and `CLAUDE.md` resolve to the same file in `ws`.
+fn workspace_docs_share_target(ws: &Path) -> bool {
+    match (
+        std::fs::canonicalize(ws.join("GEMINI.md")),
+        std::fs::canonicalize(ws.join("CLAUDE.md")),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Render the version-tagged managed instruction block for an explicit `version` string
+/// (audience-neutral; see [`render_managed_block_for_doc`]).
 pub fn render_managed_block_for_version(
     cfg: &ResolvedConfig,
     profile_name: &str,
     profile: &ProfileConfig,
     version: &str,
 ) -> String {
+    render_managed_block_for_doc(cfg, profile_name, profile, version, DocAudience::Shared)
+}
+
+/// Render the managed block for one doc audience (tool-specific hints such as agy's
+/// `BypassSandbox=true` only go to the CLI that has that tool).
+pub fn render_managed_block_for_doc(
+    cfg: &ResolvedConfig,
+    profile_name: &str,
+    profile: &ProfileConfig,
+    version: &str,
+    audience: DocAudience,
+) -> String {
+    let browser_backend = crate::browser::default_browser_backend(&cfg.raw, profile_name);
+    let browser_backend_note = browser_backend
+        .as_deref()
+        .map(|b| format!(" (browser backend `{b}`)"))
+        .unwrap_or_default();
     let primary_backend = cfg.raw.backends.get(&profile.primary_backend);
     let effective_mode = profile.effective_permission_mode(primary_backend);
     let mode_label = match effective_mode {
@@ -306,12 +356,21 @@ pub fn render_managed_block_for_version(
                 "- **Orchestrator mode (main chat):** Stay fast and non-blocking. Only {mem_scope} and fast `tau` CLI commands are allowlisted here; direct shell/build/code edits are auto-denied."
             ));
             lines.push(format!(
-                "- **Delegate heavy work:** Use `tau delegate --profile {profile_name} --prompt '...'` (optional `--verify`, `--done-when`, `--max-nudges`, `--retry-of <job_id>`, `--cohort <id>`; workers run in `{worker_mode}` mode) instead of blocking in-process subagents. Manage jobs via `tau job list|steer|continue|cancel` (e.g. `tau job steer <id> --prompt '...'`, `tau job continue <id> --prompt '...'`) or `/jobs`."
+                "- **Delegate heavy work:** Use `tau delegate --profile {profile_name} --prompt '...'` (optional `--verify`, `--done-when`, `--max-nudges`, `--retry-of <job_id>`, `--cohort <id>`; workers run in `{worker_mode}` mode) instead of blocking in-process subagents. Manage jobs via `tau job list|show|steer|continue|cancel` (e.g. `tau job steer <id> --prompt '...'`, `tau job continue <id> --prompt '...'`) or `/jobs`."
             ));
             lines.push(format!(
-                "- **Persistence & auto-recovery:** When a delegated job fails, times out, returns empty, hits a loop, or stalls on a soft obstacle, do NOT ask the user whether to retry — diagnose from the excerpt/logs and immediately re-delegate with a distinct approach, tighter scope, `--verify`, or alternate `--backend` (only if not user-pinned) using `--retry-of <job_id>` (up to {max_orch_retries} retries). If a worker reports a CAPTCHA/anti-bot/browser gate or `[ESCALATE_BROWSER: ...]`, immediately re-delegate via `tau browser --profile {profile_name} --task '...' --retry-of <job_id>` (Sonnet + CDP browser) instead of stopping or asking the user. {CHANGE_BOUNDARY_HARD_STOPS}"
+                "- **Persistence & auto-recovery:** When a delegated job fails, times out, returns empty, hits a loop, or stalls on a soft obstacle, do NOT ask the user whether to retry — diagnose from the excerpt/logs and immediately re-delegate with a distinct approach, tighter scope, `--verify`, or alternate `--backend` (only if not user-pinned) using `--retry-of <job_id>` (up to {max_orch_retries} retries). Workers run `tau browser` themselves when they hit a CAPTCHA/anti-bot/login/browser gate; only if a worker still returns `[ESCALATE_BROWSER: ...]`, re-delegate via `tau browser --profile {profile_name} --task '...' --retry-of <job_id>`{browser_backend_note} instead of stopping or asking the user. {CHANGE_BOUNDARY_HARD_STOPS}"
             ));
-            let sandbox_note = if is_agy_primary {
+            let any_agy_backend = std::iter::once(profile.primary_backend.as_str())
+                .chain(profile.fallback_backends.iter().map(String::as_str))
+                .filter_map(|b| cfg.raw.backends.get(b))
+                .any(|b| b.is_agy_backend());
+            let show_sandbox_note = match audience {
+                DocAudience::Claude => false,
+                DocAudience::Gemini => any_agy_backend,
+                DocAudience::Shared => is_agy_primary,
+            };
+            let sandbox_note = if show_sandbox_note {
                 " If a terminal sandbox blocks `~/.config/tau` or localhost HTTP, run allowlisted `tau` commands with `BypassSandbox=true` (auto-approved in orchestrator mode)."
             } else {
                 ""
@@ -332,7 +391,7 @@ pub fn render_managed_block_for_version(
         Some(AgyPermissionMode::Trusted) => {
             let max_orch_retries = profile.persistence.effective_max_orchestrator_retries();
             lines.push(format!(
-                "- **Trusted mode:** Full execution permissions enabled for this profile. Offload long-running work with `tau delegate --profile {profile_name} --prompt \"...\"` and manage jobs via `tau job list|steer|continue|cancel` (e.g. `tau job steer <id> --prompt \"...\"`, `tau job continue <id> --prompt \"...\"`)."
+                "- **Trusted mode:** Full execution permissions enabled for this profile. Offload long-running work with `tau delegate --profile {profile_name} --prompt \"...\"` and manage jobs via `tau job list|show|steer|continue|cancel` (e.g. `tau job steer <id> --prompt \"...\"`, `tau job continue <id> --prompt \"...\"`)."
             ));
             lines.push(format!(
                 "- **Persistence:** Persist through soft obstacles with a distinct approach and objective verification before reporting done; if a delegated job fails, times out, returns empty, or stalls, immediately re-delegate with `--retry-of <job_id>` (up to {max_orch_retries} retries; alternate `--backend` only if not user-pinned) instead of asking whether to retry. {CHANGE_BOUNDARY_HARD_STOPS}"
@@ -341,7 +400,7 @@ pub fn render_managed_block_for_version(
         Some(AgyPermissionMode::Managed) | None => {
             let max_orch_retries = profile.persistence.effective_max_orchestrator_retries();
             lines.push(format!(
-                "- **Managed mode:** Sandboxed execution with approval prompts for non-allowlisted actions. Offload multi-step work via `tau delegate --profile {profile_name} --prompt \"...\"` and manage jobs via `tau job list|steer|continue|cancel` (e.g. `tau job steer <id> --prompt \"...\"`, `tau job continue <id> --prompt \"...\"`)."
+                "- **Managed mode:** Sandboxed execution with approval prompts for non-allowlisted actions. Offload multi-step work via `tau delegate --profile {profile_name} --prompt \"...\"` and manage jobs via `tau job list|show|steer|continue|cancel` (e.g. `tau job steer <id> --prompt \"...\"`, `tau job continue <id> --prompt \"...\"`)."
             ));
             lines.push(format!(
                 "- **Persistence:** Persist through soft obstacles with a distinct approach and objective verification before reporting done; if a delegated job fails, times out, returns empty, or stalls, immediately re-delegate with `--retry-of <job_id>` (up to {max_orch_retries} retries; alternate `--backend` only if not user-pinned) instead of asking whether to retry. {CHANGE_BOUNDARY_HARD_STOPS}"
@@ -405,13 +464,13 @@ pub fn render_managed_block_for_version(
     let browser_sites = crate::browser::configured_browser_sites(&cfg.raw);
     if has_browser_cdp || !browser_sites.is_empty() {
         let mode_note = if has_browser_cdp {
-            "CDP browser automation enabled"
+            format!("CDP browser automation enabled{browser_backend_note}")
         } else {
-            "Browser automation configured"
+            format!("Browser automation configured{browser_backend_note}")
         };
         if browser_sites.is_empty() {
             lines.push(format!(
-                "- **Browser:** {mode_note}. Keep routine web searches/reading on `tau delegate`; route interactive browser and checkout flows to `tau browser --profile {profile_name} --task '...'` (or `/browser`)."
+                "- **Browser:** {mode_note}. Keep routine web searches/reading on `tau delegate` (workers handle their own browser gates via `tau browser`); route interactive browser and checkout flows to `tau browser --profile {profile_name} --task '...'` (or `/browser`)."
             ));
         } else {
             const MAX_RENDERED_SITES: usize = 10;
@@ -436,7 +495,7 @@ pub fn render_managed_block_for_version(
                 String::new()
             };
             lines.push(format!(
-                "- **Browser:** {mode_note}. Keep routine web searches/reading on `tau delegate`; route checkout flows and configured sites ({}{suffix}) to `tau browser --profile {profile_name} --task '...'` (or `/browser`).",
+                "- **Browser:** {mode_note}. Keep routine web searches/reading on `tau delegate` (workers handle their own browser gates via `tau browser`); route checkout flows and configured sites ({}{suffix}) to `tau browser --profile {profile_name} --task '...'` (or `/browser`).",
                 shown.join(", ")
             ));
         }
@@ -670,11 +729,18 @@ pub fn sync_profile_workspace_docs(
         }];
     }
 
-    let rendered = render_managed_block_for_version(cfg, profile_name, profile, version);
+    let shared = workspace_docs_share_target(&ws);
     let mut seen_targets: HashSet<PathBuf> = HashSet::new();
     let mut entries = Vec::with_capacity(WORKSPACE_DOC_FILENAMES.len());
 
     for filename in WORKSPACE_DOC_FILENAMES {
+        let rendered = render_managed_block_for_doc(
+            cfg,
+            profile_name,
+            profile,
+            version,
+            DocAudience::for_file(filename, shared),
+        );
         let entry_path = ws.join(filename);
         let sym_meta = std::fs::symlink_metadata(&entry_path);
 
@@ -937,10 +1003,17 @@ pub fn audit_workspace_docs_for_version(
             continue;
         }
 
-        let rendered = render_managed_block_for_version(cfg, profile_name, profile, version);
+        let shared = workspace_docs_share_target(&ws);
         let mut seen_targets: HashSet<PathBuf> = HashSet::new();
 
         for filename in WORKSPACE_DOC_FILENAMES {
+            let rendered = render_managed_block_for_doc(
+                cfg,
+                profile_name,
+                profile,
+                version,
+                DocAudience::for_file(filename, shared),
+            );
             let entry_path = ws.join(filename);
             let Ok(meta) = std::fs::symlink_metadata(&entry_path) else {
                 results.push(WorkspaceDocAudit {
@@ -1365,7 +1438,7 @@ mode = "locked"
         assert!(locked_block.contains("**Persistence:**"));
 
         // Verify alignment with AGENTS.md Change Boundary, user-pinned backend guard, and real `tau job` subcommands
-        assert!(orch_block.contains("tau job list|steer|continue|cancel"));
+        assert!(orch_block.contains("tau job list|show|steer|continue|cancel"));
         assert!(orch_block.contains("tau job continue <id>"));
         assert!(orch_block.contains("`intent`, `schedule`"));
         assert!(orch_block.contains("`report`"));
@@ -1374,9 +1447,9 @@ mode = "locked"
         assert!(orch_block.contains("--kind photo|document|video"));
         assert!(!orch_block.contains("tau job list|status|logs"));
         assert!(orch_block.contains("alternate `--backend` (only if not user-pinned)"));
-        assert!(trusted_block.contains("tau job list|steer|continue|cancel"));
+        assert!(trusted_block.contains("tau job list|show|steer|continue|cancel"));
         assert!(trusted_block.contains("only if not user-pinned"));
-        assert!(managed_block.contains("tau job list|steer|continue|cancel"));
+        assert!(managed_block.contains("tau job list|show|steer|continue|cancel"));
         assert!(managed_block.contains("only if not user-pinned"));
 
         for (label, block) in [

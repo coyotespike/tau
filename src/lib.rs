@@ -20,6 +20,7 @@ pub mod report;
 pub mod retry;
 pub mod schedules;
 pub mod self_review;
+pub mod selfcheck;
 pub mod session;
 pub mod skills_audit;
 pub mod browser;

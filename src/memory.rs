@@ -1214,8 +1214,9 @@ pub fn inspect_workspace_budgets(workspace: &Path) -> Vec<WorkspaceFileBudget> {
         let bytes = text.len();
         let words = text.split_whitespace().count();
         let warning = match name {
-            "MEMORY.md" if bytes > MEMORY_MD_WARN_BYTES => Some(format!(
-                "MEMORY.md is {bytes} bytes (> {MEMORY_MD_WARN_BYTES} byte budget)"
+            // At budget (>= 95%, rendered as `4.0/4.0 KiB`) already leaves no room for new facts.
+            "MEMORY.md" if bytes * 100 >= MEMORY_MD_WARN_BYTES * 95 => Some(format!(
+                "MEMORY.md is {bytes} bytes (at/over {MEMORY_MD_WARN_BYTES} byte budget; compact it: merge or supersede one-liners in place and move detail into memory/YYYY-MM-DD.md)"
             )),
             "STATE.md" if words > STATE_MD_WARN_WORDS => Some(format!(
                 "STATE.md is {words} words (> {STATE_MD_WARN_WORDS} word budget)"

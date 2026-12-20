@@ -1507,6 +1507,27 @@ impl Db {
         .await
     }
 
+    /// List direct child jobs linked to `parent_job_id` (retries and worker-spawned sub-jobs).
+    pub async fn list_background_jobs_by_parent(
+        &self,
+        parent_job_id: String,
+    ) -> Result<Vec<BackgroundJobRow>> {
+        self.exec(move |conn| {
+            let sql = format!(
+                "SELECT {BACKGROUND_JOB_SELECT_COLS}
+                 FROM background_jobs
+                 WHERE parent_job_id = ?1
+                 ORDER BY created_at ASC, job_id ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(params![parent_job_id], map_background_job_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
     pub async fn list_active_peer_jobs(&self) -> Result<Vec<BackgroundJobRow>> {
         self.exec(move |conn| {
             let sql = format!(

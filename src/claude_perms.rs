@@ -88,6 +88,19 @@ pub struct ManagedClaudePlan {
     /// injected via `--append-system-prompt-file` so `--setting-sources ""` still delivers
     /// workspace instructions without leaking personal `.claude/settings.json` hooks/rules.
     pub instruction_doc_path: Option<PathBuf>,
+    /// Claude Code built-in auto-memory directory redirected into the workspace (`Orchestrator`
+    /// with memory writes). The default `~/.claude/projects/<slug>/memory/` sits under the denied
+    /// `~/.claude/**` tree, so the model could never read or write it.
+    pub auto_memory_dir: Option<PathBuf>,
+}
+
+/// Workspace-relative Claude Code auto-memory directory used in `Orchestrator` mode (a subfolder
+/// so Claude's own `MEMORY.md` index never mixes with tau's daily `memory/YYYY-MM-DD.md` logs).
+pub const CLAUDE_AUTO_MEMORY_SUBDIR: &str = "memory/claude-auto";
+
+/// Resolve the redirected Claude Code auto-memory directory for a workspace.
+pub fn claude_auto_memory_dir(workspace: &Path) -> PathBuf {
+    workspace.join(CLAUDE_AUTO_MEMORY_SUBDIR)
 }
 
 impl ManagedClaudePlan {
@@ -95,6 +108,11 @@ impl ManagedClaudePlan {
     /// returning the `--settings` argument value (file path when persisted, or inline JSON
     /// fallback if `settings_path` is `None`).
     pub fn sync_settings_file(&self) -> Result<String> {
+        if let Some(ref dir) = self.auto_memory_dir {
+            std::fs::create_dir_all(dir).with_context(|| {
+                format!("failed to create Claude auto-memory dir {}", dir.display())
+            })?;
+        }
         let Some(ref path) = self.settings_path else {
             return Ok(self.settings_json.clone());
         };
@@ -821,7 +839,23 @@ fn build_claude_plan_from_sources(
         allow_rules.retain(|r| !deny_set.contains(r.as_str()));
     }
 
-    let settings_json = render_claude_settings_json(&allow_rules, &deny_rules)?;
+    // Claude Code built-in auto-memory defaults to `~/.claude/projects/<slug>/memory/`, which the
+    // sensitive `~/.claude/**` deny blocks in Orchestrator/Locked. Redirect it into the workspace
+    // memory tree for Orchestrator (covered by the workspace Read and `<ws>/memory/**` Edit/Write
+    // allows) and disable it wherever the model cannot write memory at all.
+    let auto_memory = match mode {
+        AgyPermissionMode::Orchestrator if allow_memory_writes => {
+            AutoMemorySetting::Directory(claude_auto_memory_dir(&workspace))
+        }
+        AgyPermissionMode::Orchestrator | AgyPermissionMode::Locked => AutoMemorySetting::Disabled,
+        AgyPermissionMode::Managed | AgyPermissionMode::Trusted => AutoMemorySetting::Default,
+    };
+    let auto_memory_dir = match auto_memory {
+        AutoMemorySetting::Directory(ref dir) => Some(dir.clone()),
+        _ => None,
+    };
+
+    let settings_json = render_claude_settings_json(&allow_rules, &deny_rules, &auto_memory)?;
 
     // Content-addressed filename eliminates TOCTOU overwrites across colliding sanitized profile
     // names (`a.b` vs `a_b`) and concurrent chats in different workspaces.
@@ -889,12 +923,39 @@ fn build_claude_plan_from_sources(
         ),
         restricted: mode == AgyPermissionMode::Locked,
         instruction_doc_path,
+        auto_memory_dir,
     })
 }
 
-fn render_claude_settings_json(allow_rules: &[String], deny_rules: &[String]) -> Result<String> {
+/// Claude Code built-in auto-memory setting emitted into the managed settings JSON.
+enum AutoMemorySetting {
+    /// Leave Claude Code's default (Trusted/Managed: `~/.claude/**` is not denied).
+    Default,
+    /// `"autoMemoryEnabled": false` (Locked, or Orchestrator with memory writes disabled).
+    Disabled,
+    /// `"autoMemoryDirectory": "<ws>/memory/claude-auto"` (Orchestrator).
+    Directory(PathBuf),
+}
+
+fn render_claude_settings_json(
+    allow_rules: &[String],
+    deny_rules: &[String],
+    auto_memory: &AutoMemorySetting,
+) -> Result<String> {
     let mut root = Map::new();
     root.insert("disableAllHooks".to_string(), Value::Bool(true));
+    match auto_memory {
+        AutoMemorySetting::Default => {}
+        AutoMemorySetting::Disabled => {
+            root.insert("autoMemoryEnabled".to_string(), Value::Bool(false));
+        }
+        AutoMemorySetting::Directory(dir) => {
+            root.insert(
+                "autoMemoryDirectory".to_string(),
+                Value::String(dir.display().to_string()),
+            );
+        }
+    }
 
     if !allow_rules.is_empty() || !deny_rules.is_empty() {
         let mut perms = Map::new();
@@ -1269,6 +1330,132 @@ fn write_atomic_settings_file(path: &Path, content: &str) -> Result<()> {
             .with_context(|| format!("failed to atomically replace {}", path.display()));
     }
     Ok(())
+}
+
+/// Outcome of simulating a Claude Code file-tool call against a plan's permission rules
+/// (`dontAsk`: anything not explicitly allowed is denied; deny always beats allow).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaudeRuleVerdict {
+    Allowed,
+    /// Matched an explicit `permissions.deny` rule.
+    Denied,
+    /// No allow rule matched (auto-denied under `dontAsk`).
+    NotAllowed,
+}
+
+impl ManagedClaudePlan {
+    /// Simulate a Claude file tool (`Read`, `Edit`, `Write`, `Glob`, `Grep`) on an absolute path
+    /// against this plan's generated rules. `Trusted` (`bypassPermissions`) only honours denies.
+    pub fn simulate_file_tool(&self, tool: &str, path: &Path) -> ClaudeRuleVerdict {
+        let matches_any = |rules: &[String]| {
+            rules.iter().any(|r| {
+                r == tool || claude_file_rule_matches(r, tool, path) || r == &format!("{tool}(*)")
+            })
+        };
+        if matches_any(&self.deny_rules) {
+            return ClaudeRuleVerdict::Denied;
+        }
+        if self.mode == AgyPermissionMode::Trusted || matches_any(&self.allow_rules) {
+            ClaudeRuleVerdict::Allowed
+        } else {
+            ClaudeRuleVerdict::NotAllowed
+        }
+    }
+
+    /// Memory files the model is told it may write (tau's `MEMORY.md` / `STATE.md` / daily log)
+    /// plus the Claude Code built-in auto-memory index this plan points the CLI at.
+    pub fn memory_write_targets(&self) -> Vec<PathBuf> {
+        let ws = &self.workspace;
+        let mut out = vec![
+            ws.join("MEMORY.md"),
+            ws.join("STATE.md"),
+            ws.join("memory").join("2000-01-01.md"),
+        ];
+        if let Some(dir) = self.effective_auto_memory_dir() {
+            out.push(dir.join("MEMORY.md"));
+        }
+        out
+    }
+
+    /// Directory Claude Code built-in auto-memory will write to under this plan (`None` when
+    /// disabled via `"autoMemoryEnabled": false`).
+    pub fn effective_auto_memory_dir(&self) -> Option<PathBuf> {
+        if let Some(ref dir) = self.auto_memory_dir {
+            return Some(dir.clone());
+        }
+        if self.settings_json.contains("\"autoMemoryEnabled\": false") {
+            return None;
+        }
+        let home = resolve_process_home()?;
+        Some(
+            home.join(".claude")
+                .join("projects")
+                .join(claude_project_slug(&self.workspace))
+                .join("memory"),
+        )
+    }
+}
+
+/// Claude Code's per-project directory slug (every non-alphanumeric character becomes `-`).
+pub fn claude_project_slug(workspace: &Path) -> String {
+    workspace
+        .display()
+        .to_string()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+fn claude_file_rule_matches(rule: &str, tool: &str, path: &Path) -> bool {
+    let Some(inner) = rule
+        .strip_prefix(tool)
+        .and_then(|r| r.strip_prefix('('))
+        .and_then(|r| r.strip_suffix(')'))
+    else {
+        return false;
+    };
+    // `//abs/path` means absolute; anything else is not an absolute file rule.
+    let Some(abs) = inner.strip_prefix('/').filter(|p| p.starts_with('/')) else {
+        return false;
+    };
+    let target = path.display().to_string();
+    glob_match(abs.as_bytes(), target.as_bytes())
+}
+
+/// Minimal Claude permission glob: `**` spans `/`, `*` and `?` stay within one segment, and
+/// backslash escapes a literal metacharacter.
+fn glob_match(pat: &[u8], text: &[u8]) -> bool {
+    match pat.first() {
+        None => text.is_empty(),
+        Some(b'\\') if pat.len() > 1 => {
+            text.first() == Some(&pat[1]) && glob_match(&pat[2..], &text[1..])
+        }
+        // Trailing `/**` also matches the directory itself.
+        Some(b'/') if &pat[1..] == b"**" => text.is_empty() || text[0] == b'/',
+        Some(b'*') if pat.get(1) == Some(&b'*') => {
+            let rest = &pat[2..];
+            if rest.is_empty() {
+                return true;
+            }
+            (0..=text.len()).any(|k| glob_match(rest, &text[k..]))
+        }
+        Some(b'*') => {
+            let rest = &pat[1..];
+            for k in 0..=text.len() {
+                if glob_match(rest, &text[k..]) {
+                    return true;
+                }
+                if text.get(k) == Some(&b'/') {
+                    break;
+                }
+            }
+            false
+        }
+        Some(b'?') => {
+            matches!(text.first(), Some(c) if *c != b'/') && glob_match(&pat[1..], &text[1..])
+        }
+        Some(c) => text.first() == Some(c) && glob_match(&pat[1..], &text[1..]),
+    }
 }
 
 #[cfg(test)]
@@ -2126,5 +2313,167 @@ mode = "locked"
         assert!(!no_doc_flags
             .iter()
             .any(|f| f == "--append-system-prompt-file"));
+    }
+
+    fn claude_plan_for_mode(
+        tmp: &TempDir,
+        mode: &str,
+        extra_perms: &str,
+    ) -> (ManagedClaudePlan, PathBuf) {
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg = parse_resolved(&format!(
+            r#"
+[hub]
+name = "test-hub"
+state_db = "{}"
+[security]
+allowed_telegram_user_ids = [12345]
+
+[backends.claude_pro]
+kind = "headless_cli"
+protocol = "claude_stream_json"
+command = "/usr/local/bin/claude"
+args = ["-p", "--output-format", "stream-json", "--verbose"]
+
+[profiles.main]
+enabled = true
+workspace = "{}"
+primary_backend = "claude_pro"
+[profiles.main.permissions]
+mode = "{mode}"
+{extra_perms}
+[profiles.main.telegram]
+token_env = "TG_TOKEN"
+"#,
+            tmp.path().join("state/tau.sqlite").display(),
+            ws.display(),
+        ));
+        let plan = resolve_claude_managed_plan(
+            &cfg,
+            "main",
+            &cfg.raw.profiles["main"],
+            "claude_pro",
+            &cfg.raw.backends["claude_pro"],
+            None,
+            Some(&tmp.path().join("bin/tau")),
+        )
+        .unwrap()
+        .expect("claude plan");
+        (plan, ws)
+    }
+
+    #[test]
+    fn orchestrator_redirects_auto_memory_into_writable_workspace_dir() {
+        let tmp = TempDir::new().unwrap();
+        let (plan, ws) = claude_plan_for_mode(&tmp, "orchestrator", "");
+        let expected = ws.join(CLAUDE_AUTO_MEMORY_SUBDIR);
+        assert_eq!(plan.auto_memory_dir.as_deref(), Some(expected.as_path()));
+
+        let parsed: Value = serde_json::from_str(&plan.settings_json).unwrap();
+        assert_eq!(
+            parsed["autoMemoryDirectory"],
+            Value::String(expected.display().to_string())
+        );
+        assert!(parsed.get("autoMemoryEnabled").is_none());
+
+        // The `~/.claude/**` deny is kept.
+        let home = resolve_process_home().expect("test HOME");
+        let claude_pat = claude_abs_path_pattern(&home.join(".claude"));
+        assert!(plan.deny_rules.contains(&format!("Write({claude_pat}/**)")));
+
+        plan.sync_settings_file().unwrap();
+        assert!(expected.is_dir(), "sync must create the auto-memory dir");
+
+        for target in plan.memory_write_targets() {
+            for tool in ["Read", "Edit", "Write"] {
+                assert_eq!(
+                    plan.simulate_file_tool(tool, &target),
+                    ClaudeRuleVerdict::Allowed,
+                    "{tool} on {} must be allowed",
+                    target.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn auto_memory_dir_is_never_under_a_denied_path() {
+        for (mode, extra) in [
+            ("orchestrator", ""),
+            ("orchestrator", "allow_memory_writes = false"),
+            ("locked", ""),
+            ("managed", ""),
+            ("trusted", ""),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let (plan, _ws) = claude_plan_for_mode(&tmp, mode, extra);
+            let Some(dir) = plan.effective_auto_memory_dir() else {
+                assert!(
+                    plan.settings_json.contains("\"autoMemoryEnabled\": false"),
+                    "{mode}: auto-memory off must be explicit"
+                );
+                continue;
+            };
+            for tool in ["Read", "Edit", "Write"] {
+                assert_ne!(
+                    plan.simulate_file_tool(tool, &dir.join("MEMORY.md")),
+                    ClaudeRuleVerdict::Denied,
+                    "{mode} {extra}: {tool} on auto-memory dir {} is denied",
+                    dir.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn locked_and_memoryless_orchestrator_disable_auto_memory() {
+        for (mode, extra) in [
+            ("locked", ""),
+            ("orchestrator", "allow_memory_writes = false"),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let (plan, _ws) = claude_plan_for_mode(&tmp, mode, extra);
+            let parsed: Value = serde_json::from_str(&plan.settings_json).unwrap();
+            assert_eq!(parsed["autoMemoryEnabled"], Value::Bool(false), "{mode}");
+            assert!(parsed.get("autoMemoryDirectory").is_none(), "{mode}");
+            assert!(plan.auto_memory_dir.is_none());
+            assert!(plan.effective_auto_memory_dir().is_none());
+        }
+    }
+
+    #[test]
+    fn simulator_flags_default_auto_memory_path_under_claude_home_deny() {
+        // Regression guard for the original bug: without the redirect, the default
+        // `~/.claude/projects/<slug>/memory/` is denied by the sensitive-home rules.
+        let tmp = TempDir::new().unwrap();
+        let (mut plan, ws) = claude_plan_for_mode(&tmp, "orchestrator", "");
+        plan.auto_memory_dir = None;
+        plan.settings_json = "{}".to_string();
+        let home = resolve_process_home().expect("test HOME");
+        let default_dir = plan.effective_auto_memory_dir().unwrap();
+        assert!(default_dir.starts_with(home.join(".claude")));
+        assert!(default_dir.ends_with(Path::new(&claude_project_slug(&ws)).join("memory")));
+        assert_eq!(
+            plan.simulate_file_tool("Write", &default_dir.join("MEMORY.md")),
+            ClaudeRuleVerdict::Denied
+        );
+        // Outside the workspace and not denied => still not allowed under dontAsk.
+        assert_eq!(
+            plan.simulate_file_tool("Write", Path::new("/tmp/elsewhere.md")),
+            ClaudeRuleVerdict::NotAllowed
+        );
+    }
+
+    #[test]
+    fn glob_match_handles_double_star_single_star_and_escapes() {
+        assert!(glob_match(b"/a/b/**", b"/a/b"));
+        assert!(glob_match(b"/a/b/**", b"/a/b/c/d.md"));
+        assert!(!glob_match(b"/a/b/**", b"/a/bc"));
+        assert!(glob_match(b"/a/*.md", b"/a/x.md"));
+        assert!(!glob_match(b"/a/*.md", b"/a/x/y.md"));
+        assert!(glob_match(br"/a/\(x\)", b"/a/(x)"));
+        assert!(!glob_match(br"/a/\*", b"/a/b"));
+        assert_eq!(claude_project_slug(Path::new("/u/x/ws.a")), "-u-x-ws-a");
     }
 }

@@ -752,7 +752,7 @@ fn fresh_session_job_context_returns_none_when_empty_and_formats_compact_lines()
     assert!(rendered.contains("job-active1 | running (14s)"));
     assert!(rendered.contains("job-fail001 | failed (3m ago, 1m, undelivered)"));
     assert!(rendered.contains("-> (no text response)"));
-    assert!(rendered.ends_with("Inspect full output via `tau job status <id>` or `.tau-jobs/<id>.md`.]"));
+    assert!(rendered.ends_with("Inspect full output via `tau job show <id>` or `.tau-jobs/<id>.md`.]"));
 }
 
 #[test]

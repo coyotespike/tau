@@ -1009,6 +1009,20 @@ fn parse_headless_event(
                     observed_session_id,
                     sink,
                 );
+                if let Some(denials) = val.get("permission_denials").and_then(|d| d.as_array()) {
+                    for d in denials {
+                        let tool_name = d
+                            .get("tool_name")
+                            .and_then(|n| n.as_str())
+                            .unwrap_or("tool")
+                            .to_string();
+                        let raw_input = d.get("tool_input").cloned().unwrap_or(Value::Null);
+                        let _ = sink.control_tx.send(ControlEvent::ToolDenied {
+                            tool_name,
+                            raw_input,
+                        });
+                    }
+                }
                 let is_error = val.get("is_error").and_then(|b| b.as_bool()).unwrap_or(false);
                 if let Some(res_text) = val.get("result").and_then(|r| r.as_str()) {
                     if is_error
@@ -1170,6 +1184,7 @@ mod tests {
             ),
             restricted: mode == AgyPermissionMode::Locked,
             instruction_doc_path: None,
+            auto_memory_dir: None,
         }
     }
 

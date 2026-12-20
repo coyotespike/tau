@@ -119,16 +119,73 @@ pub struct SyncedAgyProfile {
     pub settings_path: PathBuf,
 }
 
+/// Tool vocabulary of the vendor CLI driving an orchestrator session. Injected hints must name
+/// the tools the model actually has (`agy`: `run_command`/`read_file`; Claude Code:
+/// `Bash`/`Read`/`Edit`/`Write`), otherwise the model is steered at nonexistent tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrchestratorToolDialect {
+    Agy,
+    Claude,
+    Codex,
+}
+
+impl OrchestratorToolDialect {
+    pub fn for_backend(backend: &BackendConfig) -> Self {
+        if backend.is_claude_stream_json_backend() {
+            Self::Claude
+        } else if backend.kind == BackendKind::HeadlessCli
+            && backend.protocol.as_deref() == Some("codex_jsonl")
+        {
+            Self::Codex
+        } else {
+            Self::Agy
+        }
+    }
+
+    /// Name of the shell tool the model uses to run `tau` commands.
+    pub fn shell_tool(self) -> &'static str {
+        match self {
+            Self::Agy => "run_command",
+            Self::Claude => "Bash",
+            Self::Codex => "shell",
+        }
+    }
+
+    /// Name of the file read tool.
+    pub fn read_tool(self) -> &'static str {
+        match self {
+            Self::Agy => "read_file",
+            Self::Claude => "Read",
+            Self::Codex => "shell",
+        }
+    }
+}
+
 /// Factual runtime context note injected once when opening a fresh interactive session
 /// in `mode = "orchestrator"` so the agent immediately knows to delegate heavy work.
 pub fn format_orchestrator_session_note(
     profile_name: &str,
     worker_mode: Option<AgyPermissionMode>,
 ) -> String {
+    format_orchestrator_session_note_for(profile_name, worker_mode, OrchestratorToolDialect::Agy)
+}
+
+/// Backend-aware orchestrator runtime note (tool names, sandbox hint, and memory paths match
+/// what the vendor CLI actually exposes).
+pub fn format_orchestrator_session_note_for(
+    profile_name: &str,
+    worker_mode: Option<AgyPermissionMode>,
+    dialect: OrchestratorToolDialect,
+) -> String {
     let worker_desc = worker_mode.map(|m| m.as_str()).unwrap_or("trusted");
-    format!(
-        "[Runtime permissions: orchestrator mode — read-only workspace + memory writes + fast `tau` CLI commands only (use `BypassSandbox=true` for allowlisted `tau` CLI commands if the sandbox blocks `~/.config/tau` or localhost HTTP). Rules: (1) run strictly ONE allowlisted `tau` command per `run_command` call — no shell chaining, pipes, or redirection (`&&`, `;`, `|`, `>`, `<`); (2) `~/.config/tau` and files outside the workspace are forbidden to `read_file` (use `tau status`, `tau doctor`, `tau peer list`, `tau job list`, `tau job show <id>`, or delegate instead); (3) direct shell/code/file edits outside memory and `tau board approve` are auto-denied here — delegate heavy work with `tau delegate --profile {profile_name} --prompt '...'` (prefer single quotes so backticks, `<`/`>`, `;`, `|`, and `$(...)` stay literal; background workers run with `{worker_desc}` permissions) and manage/inspect delegated jobs with `tau job list`, `tau job show <id>`, `tau job steer <id> --prompt '...'`, `tau job continue <id> --prompt '...'`, or `tau job cancel <id>`. Auto-recovery: if a worker fails, times out, returns empty, or stalls on a soft obstacle, diagnose and immediately re-delegate with a distinct approach (`--retry-of <job_id>`, alternate `--backend` only if not user-pinned) without asking the user; if a worker hits a CAPTCHA/browser gate or `[ESCALATE_BROWSER: ...]`, immediately re-delegate via `tau browser --profile {profile_name} --task '...' --retry-of <job_id>`. Respect `AGENTS.md` Change Boundary hard stops (ask first before real spend/payment, data/history loss or irreversible actions, weakening security or self-escalation, public/external actions, interrupting active services, overriding deliberate restrictions, or genuinely ambiguous intent).]"
-    )
+    match dialect {
+        OrchestratorToolDialect::Agy | OrchestratorToolDialect::Codex => format!(
+            "[Runtime permissions: orchestrator mode — read-only workspace + memory writes + fast `tau` CLI commands only (use `BypassSandbox=true` for allowlisted `tau` CLI commands if the sandbox blocks `~/.config/tau` or localhost HTTP). Rules: (1) run strictly ONE allowlisted `tau` command per `run_command` call — no shell chaining, pipes, or redirection (`&&`, `;`, `|`, `>`, `<`); (2) `~/.config/tau` and files outside the workspace are forbidden to `read_file` (use `tau status`, `tau doctor`, `tau peer list`, `tau job list`, `tau job show <id>`, or delegate instead); (3) direct shell/code/file edits outside memory and `tau board approve` are auto-denied here — delegate heavy work with `tau delegate --profile {profile_name} --prompt '...'` (prefer single quotes so backticks, `<`/`>`, `;`, `|`, and `$(...)` stay literal; background workers run with `{worker_desc}` permissions) and manage/inspect delegated jobs with `tau job list`, `tau job show <id>`, `tau job steer <id> --prompt '...'`, `tau job continue <id> --prompt '...'`, or `tau job cancel <id>`. Auto-recovery: if a worker fails, times out, returns empty, or stalls on a soft obstacle, diagnose and immediately re-delegate with a distinct approach (`--retry-of <job_id>`, alternate `--backend` only if not user-pinned) without asking the user; if a worker hits a CAPTCHA/browser gate or `[ESCALATE_BROWSER: ...]`, immediately re-delegate via `tau browser --profile {profile_name} --task '...' --retry-of <job_id>`. Respect `AGENTS.md` Change Boundary hard stops (ask first before real spend/payment, data/history loss or irreversible actions, weakening security or self-escalation, public/external actions, interrupting active services, overriding deliberate restrictions, or genuinely ambiguous intent).]"
+        ),
+        OrchestratorToolDialect::Claude => format!(
+            "[Runtime permissions: orchestrator mode — read-only workspace + memory writes + fast `tau` CLI commands only. Rules: (1) run strictly ONE allowlisted `tau` command per `Bash` call — no shell chaining, pipes, or redirection (`&&`, `;`, `|`, `>`, `<`); (2) `Read`/`Glob`/`Grep` are confined to the workspace — `~/.claude`, `~/.config/tau`, and other paths outside it are denied (use `tau status`, `tau doctor`, `tau peer list`, `tau job list`, `tau job show <id>`, or delegate instead); (3) `Edit`/`Write` work only on `MEMORY.md`, `STATE.md`, and `memory/**` (Claude Code auto-memory is redirected to `memory/claude-auto/`); other shell/code/file edits and `tau board approve` are auto-denied here — delegate heavy work with `tau delegate --profile {profile_name} --prompt '...'` (prefer single quotes so backticks, `<`/`>`, `;`, `|`, and `$(...)` stay literal; background workers run with `{worker_desc}` permissions) and manage/inspect delegated jobs with `tau job list`, `tau job show <id>`, `tau job steer <id> --prompt '...'`, `tau job continue <id> --prompt '...'`, or `tau job cancel <id>`. Auto-recovery: if a worker fails, times out, returns empty, or stalls on a soft obstacle, diagnose and immediately re-delegate with a distinct approach (`--retry-of <job_id>`, alternate `--backend` only if not user-pinned) without asking the user; if a worker hits a CAPTCHA/browser gate or `[ESCALATE_BROWSER: ...]`, immediately re-delegate via `tau browser --profile {profile_name} --task '...' --retry-of <job_id>`. Respect `AGENTS.md` Change Boundary hard stops (ask first before real spend/payment, data/history loss or irreversible actions, weakening security or self-escalation, public/external actions, interrupting active services, overriding deliberate restrictions, or genuinely ambiguous intent).]"
+        ),
+    }
 }
 
 /// Diagnostic hint logged whenever an interactive `mode = "orchestrator"` session attempts

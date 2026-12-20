@@ -146,6 +146,9 @@ pub struct DelegateRequest {
     pub max_nudges: Option<u8>,
     /// Optional parent `job_id` when re-delegating a previous attempt (`--retry-of <job_id>`).
     pub retry_of: Option<String>,
+    /// `TAU_JOB_ID` of the background worker that submitted this job from inside its own run
+    /// (worker-spawned `tau browser` escalation); `None` for orchestrator/human submissions.
+    pub caller_job_id: Option<String>,
     /// Optional cohort identifier grouping parallel jobs into a single combined orchestrator wake-up.
     pub cohort_id: Option<String>,
     /// Optional Kanban board card ID linked to this job (receives `--verify` proofs in `task_proofs`).
@@ -174,6 +177,7 @@ impl Default for DelegateRequest {
             done_when: None,
             max_nudges: None,
             retry_of: None,
+            caller_job_id: None,
             cohort_id: None,
             card_id: None,
             resume_vendor_session_id: None,
@@ -429,6 +433,50 @@ pub struct ParsedJobResultFile {
     pub finished_at: i64,
 }
 
+/// Maximum `tau browser` sub-jobs one background worker may spawn for itself.
+pub const MAX_WORKER_BROWSER_ESCALATIONS: usize = 2;
+
+/// Guard worker-spawned `tau browser` jobs: depth 1 (a `tau browser` job can never spawn another
+/// `tau browser` job) and at most `MAX_WORKER_BROWSER_ESCALATIONS` per calling worker job.
+pub fn check_browser_escalation_guard(
+    is_browser_job: bool,
+    caller: Option<&BackgroundJobRow>,
+    caller_browser_children: usize,
+) -> std::result::Result<(), String> {
+    let Some(caller) = caller else {
+        return Ok(());
+    };
+    if !is_browser_job {
+        return Ok(());
+    }
+    let caller_is_browser = caller
+        .prompt_full
+        .as_deref()
+        .map(is_browser_job_prompt)
+        .unwrap_or(false);
+    if caller_is_browser {
+        return Err(format!(
+            "recursive browser escalation refused: {} is already a `tau browser` job (max depth 1); report the blocker with [ESCALATE_BROWSER: ...] instead",
+            caller.job_id
+        ));
+    }
+    if caller_browser_children >= MAX_WORKER_BROWSER_ESCALATIONS {
+        return Err(format!(
+            "browser escalation cap reached: {} already spawned {caller_browser_children} `tau browser` job(s) (max {MAX_WORKER_BROWSER_ESCALATIONS}); stop with [ESCALATE_BROWSER: ...]",
+            caller.job_id
+        ));
+    }
+    Ok(())
+}
+
+/// Profile context for the worker preamble's self-service `tau browser` escalation rule.
+#[derive(Debug, Clone, Copy)]
+pub struct WorkerBrowserHint<'a> {
+    pub profile_name: &'a str,
+    /// Configured browser backend (`browser_backend` / `default_browser_backend`), if any.
+    pub browser_backend: Option<&'a str>,
+}
+
 /// Marker prefix identifying tau's standing worker execution preamble (G1-compliant user-turn text).
 pub const WORKER_PREAMBLE_MARKER: &str = "[Worker execution guidelines:";
 
@@ -461,6 +509,19 @@ pub fn build_worker_prompt(
     done_when: Option<&str>,
     verify_cmd: Option<&str>,
 ) -> String {
+    build_worker_prompt_with_browser(raw_prompt, cfg, done_when, verify_cmd, None)
+}
+
+/// [`build_worker_prompt`] plus the self-service browser escalation rule: workers do their own
+/// search/web reading and, on a CAPTCHA/anti-bot/login wall/browser gate, run `tau browser`
+/// themselves (linked to their own job via `TAU_JOB_ID`), wait, and continue.
+pub fn build_worker_prompt_with_browser(
+    raw_prompt: &str,
+    cfg: &ProfilePersistenceConfig,
+    done_when: Option<&str>,
+    verify_cmd: Option<&str>,
+    browser: Option<WorkerBrowserHint<'_>>,
+) -> String {
     let trimmed = raw_prompt.trim();
     let already_framed = trimmed.starts_with(BROWSER_PREAMBLE)
         || trimmed.contains(WORKER_PREAMBLE_MARKER);
@@ -483,6 +544,16 @@ pub fn build_worker_prompt(
              [ESCALATE_BROWSER: reason] (CAPTCHA, anti-bot check, or browser gate needing tau browser), or \
              [EXHAUSTED: summary of distinct approaches tried and blockers].]"
         ));
+        if let Some(hint) = browser {
+            let profile = hint.profile_name;
+            let backend_note = hint
+                .browser_backend
+                .map(|b| format!(" (browser backend `{b}`)"))
+                .unwrap_or_default();
+            sections.push(format!(
+                "[Browser gates: do your own web search and page reading. If you hit a CAPTCHA, anti-bot challenge, login wall, or other browser gate, run `tau browser --profile {profile} --task '...' --retry-of $TAU_JOB_ID --wait --notify false` yourself{backend_note}, wait for its result, and continue your task with it. Use the ESCALATE_BROWSER stop tag only if that command is unavailable, refused, or fails (max {MAX_WORKER_BROWSER_ESCALATIONS} browser sub-jobs per job; a `tau browser` job never spawns another).]"
+            ));
+        }
     }
 
     if let Some(dw) = done_when.map(str::trim).filter(|s| !s.is_empty()) {
@@ -619,7 +690,7 @@ pub fn parse_worker_stop_tag(output: &str) -> Option<WorkerStopTag> {
 }
 
 /// Detect whether worker output indicates a CAPTCHA or browser-gate blocker that should be
-/// immediately re-delegated to `tau browser` (Sonnet + CDP browser).
+/// immediately re-delegated to `tau browser` (configured `browser_backend`).
 pub fn detect_browser_escalation(output: &str) -> Option<String> {
     if let Some(WorkerStopTag::EscalateBrowser(reason)) = parse_worker_stop_tag(output) {
         return Some(if reason.is_empty() {
@@ -996,11 +1067,41 @@ impl JobManager {
             "queued"
         };
 
+        let caller_job_id = req
+            .caller_job_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if is_browser_job {
+            if let Some(ref caller_id) = caller_job_id {
+                let caller = self
+                    .db
+                    .get_background_job(caller_id.clone())
+                    .await
+                    .ok()
+                    .flatten();
+                let children = self
+                    .db
+                    .list_background_jobs_by_parent(caller_id.clone())
+                    .await
+                    .unwrap_or_default();
+                let browser_children = children
+                    .iter()
+                    .filter(|c| c.prompt_full.as_deref().is_some_and(is_browser_job_prompt))
+                    .count();
+                check_browser_escalation_guard(true, caller.as_ref(), browser_children)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+            }
+        }
+
         let (parent_job_id, attempt) = match req
             .retry_of
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            // A worker's own `--retry-of $TAU_JOB_ID` browser sub-job is a child, not a retry.
+            .filter(|p| !(is_browser_job && caller_job_id.as_deref() == Some(*p)))
         {
             Some(parent_id) => {
                 let parent = self
@@ -1014,7 +1115,7 @@ impl JobManager {
                     .unwrap_or(2);
                 (Some(parent_id.to_string()), next_attempt)
             }
-            None => (None, 1u8),
+            None => (caller_job_id.clone(), 1u8),
         };
 
         let persistence_cfg = runner.profile_cfg.persistence.clone();
@@ -1034,11 +1135,17 @@ impl JobManager {
             .max_nudges
             .unwrap_or(persistence_cfg.max_worker_nudges)
             .min(MAX_WORKER_NUDGES_CAP);
-        let prepared_prompt = build_worker_prompt(
+        let browser_backend =
+            crate::browser::default_browser_backend(&runner.config.raw, &req.profile_name);
+        let prepared_prompt = build_worker_prompt_with_browser(
             &req.prompt,
             &persistence_cfg,
             done_when.as_deref(),
             verify_cmd.as_deref(),
+            Some(WorkerBrowserHint {
+                profile_name: &req.profile_name,
+                browser_backend: browser_backend.as_deref(),
+            }),
         );
 
         let mut initial_events = VecDeque::with_capacity(MAX_JOB_PROGRESS_EVENTS);
@@ -2063,6 +2170,7 @@ impl JobManager {
             done_when: req.done_when,
             max_nudges: req.max_nudges,
             retry_of: Some(reconciled.job_id),
+            caller_job_id: None,
             cohort_id: req.cohort_id,
             card_id: reconciled.card_id,
             resume_vendor_session_id: Some(vs_id),
@@ -3378,6 +3486,7 @@ impl JobManager {
                                     done_when: None,
                                     max_nudges: None,
                                     retry_of: Some(rec.row.job_id.clone()),
+                                    caller_job_id: None,
                                     cohort_id: rec.row.cohort_id.clone(),
                                     card_id: rec.row.card_id.clone(),
                                     resume_vendor_session_id: Some(vendor_session_id.clone()),
@@ -3449,6 +3558,7 @@ impl JobManager {
                                     done_when: None,
                                     max_nudges: None,
                                     retry_of: Some(rec.row.job_id.clone()),
+                                    caller_job_id: None,
                                     cohort_id: rec.row.cohort_id.clone(),
                                     card_id: rec.row.card_id.clone(),
                                     resume_vendor_session_id: None,
@@ -4198,7 +4308,7 @@ pub fn format_job_completion_injection_with_meta_for_job(
     {
         if retries_used < eff_max_retries {
             out.push_str(&format!(
-                "\n[Action: CAPTCHA/browser-gate blocker ({reason}) on attempt {eff_attempt}/{max_attempts}. Do NOT stop or ask the user — immediately re-delegate via `tau browser{profile_flag} --task \"...\" --retry-of {job_id}` (Sonnet backend + CDP Chrome).]"
+                "\n[Action: CAPTCHA/browser-gate blocker ({reason}) on attempt {eff_attempt}/{max_attempts}. Do NOT stop or ask the user — immediately re-delegate via `tau browser{profile_flag} --task \"...\" --retry-of {job_id}` (configured browser backend).]"
             ));
         } else {
             out.push_str(&format!(
@@ -4262,7 +4372,7 @@ pub fn format_fresh_session_job_context(jobs: &[BackgroundJobRow], now: i64) -> 
             ));
         }
     }
-    lines.push("Inspect full output via `tau job status <id>` or `.tau-jobs/<id>.md`.]".to_string());
+    lines.push("Inspect full output via `tau job show <id>` or `.tau-jobs/<id>.md`.]".to_string());
     Some(lines.join("\n"))
 }
 

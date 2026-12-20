@@ -31,6 +31,7 @@ use crate::config::{
 };
 use crate::db::{unix_now, Db, TurnMetricRow};
 use crate::memory::{inspect_workspace_budgets, resolve_optional_board_db};
+use crate::selfcheck::{run_orchestrator_selfcheck, SelfCheckFinding, SelfCheckSeverity};
 use crate::workspace_docs::{audit_workspace_docs, ManagedBlockAuditStatus};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -189,6 +190,10 @@ pub async fn run_doctor_with_options(
 
     // 6. Memory/constitution budget warnings
     checks.push(check_memory_budgets(&cfg));
+
+    // 6b. Orchestrator self-check per profile backend (memory-write rule simulation + injected
+    //     hint commands parse with the real CLI)
+    checks.push(check_orchestrator_selfcheck(&cfg));
 
     // 7. Service/HTTP `/health` reachability if http.enabled
     if let Some(ref http_cfg) = cfg.raw.http {
@@ -1549,6 +1554,42 @@ fn audit_single_sqlite(path: &Path) -> Result<(bool, String)> {
     let quick: String = conn.pragma_query_value(None, "quick_check", |r| r.get(0))?;
     let journal: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
     Ok((quick.eq_ignore_ascii_case("ok"), journal))
+}
+
+fn check_orchestrator_selfcheck(cfg: &ResolvedConfig) -> DoctorCheck {
+    // MEMORY.md budget is already reported by `memory_budgets`.
+    let findings: Vec<SelfCheckFinding> = run_orchestrator_selfcheck(cfg)
+        .into_iter()
+        .filter(|f| f.check != "memory_budget")
+        .collect();
+    let backends: HashSet<&str> = cfg.raw.backends.keys().map(String::as_str).collect();
+    let status = if findings.iter().any(|f| f.severity == SelfCheckSeverity::Fail) {
+        CheckStatus::Fail
+    } else if !findings.is_empty() {
+        CheckStatus::Warn
+    } else {
+        CheckStatus::Pass
+    };
+    let detail = if findings.is_empty() {
+        let mut names: Vec<&str> = backends.into_iter().collect();
+        names.sort_unstable();
+        format!(
+            "memory-write rules and hint commands verified on {} backend(s) ({})",
+            names.len(),
+            names.join(", ")
+        )
+    } else {
+        findings
+            .iter()
+            .map(|f| f.detail.as_str())
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    DoctorCheck {
+        name: "orchestrator_selfcheck".to_string(),
+        status,
+        detail,
+    }
 }
 
 fn check_memory_budgets(cfg: &ResolvedConfig) -> DoctorCheck {

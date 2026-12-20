@@ -13,7 +13,7 @@ use tracing::{debug, info, warn};
 
 use crate::agy_perms::{
     default_allowed_tau_exes, describe_orchestrator_denial_reason, extract_permission_command_line,
-    format_orchestrator_session_note,
+    format_orchestrator_session_note_for, OrchestratorToolDialect,
     is_orchestrator_allowed_tau_permission_request, resolve_effective_plan_for_turn,
     resolve_managed_plan, resolve_target_home,
 };
@@ -216,6 +216,7 @@ pub fn format_permission_denial_recovery_prompt(
     profile_name: &str,
     orchestrator_enforce: bool,
     denied_calls: &[DeniedToolCall],
+    dialect: OrchestratorToolDialect,
 ) -> String {
     let mut reasons: Vec<String> = Vec::new();
     for call in denied_calls {
@@ -234,8 +235,10 @@ pub fn format_permission_denial_recovery_prompt(
     };
 
     if orchestrator_enforce {
+        let shell_tool = dialect.shell_tool();
+        let read_tool = dialect.read_tool();
         format!(
-            "[System recovery: Your previous turn ended with no reply after a tool call was auto-denied in orchestrator mode ({reason_summary}). Do not repeat the blocked call. Remember: strictly one allowlisted `tau` command per `run_command` call (no `&&`, `;`, `|`), never `read_file` on `~/.config/tau`. Either reply directly to the user now, or delegate cleanly via single-quoted `tau delegate --profile {profile_name} --prompt '...'` (always wrap prompts containing backticks, `<`/`>`, `;`, `|`, or `$(...)` in POSIX single quotes — never double quotes).]"
+            "[System recovery: Your previous turn ended with no reply after a tool call was auto-denied in orchestrator mode ({reason_summary}). Do not repeat the blocked call. Remember: strictly one allowlisted `tau` command per `{shell_tool}` call (no `&&`, `;`, `|`), never `{read_tool}` on `~/.config/tau`. Either reply directly to the user now, or delegate cleanly via single-quoted `tau delegate --profile {profile_name} --prompt '...'` (always wrap prompts containing backticks, `<`/`>`, `;`, `|`, or `$(...)` in POSIX single quotes — never double quotes).]"
         )
     } else {
         format!(
@@ -1325,8 +1328,35 @@ impl ProfileRunner {
                     .flatten()
                     .map(|wp| wp.mode)
                 });
-                let note = format_orchestrator_session_note(&self.profile_name, worker_mode);
+                let note = format_orchestrator_session_note_for(
+                    &self.profile_name,
+                    worker_mode,
+                    OrchestratorToolDialect::for_backend(backend_cfg),
+                );
                 attempt_input.text = format!("{note}\n\n{}", attempt_input.text);
+                let mut selfcheck = crate::selfcheck::run_orchestrator_selfcheck_for_backend(
+                    &self.config,
+                    &self.profile_name,
+                    &self.profile_cfg,
+                    backend_id,
+                    backend_cfg,
+                );
+                if let Some(f) = crate::selfcheck::check_memory_md_budget(workspace) {
+                    selfcheck.push(f);
+                }
+                for f in &selfcheck {
+                    warn!(
+                        profile = %self.profile_name,
+                        backend = %backend_id,
+                        check = f.check,
+                        detail = %f.detail,
+                        "orchestrator startup self-check"
+                    );
+                }
+                if let Some(block) = crate::selfcheck::format_selfcheck_session_warning(&selfcheck)
+                {
+                    attempt_input.text = format!("{block}\n\n{}", attempt_input.text);
+                }
             }
             if idx > 0 {
                 attempt_input.text = format!(
@@ -1808,6 +1838,43 @@ impl ProfileRunner {
                                         }
                                     }
                                 }
+                                ControlEvent::ToolDenied {
+                                    tool_name,
+                                    raw_input,
+                                } => {
+                                    tool_seen = true;
+                                    let signature = build_denied_call_signature(
+                                        &tool_name,
+                                        "",
+                                        &raw_input,
+                                        &[],
+                                    );
+                                    let _ = record_audit(
+                                        &self.db,
+                                        "auto",
+                                        &self.profile_name,
+                                        chat_id,
+                                        &tool_name,
+                                        "",
+                                        &raw_input,
+                                        "vendor_settings_deny",
+                                        "policy",
+                                    )
+                                    .await;
+                                    let denied = DeniedToolCall {
+                                        title: tool_name.clone(),
+                                        reason: format!(
+                                            "`{tool_name}` denied by the generated permission rules"
+                                        ),
+                                        tool_name,
+                                        signature,
+                                    };
+                                    if orchestrator_enforce {
+                                        orchestrator_denials.push(denied);
+                                    } else {
+                                        policy_denials.push(denied);
+                                    }
+                                }
                                 ControlEvent::PermissionRequest {
                                     process_epoch,
                                     request_id,
@@ -2241,6 +2308,7 @@ impl ProfileRunner {
                                     &self.profile_name,
                                     is_orch,
                                     active_denials,
+                                    OrchestratorToolDialect::for_backend(backend_cfg),
                                 )
                             }
                             DenialRecoveryAction::PlainTextOnlyNudge => {

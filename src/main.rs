@@ -1224,6 +1224,7 @@ enum MemoryAction {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    tau::selfcheck::register_cli_validator(validate_tau_command_argv);
     let cli = Cli::parse();
 
     if let Commands::Init {
@@ -2153,25 +2154,7 @@ async fn main() -> Result<()> {
                 }
                 let val: serde_json::Value = serde_json::from_str(&text)
                     .with_context(|| format!("invalid JSON from /jobs/{clean_id}: {text}"))?;
-                let jid = val.get("job_id").and_then(|v| v.as_str()).unwrap_or(clean_id);
-                let st = val.get("status").and_then(|v| v.as_str()).unwrap_or("-");
-                let prof = val
-                    .get("profile_name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("-");
-                let bid = val.get("backend_id").and_then(|v| v.as_str()).unwrap_or("-");
-                println!("Job: {jid} [{st}] (profile={prof}, backend={bid})");
-                if let Some(act) = val.get("current_activity").and_then(|v| v.as_str()) {
-                    println!("Activity: {act}");
-                }
-                if let Some(path) = val.get("result_path").and_then(|v| v.as_str()) {
-                    println!("Result path: {path}");
-                }
-                if let Some(preview) = val.get("result_preview").and_then(|v| v.as_str()) {
-                    if !preview.is_empty() {
-                        println!("\n{preview}");
-                    }
-                }
+                println!("{}", format_job_status_text(&val));
                 Ok(())
             }
             JobAction::Cancel {
@@ -3131,6 +3114,7 @@ async fn run_delegate(cfg: &ResolvedConfig, call: DelegateCall) -> Result<()> {
         "done_when": done_when,
         "max_nudges": max_nudges,
         "retry_of": retry_of,
+        "caller_job_id": std::env::var(tau::jobs::JOB_ID_ENV).ok().filter(|s| !s.trim().is_empty()),
         "cohort_id": cohort_id,
         "card_id": card_id,
     });
@@ -3210,6 +3194,60 @@ fn resolve_delegate_token(
         "no matching scoped HTTP token for delegate/isolated target found in config/secrets.env",
     )?;
     Ok((http_cfg.bind.clone(), secret.clone()))
+}
+
+/// Validate a `tau ...` argv (as referenced in generated hints/docs) against the real clap CLI.
+/// A missing required argument still counts as valid: the command path exists.
+fn validate_tau_command_argv(argv: &[String]) -> Result<(), String> {
+    use clap::error::ErrorKind;
+    match Cli::try_parse_from(argv) {
+        Ok(_) => Ok(()),
+        Err(err) => match err.kind() {
+            ErrorKind::DisplayHelp
+            | ErrorKind::DisplayVersion
+            | ErrorKind::MissingRequiredArgument
+            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => Ok(()),
+            _ => Err(err
+                .to_string()
+                .lines()
+                .next()
+                .unwrap_or("parse error")
+                .trim_start_matches("error: ")
+                .to_string()),
+        },
+    }
+}
+
+/// Render `GET /jobs/{job_id}` JSON as compact human-readable `tau job show` output.
+fn format_job_status_text(val: &serde_json::Value) -> String {
+    let field = |k: &str| val.get(k).and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    let mut lines = vec![
+        format!("job:      {}", field("job_id").unwrap_or("-")),
+        format!("status:   {}", field("status").unwrap_or("-")),
+        format!("backend:  {}", field("backend_id").unwrap_or("-")),
+        format!("profile:  {}", field("profile_name").unwrap_or("-")),
+    ];
+    if let Some(attempt) = val.get("attempt").and_then(|v| v.as_u64()) {
+        lines.push(format!("attempt:  {attempt}"));
+    }
+    if let Some(activity) = field("current_activity") {
+        lines.push(format!("activity: {activity}"));
+    }
+    match field("result_path") {
+        Some(p) => lines.push(format!("report:   {p}")),
+        None => {
+            if let (Some(ws), Some(jid)) = (field("workspace"), field("job_id")) {
+                lines.push(format!("report:   {ws}/.tau-jobs/{jid}.md (pending)"));
+            }
+        }
+    }
+    if let Some(prompt) = field("prompt_preview") {
+        lines.push(format!("prompt:   {prompt}"));
+    }
+    if let Some(summary) = field("result_preview") {
+        lines.push(format!("summary:  {summary}"));
+    }
+    lines.join("\n")
 }
 
 fn resolve_job_http_token(
@@ -4898,6 +4936,196 @@ async fn run_daemon(cfg: Arc<ResolvedConfig>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parity_test_config(ws: &std::path::Path, state: &std::path::Path) -> ResolvedConfig {
+        let raw: tau::config::TauConfig = toml::from_str(&format!(
+            r#"
+[hub]
+name = "hint-hub"
+state_db = "{}"
+[security]
+allowed_telegram_user_ids = [12345]
+[browser]
+cdp_url = "http://127.0.0.1:9333"
+sites = ["example.com"]
+
+[peers.example_hub]
+url = "http://127.0.0.1:7790"
+token_env = "TAU_PEER_EXAMPLE_TOKEN"
+
+[kanban]
+mode = "live"
+board_db = "{}"
+
+[backends.agy_neon]
+kind = "acp"
+command = "/usr/local/bin/agy"
+args = ["acp", "--stdio"]
+
+[backends.claude_pro]
+kind = "headless_cli"
+protocol = "claude_stream_json"
+command = "/usr/local/bin/claude"
+args = ["-p", "--output-format", "stream-json", "--verbose"]
+
+[backends.codex]
+kind = "headless_cli"
+protocol = "codex_jsonl"
+command = "/usr/local/bin/codex"
+args = ["exec", "--json", "--sandbox", "workspace-write"]
+
+[backends.local_qwen_browser]
+kind = "headless_cli"
+protocol = "claude_stream_json"
+command = "/usr/local/bin/claude"
+
+[profiles.main]
+enabled = true
+workspace = "{}"
+primary_backend = "agy_neon"
+fallback_backends = ["claude_pro", "codex"]
+browser_backend = "local_qwen_browser"
+[profiles.main.permissions]
+mode = "orchestrator"
+worker_mode = "trusted"
+[profiles.main.telegram]
+token_env = "TG_TOKEN"
+"#,
+            state.display(),
+            state.with_file_name("board.sqlite").display(),
+            ws.display()
+        ))
+        .expect("valid parity toml");
+        ResolvedConfig::from_raw(raw).expect("valid parity config")
+    }
+
+    #[test]
+    fn every_tau_command_in_generated_hints_parses_with_clap() {
+        use tau::agy_perms::OrchestratorToolDialect;
+        use tau::selfcheck::{check_hint_commands, generated_config_hints, generated_orchestrator_hints};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg = parity_test_config(&ws, &tmp.path().join("state/tau.sqlite"));
+        let profile = &cfg.raw.profiles["main"];
+
+        let mut checked = 0usize;
+        for dialect in [
+            OrchestratorToolDialect::Agy,
+            OrchestratorToolDialect::Claude,
+            OrchestratorToolDialect::Codex,
+        ] {
+            let mut hints = generated_orchestrator_hints("main", dialect);
+            hints.extend(generated_config_hints(&cfg, "main", profile));
+            for (_, text) in &hints {
+                checked += tau::selfcheck::extract_tau_commands(text).len();
+            }
+            let findings = check_hint_commands(&hints, validate_tau_command_argv);
+            assert!(findings.is_empty(), "{dialect:?}: {findings:#?}");
+        }
+        assert!(checked > 30, "expected many hint commands, saw {checked}");
+
+        // The regression that started this: a hint for a nonexistent subcommand must fail.
+        let bogus = vec![("bogus", format!("see `tau job {} <id>`", "frobnicate"))];
+        assert_eq!(check_hint_commands(&bogus, validate_tau_command_argv).len(), 1);
+        // `tau job show` is canonical and `status` stays a working alias.
+        for sub in ["show", "status"] {
+            let argv: Vec<String> = ["tau", "job", sub, "job-1a2b3c4d"].map(String::from).to_vec();
+            assert!(validate_tau_command_argv(&argv).is_ok(), "{sub}");
+        }
+    }
+
+    /// Walk the clap tree for a hint argv: every bare word in subcommand position must be a real
+    /// subcommand (args/placeholders after a leaf command are not checked).
+    fn tau_subcommand_path_ok(root: &clap::Command, argv: &[String]) -> Result<(), String> {
+        let mut cmd = root;
+        let mut i = 1;
+        while i < argv.len() {
+            let tok = argv[i].as_str();
+            if tok.starts_with('-') {
+                let name = tok.trim_start_matches('-').split('=').next().unwrap_or("");
+                let takes_value = cmd
+                    .get_arguments()
+                    .chain(root.get_arguments())
+                    .find(|a| {
+                        a.get_long() == Some(name)
+                            || a.get_short().is_some_and(|c| name.len() == 1 && name.starts_with(c))
+                    })
+                    .is_some_and(|a| a.get_action().takes_values());
+                i += if takes_value && !tok.contains('=') { 2 } else { 1 };
+                continue;
+            }
+            if !cmd.has_subcommands() {
+                return Ok(());
+            }
+            match cmd.find_subcommand(tok) {
+                Some(sub) => {
+                    cmd = sub;
+                    i += 1;
+                }
+                None if cmd.is_subcommand_required_set()
+                    || cmd.get_positionals().next().is_none() =>
+                {
+                    return Err(format!("`{tok}` is not a subcommand of `{}`", cmd.get_name()));
+                }
+                None => return Ok(()),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_tau_command_mentioned_in_source_has_a_real_subcommand_path() {
+        use clap::CommandFactory;
+        use tau::selfcheck::{expand_hint_alternatives, extract_tau_commands, hint_command_argv};
+
+        let root = Cli::command();
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stack = vec![src_dir];
+        let mut bad = Vec::new();
+        let mut checked = 0usize;
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                for (lineno, line) in text.lines().enumerate() {
+                    for cmd in extract_tau_commands(line) {
+                        // Permission-rule globs and format placeholders are not CLI hints.
+                        if cmd.contains('*')
+                            || cmd.contains('{')
+                            || cmd.contains('\\')
+                            || cmd.contains(");")
+                            || cmd.ends_with("...")
+                        {
+                            continue;
+                        }
+                        for argv in expand_hint_alternatives(&hint_command_argv(&cmd)) {
+                            // Version banners like `tau v0.6.8`.
+                            if argv.get(1).is_some_and(|t| {
+                                t.starts_with('v') && t[1..].starts_with(|c: char| c.is_ascii_digit())
+                            }) {
+                                continue;
+                            }
+                            checked += 1;
+                            if let Err(err) = tau_subcommand_path_ok(&root, &argv) {
+                                bad.push(format!("{}:{}: `{cmd}`: {err}", path.display(), lineno + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 100, "expected many source hint commands, saw {checked}");
+        assert!(bad.is_empty(), "hints reference nonexistent tau subcommands:\n{}", bad.join("\n"));
+    }
 
     #[test]
     fn parse_timestamp_arg_accepts_unix_rfc3339_and_date() {

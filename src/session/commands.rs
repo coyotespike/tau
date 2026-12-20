@@ -202,7 +202,7 @@ pub fn format_status_card_telegram(data: &StatusCardData) -> String {
             Some(b) => {
                 let kib = b as f64 / 1024.0;
                 let max_kib = MEMORY_MD_WARN_BYTES as f64 / 1024.0;
-                let warn = if b > MEMORY_MD_WARN_BYTES { " ⚠️" } else { "" };
+                let warn = if b * 100 >= MEMORY_MD_WARN_BYTES * 95 { " ⚠️ compact" } else { "" };
                 format!("{kib:.1}/{max_kib:.1} KiB{warn}")
             }
             None => "—".to_string(),

@@ -126,6 +126,12 @@ pub enum ControlEvent {
         locations: Vec<PathBuf>,
         options: Vec<PermissionOption>,
     },
+    /// A tool call the vendor CLI auto-denied on its own without asking tau (Claude Code
+    /// `dontAsk` + `result.permission_denials`), so orchestrator denial recovery still runs.
+    ToolDenied {
+        tool_name: String,
+        raw_input: serde_json::Value,
+    },
     /// Latched on first tool activity: once seen, automatic cross-backend failover is forbidden.
     ToolActivitySeen,
     /// Emitted once per unique tool call observed during a turn (used for self-review tool counters).

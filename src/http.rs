@@ -137,6 +137,9 @@ pub struct DelegatePayload {
     pub max_nudges: Option<u8>,
     #[serde(default)]
     pub retry_of: Option<String>,
+    /// `TAU_JOB_ID` of a background worker submitting from inside its own run.
+    #[serde(default)]
+    pub caller_job_id: Option<String>,
     #[serde(default, alias = "cohort")]
     pub cohort_id: Option<String>,
     #[serde(default)]
@@ -795,6 +798,7 @@ async fn handle_delegate(
             done_when: payload.done_when,
             max_nudges: payload.max_nudges,
             retry_of: payload.retry_of,
+            caller_job_id: payload.caller_job_id,
             cohort_id: payload.cohort_id,
             card_id: payload.card_id,
             resume_vendor_session_id: None,
