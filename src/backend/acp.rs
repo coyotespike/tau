@@ -121,6 +121,8 @@ pub mod wire {
             status: Option<String>,
             #[serde(rename = "rawInput", default)]
             raw_input: Value,
+            #[serde(rename = "rawOutput", default)]
+            raw_output: Value,
             #[serde(default)]
             locations: Vec<ToolLocation>,
         },
@@ -140,6 +142,8 @@ pub mod wire {
             status: Option<String>,
             #[serde(rename = "rawInput", default)]
             raw_input: Value,
+            #[serde(rename = "rawOutput", default)]
+            raw_output: Value,
             #[serde(default)]
             locations: Vec<ToolLocation>,
         },
@@ -835,11 +839,30 @@ async fn run_stdout_demux(
                                 title,
                                 status,
                                 raw_input,
+                                raw_output,
                                 locations,
                             } => {
                                 if !turn.tool_latched {
                                     turn.tool_latched = true;
                                     let _ = turn.sink.control_tx.send(ControlEvent::ToolActivitySeen);
+                                }
+                                let out_text = match &raw_output {
+                                    Value::String(s) => s.as_str(),
+                                    Value::Object(m) => m
+                                        .get("stderr")
+                                        .or_else(|| m.get("output"))
+                                        .or_else(|| m.get("stdout"))
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or(""),
+                                    _ => "",
+                                };
+                                if let Some(detail) =
+                                    crate::bugs::detect_unknown_tau_subcommand_error(out_text)
+                                {
+                                    let _ = turn
+                                        .sink
+                                        .control_tx
+                                        .send(ControlEvent::HintDriftObserved { detail });
                                 }
                                 let label = format_acp_tool_label(
                                     name.as_deref(),
@@ -887,11 +910,30 @@ async fn run_stdout_demux(
                                 title,
                                 status,
                                 raw_input,
+                                raw_output,
                                 locations,
                             } => {
                                 if !turn.tool_latched {
                                     turn.tool_latched = true;
                                     let _ = turn.sink.control_tx.send(ControlEvent::ToolActivitySeen);
+                                }
+                                let out_text = match &raw_output {
+                                    Value::String(s) => s.as_str(),
+                                    Value::Object(m) => m
+                                        .get("stderr")
+                                        .or_else(|| m.get("output"))
+                                        .or_else(|| m.get("stdout"))
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or(""),
+                                    _ => "",
+                                };
+                                if let Some(detail) =
+                                    crate::bugs::detect_unknown_tau_subcommand_error(out_text)
+                                {
+                                    let _ = turn
+                                        .sink
+                                        .control_tx
+                                        .send(ControlEvent::HintDriftObserved { detail });
                                 }
                                 let label = format_acp_tool_label(
                                     name.as_deref(),
@@ -2094,6 +2136,13 @@ pub fn detect_plain_text_rate_limit(text: &str) -> Option<(Option<u64>, String)>
             || lower.contains("rate limit reached")
             || lower.contains("quota exceeded")
             || lower.contains("quota limit reached")
+            || lower.contains("model quota reached")
+            || lower.contains("quota exhausted")
+            || lower.contains("out of quota")
+            || lower.contains("weekly limit reached")
+            || lower.contains("daily limit reached")
+            || lower.contains("credits exhausted")
+            || lower.contains("out of credits")
             || lower.contains("resource_exhausted"));
 
     if !(is_third_party_banner || is_usage_limit_banner || is_short_quota_banner) {

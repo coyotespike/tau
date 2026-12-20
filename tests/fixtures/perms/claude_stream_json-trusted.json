@@ -1,0 +1,19 @@
+{
+  "disableAllHooks": true,
+  "permissions": {
+    "deny": [
+      "Bash(tau board approve*)",
+      "Bash(tau board --db * approve*)",
+      "Bash(tau board --db=* approve*)",
+      "Bash(tau -c * board approve*)",
+      "Bash(tau --config * board approve*)",
+      "Bash(tau --config=* board approve*)",
+      "Bash(tau report --confirm*)",
+      "Bash(tau report *--confirm*)",
+      "Bash(tau report --observed-file*)",
+      "Bash(tau report *--observed-file*)",
+      "Bash(tau report --repo*)",
+      "Bash(tau report *--repo*)"
+    ]
+  }
+}

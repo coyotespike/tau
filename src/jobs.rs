@@ -1190,6 +1190,44 @@ impl JobManager {
         // A pinned model only makes sense on its own backend: never fail over away from it.
         let allow_failover =
             !has_backend_override && model.is_none() && resume_vendor_session_id.is_none();
+        // When not user-pinned, if the default worker backend is already in quota cooldown or
+        // marked degraded, step cleanly to the first available configured fallback backend.
+        let backend_id = if allow_failover {
+            let candidates = crate::session::candidate_backend_order(
+                &runner.profile_cfg,
+                &req.origin,
+                true,
+                &backend_id,
+                true,
+            );
+            let mut picked = None;
+            for cand in candidates {
+                let Some(bcfg) = runner.config.raw.backends.get(&cand) else {
+                    continue;
+                };
+                if !runner.backends.contains_key(&cand) || !bcfg.allows_origin(&req.origin) {
+                    continue;
+                }
+                if runner.is_backend_degraded(&cand) {
+                    continue;
+                }
+                if self
+                    .db
+                    .is_backend_in_cooldown(cand.clone())
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    continue;
+                }
+                picked = Some(cand);
+                break;
+            }
+            picked.unwrap_or(backend_id)
+        } else {
+            backend_id
+        };
         let cohort_id = req
             .cohort_id
             .as_deref()
@@ -2119,6 +2157,98 @@ impl JobManager {
             };
 
             let result_preview = make_prompt_preview(&full_body, 300);
+
+            // Phase 1 self-healing signal hooks: terminal failures + [FRICTION: ...] tags.
+            // Explicitly ignores shutdown `interrupted`, `cancelled`, and `[NEEDS_HUMAN: ...]`.
+            if !skip_delivery
+                && final_status != "cancelled"
+                && final_status != "interrupted"
+                && runner.config.raw.self_heal.mode.detect_enabled()
+            {
+                let driver = runner
+                    .config
+                    .raw
+                    .backends
+                    .get(&used_backend)
+                    .map(crate::bugs::driver_name_for_backend)
+                    .unwrap_or("unknown");
+                let ev_ref = result_path
+                    .clone()
+                    .unwrap_or_else(|| format!(".tau-jobs/{job_id_bg}.md"));
+
+                for friction_text in crate::bugs::parse_worker_friction_tags(&full_body) {
+                    let mut fsig = crate::bugs::BugSignalInput::new(
+                        crate::bugs::SIGNAL_FRICTION,
+                        profile_name.clone(),
+                        used_backend.clone(),
+                        driver,
+                        friction_text.clone(),
+                        "worker_friction",
+                    );
+                    fsig.evidence_ref = ev_ref.clone();
+                    fsig.excerpt = friction_text;
+                    let _ = crate::bugs::maybe_record_signal_for_config(
+                        &runner.config,
+                        &manager.db,
+                        fsig,
+                    )
+                    .await;
+                }
+
+                let is_needs_human = matches!(
+                    parse_worker_stop_tag(&full_body),
+                    Some(WorkerStopTag::NeedsHuman { .. })
+                );
+                let is_empty_after_tools = final_status == "completed"
+                    && is_empty_job_output(&full_body)
+                    && job_tool_calls > 0;
+                let is_terminal_failure = matches!(
+                    final_status.as_str(),
+                    "failed" | "timed_out" | "loop_detected"
+                ) || is_empty_after_tools;
+                if is_terminal_failure && !is_needs_human {
+                    let effective_status = if is_empty_after_tools {
+                        "empty_after_tools"
+                    } else {
+                        final_status.as_str()
+                    };
+                    let (source_hint, non_retryable) = crate::bugs::classify_worker_failure_hint(
+                        effective_status,
+                        &full_body,
+                        job_tool_calls,
+                        attempt,
+                    );
+                    let mut wsig = crate::bugs::BugSignalInput::new(
+                        crate::bugs::SIGNAL_WORKER_FAILURE,
+                        profile_name.clone(),
+                        used_backend.clone(),
+                        driver,
+                        if full_body.trim().is_empty() {
+                            format!(
+                                "Worker ended with empty output after {job_tool_calls} tool call(s)"
+                            )
+                        } else {
+                            result_preview.clone()
+                        },
+                        source_hint,
+                    );
+                    wsig.non_retryable = non_retryable;
+                    wsig.evidence_ref = ev_ref;
+                    wsig.excerpt = if full_body.trim().is_empty() {
+                        format!(
+                            "status={effective_status} tool_calls={job_tool_calls} attempt={attempt}"
+                        )
+                    } else {
+                        full_body.clone()
+                    };
+                    let _ = crate::bugs::maybe_record_signal_for_config(
+                        &runner.config,
+                        &manager.db,
+                        wsig,
+                    )
+                    .await;
+                }
+            }
 
             if skip_delivery {
                 let tail_snap = state.lock().await.output_tail.clone();

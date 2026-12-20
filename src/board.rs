@@ -490,6 +490,26 @@ impl BoardStore {
         load_card(&conn, id)
     }
 
+    /// Look up a task card by exact `idempotency_key`, if one exists.
+    pub fn find_by_idempotency_key(&self, key: &str) -> Result<Option<BoardCard>> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.lock_conn()?;
+        let id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM tasks WHERE idempotency_key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match id {
+            Some(cid) => Ok(Some(load_card(&conn, &cid)?)),
+            None => Ok(None),
+        }
+    }
+
     /// Return the first open (non-`done`, non-`archived`) card bearing `label`, if any.
     pub fn find_open_card_with_label(&self, label: &str) -> Result<Option<BoardCard>> {
         let conn = self.lock_conn()?;

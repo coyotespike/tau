@@ -7,18 +7,26 @@
 //! (b) every `tau ...` command referenced in generated hints parses with the real CLI,
 //! (c) `MEMORY.md` at/over its byte budget is flagged with a compaction suggestion.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::process::Command;
+use std::sync::{Arc, OnceLock};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::agy_perms::{
-    format_orchestrator_denial_hint, format_orchestrator_session_note_for, resolve_managed_plan,
-    ManagedAgyPlan, OrchestratorToolDialect,
+    format_orchestrator_denial_hint, format_orchestrator_session_note_for,
+    merge_settings_json_with_options, resolve_managed_plan, ManagedAgyPlan,
+    OrchestratorToolDialect, ORCHESTRATOR_TAU_SUBCOMMANDS,
 };
-use crate::claude_perms::{resolve_claude_managed_plan, ClaudeRuleVerdict};
+use crate::claude_perms::{
+    resolve_claude_managed_plan, resolve_workspace_instruction_doc, ClaudeRuleVerdict,
+};
 use crate::config::{
     expand_tilde_str, AgyPermissionMode, BackendConfig, BackendKind, ProfileConfig, ResolvedConfig,
 };
-use crate::db::BackgroundJobRow;
+use crate::db::{unix_now, BackgroundJobRow, Db};
 use crate::jobs::{
     build_worker_prompt_with_browser, format_fresh_session_job_context,
     format_job_completion_injection_with_meta, format_job_interrupted_injection_with_meta,
@@ -770,6 +778,796 @@ pub fn format_selfcheck_session_warning(findings: &[SelfCheckFinding]) -> Option
         "Tell the owner if a FAIL blocks the request; do not retry a denied path.]".to_string(),
     );
     Some(lines.join("\n"))
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1 `tau selftest` engine, startup degraded fallback, hub_kv tracking,
+// and weekly canary capability tour helper.
+// ---------------------------------------------------------------------------
+
+/// Compute a short 16-hex-char SHA-256 digest of a UTF-8 string (e.g. rendered settings JSON).
+pub fn compute_str_sha256_short(input: &str) -> String {
+    let full = hex::encode(Sha256::digest(input.as_bytes()));
+    full[..16.min(full.len())].to_string()
+}
+
+/// Compute a deterministic hash of a `ManagedAgyPlan`'s effective rendered settings JSON.
+pub fn compute_agy_plan_hash(plan: &ManagedAgyPlan) -> String {
+    let rendered = merge_settings_json_with_options(
+        None,
+        &plan.allow_rules,
+        &plan.ask_rules,
+        &plan.deny_rules,
+        plan.strict_orchestrator_settings,
+        plan.enable_terminal_sandbox,
+    )
+    .unwrap_or_default();
+    compute_str_sha256_short(&rendered)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SelftestFindingRecord {
+    pub severity: String, // "fail" | "warn" | "info"
+    pub check: String,
+    pub detail: String,
+}
+
+impl From<&SelfCheckFinding> for SelftestFindingRecord {
+    fn from(f: &SelfCheckFinding) -> Self {
+        let sev = match f.severity {
+            SelfCheckSeverity::Fail => "fail",
+            SelfCheckSeverity::Warn => "warn",
+            SelfCheckSeverity::Info => "info",
+        };
+        Self {
+            severity: sev.to_string(),
+            check: f.check.to_string(),
+            detail: f.detail.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SelftestBackendResult {
+    pub profile: String,
+    pub backend: String,
+    pub driver: String,
+    pub listed_in_profile: bool,
+    pub passed: bool,
+    pub perms_hash: String,
+    pub cli_version: String,
+    pub instruction_doc_confirmed: bool,
+    pub findings: Vec<SelftestFindingRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SelftestReport {
+    pub ok: bool,
+    pub tau_version: String,
+    pub checked_pairs: usize,
+    pub failed_pairs: usize,
+    pub warn_count: usize,
+    pub results: Vec<SelftestBackendResult>,
+    /// Per-profile recommended fallback substitution when the primary backend failed selftest.
+    pub substitutions: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PersistedSelftestState {
+    pub perms_hash: String,
+    pub cli_version: String,
+    pub passed: bool,
+    pub checked_at: i64,
+}
+
+/// Best-effort read of `<command> --version` (single-line, trimmed, zero network).
+pub fn detect_backend_cli_version(backend: &BackendConfig) -> String {
+    let cmd = backend.command.trim();
+    if cmd.is_empty() {
+        return String::new();
+    }
+    let Ok(out) = Command::new(cmd)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .output()
+    else {
+        return String::new();
+    };
+    if !out.status.success() {
+        return String::new();
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(80)
+        .collect()
+}
+
+fn claude_rule_allows_tau_subcommand(plan: &crate::claude_perms::ManagedClaudePlan, sub: &str) -> bool {
+    let deny_colon = format!("Bash(tau {sub}:*)");
+    let deny_space = format!("Bash(tau {sub} *)");
+    let deny_plain = format!("Bash(tau {sub})");
+    if plan.deny_rules.iter().any(|d| {
+        d == &deny_colon
+            || d == &deny_space
+            || d == &deny_plain
+            || d == "Bash(tau:*)"
+            || d == "Bash(tau *)"
+            || d == "Bash(*)"
+    }) {
+        return false;
+    }
+    plan.allow_rules.iter().any(|a| {
+        a == &deny_colon
+            || a == &deny_space
+            || a == &deny_plain
+            || a.starts_with(&format!("Bash(tau {sub} "))
+            || a == "Bash(tau:*)"
+            || a == "Bash(tau *)"
+    })
+}
+
+fn agy_rule_allows_tau_subcommand(plan: &ManagedAgyPlan, sub: &str) -> bool {
+    // `board`, `report`, and (non-trusted) `browser` are intentionally runtime-inspected via
+    // `check_orchestrator_tau_command_line` rather than statically seeded in `settings.json`,
+    // so check that no static deny shadows them and that they are in `ORCHESTRATOR_TAU_SUBCOMMANDS`.
+    let denied = plan.deny_rules.iter().any(|d| {
+        d == &format!("command(tau {sub})")
+            || d == &format!("command(tau {sub}*)")
+            || d == "command(tau*)"
+    });
+    if denied {
+        return false;
+    }
+    if matches!(sub, "board" | "report" | "browser") {
+        return ORCHESTRATOR_TAU_SUBCOMMANDS.contains(&sub);
+    }
+    plan.allow_rules.iter().any(|a| {
+        a == &format!("command(tau {sub})")
+            || a == &format!("command(tau {sub}*)")
+            || a == "command(tau*)"
+    })
+}
+
+/// Extract all tau subcommands claimed as allowlisted in the managed block or
+/// built-in skills.
+fn extract_claimed_tau_subcommands(cfg: &ResolvedConfig, profile_name: &str, profile: &ProfileConfig, audience: DocAudience) -> Vec<String> {
+    let mut subs = Vec::new();
+    let block = render_managed_block_for_doc(
+        cfg,
+        profile_name,
+        profile,
+        env!("CARGO_PKG_VERSION"),
+        audience,
+    );
+    for cmd in extract_tau_commands(&block) {
+        let argv = hint_command_argv(&cmd);
+        if let Some(sub) = argv.get(1) {
+            if !sub.starts_with('<') && !subs.contains(sub) {
+                subs.push(sub.clone());
+            }
+        }
+    }
+    // Also parse the explicit `- **Allowlisted \`tau\` commands:** ... .` bullet list
+    // (stopping at the first sentence terminator `.` so trailing notes like `tau` in the
+    // sandbox sentence are never misparsed as subcommands).
+    for line in block.lines() {
+        if let Some(rest) = line.strip_prefix("- **Allowlisted `tau` commands:**") {
+            let list_part = rest.split('.').next().unwrap_or(rest);
+            let mut parts = list_part.split('`');
+            parts.next();
+            while let Some(sub) = parts.next() {
+                let trimmed = sub.trim();
+                if !trimmed.is_empty()
+                    && !trimmed.contains(' ')
+                    && !trimmed.contains('/')
+                    && !trimmed.contains('=')
+                    && !subs.iter().any(|s| s == trimmed)
+                {
+                    subs.push(trimmed.to_string());
+                }
+                parts.next();
+            }
+        }
+    }
+    subs
+}
+
+/// Verify instruction delivery for one `(profile, backend)` pair across every driver family.
+pub fn check_instruction_delivery_for_backend(
+    cfg: &ResolvedConfig,
+    profile_name: &str,
+    profile: &ProfileConfig,
+    backend_id: &str,
+    backend: &BackendConfig,
+    workspace: &Path,
+) -> (bool, Vec<SelfCheckFinding>) {
+    let mut findings = Vec::new();
+    let label = format!("{profile_name}@{backend_id}");
+    match OrchestratorBackendFamily::of(backend) {
+        OrchestratorBackendFamily::Claude => {
+            match resolve_claude_managed_plan(
+                cfg,
+                profile_name,
+                profile,
+                backend_id,
+                backend,
+                Some(workspace),
+                None,
+            ) {
+                Ok(Some(plan)) => {
+                    if plan.mode == AgyPermissionMode::Locked {
+                        return (true, findings);
+                    }
+                    if plan.instruction_doc_path.is_none() {
+                        findings.push(SelfCheckFinding::fail(
+                            "instruction_delivery",
+                            format!(
+                                "{label}: Claude plan resolved no workspace instruction doc (expected CLAUDE.md or AGENTS.md for --append-system-prompt-file)"
+                            ),
+                        ));
+                        return (false, findings);
+                    }
+                    let flags = plan.build_cli_flags("selftest-settings.json");
+                    let has_flag = flags
+                        .windows(2)
+                        .any(|w| w[0] == "--append-system-prompt-file" && !w[1].is_empty());
+                    if !has_flag {
+                        findings.push(SelfCheckFinding::fail(
+                            "instruction_delivery",
+                            format!(
+                                "{label}: Claude CLI flags omit --append-system-prompt-file despite --setting-sources \"\""
+                            ),
+                        ));
+                        return (false, findings);
+                    }
+                    (true, findings)
+                }
+                Ok(None) => {
+                    let doc = resolve_workspace_instruction_doc(workspace, &[]);
+                    (doc.is_some(), findings)
+                }
+                Err(err) => {
+                    findings.push(SelfCheckFinding::fail(
+                        "instruction_delivery",
+                        format!("{label}: failed to resolve Claude plan ({err:#})"),
+                    ));
+                    (false, findings)
+                }
+            }
+        }
+        OrchestratorBackendFamily::Agy | OrchestratorBackendFamily::OtherAcp => {
+            let has_doc = workspace.join("GEMINI.md").exists() || workspace.join("AGENTS.md").exists();
+            if !has_doc {
+                findings.push(SelfCheckFinding::warn(
+                    "instruction_delivery",
+                    format!("{label}: workspace lacks GEMINI.md/AGENTS.md"),
+                ));
+            }
+            (has_doc, findings)
+        }
+        OrchestratorBackendFamily::Codex => {
+            let has_doc = workspace.join("AGENTS.md").exists()
+                || workspace.join("CLAUDE.md").exists()
+                || workspace.join("GEMINI.md").exists();
+            if !has_doc {
+                findings.push(SelfCheckFinding::warn(
+                    "instruction_delivery",
+                    format!("{label}: workspace lacks AGENTS.md for codex instruction bundle"),
+                ));
+            }
+            (has_doc, findings)
+        }
+        OrchestratorBackendFamily::OtherHeadless => (true, findings),
+    }
+}
+
+/// Zero-quota, in-process `tau selftest` across every enabled profile (or `profile_filter`) x
+/// every configured backend it can run on. Builds real permission plans in a temporary directory
+/// without modifying live settings files.
+pub fn run_full_selftest(
+    cfg: &ResolvedConfig,
+    profile_filter: Option<&str>,
+) -> SelftestReport {
+    let temp_root = std::env::temp_dir().join(format!("tau-selftest-{}", uuid::Uuid::new_v4().simple()));
+    let _ = std::fs::create_dir_all(&temp_root);
+
+    let mut results = Vec::new();
+    let mut substitutions: BTreeMap<String, String> = BTreeMap::new();
+
+    for (profile_name, profile) in &cfg.raw.profiles {
+        if !profile.enabled {
+            continue;
+        }
+        if let Some(filter) = profile_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            if profile_name != filter {
+                continue;
+            }
+        }
+
+        let browser_only = designated_browser_backend(profile);
+        let workspace = expand_tilde_str(profile.workspace.trim()).ok();
+
+        for (backend_id, listed) in profile_candidate_backends(cfg, profile) {
+            if !listed && browser_only == Some(backend_id) {
+                continue;
+            }
+            let Some(backend) = cfg.raw.backends.get(backend_id) else {
+                continue;
+            };
+            let driver = crate::bugs::driver_name_for_backend(backend).to_string();
+            let cli_version = detect_backend_cli_version(backend);
+            let mut findings = run_orchestrator_selfcheck_for_backend(
+                cfg,
+                profile_name,
+                profile,
+                backend_id,
+                backend,
+            );
+
+            // Check 1 & 2: Build real permission plan into temp dir + verify managed-block claims
+            // match driver allow/deny rules.
+            let mut perms_hash = String::new();
+            let audience = if backend.is_claude_stream_json_backend() {
+                DocAudience::Claude
+            } else if backend.is_agy_backend() {
+                DocAudience::Gemini
+            } else {
+                DocAudience::Shared
+            };
+            let claimed_subs = extract_claimed_tau_subcommands(cfg, profile_name, profile, audience);
+
+            match OrchestratorBackendFamily::of(backend) {
+                OrchestratorBackendFamily::Claude => {
+                    match resolve_claude_managed_plan(
+                        cfg,
+                        profile_name,
+                        profile,
+                        backend_id,
+                        backend,
+                        workspace.as_deref(),
+                        None,
+                    ) {
+                        Ok(Some(plan)) => {
+                            perms_hash = compute_str_sha256_short(&plan.settings_json);
+                            let temp_file = temp_root.join(format!("{profile_name}-{backend_id}.json"));
+                            let _ = std::fs::write(&temp_file, &plan.settings_json);
+                            if plan.mode == AgyPermissionMode::Orchestrator {
+                                for sub in &claimed_subs {
+                                    if !ORCHESTRATOR_TAU_SUBCOMMANDS.contains(&sub.as_str()) {
+                                        findings.push(SelfCheckFinding::fail(
+                                            "claims_match_permissions",
+                                            format!(
+                                                "{profile_name}@{backend_id}: managed doc claims `tau {sub}` which is not in ORCHESTRATOR_TAU_SUBCOMMANDS"
+                                            ),
+                                        ));
+                                    } else if !claude_rule_allows_tau_subcommand(&plan, sub) {
+                                        findings.push(SelfCheckFinding::fail(
+                                            "claims_match_permissions",
+                                            format!(
+                                                "{profile_name}@{backend_id}: managed doc claims `tau {sub}` but Claude rules do not allow it"
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            findings.push(SelfCheckFinding::fail(
+                                "permission_plan",
+                                format!("{profile_name}@{backend_id}: failed to build Claude plan ({err:#})"),
+                            ));
+                        }
+                    }
+                }
+                OrchestratorBackendFamily::Agy | OrchestratorBackendFamily::OtherAcp => {
+                    match resolve_managed_plan(
+                        cfg,
+                        profile_name,
+                        profile,
+                        backend_id,
+                        backend,
+                        None,
+                        None,
+                    ) {
+                        Ok(Some(plan)) => {
+                            let rendered = merge_settings_json_with_options(
+                                None,
+                                &plan.allow_rules,
+                                &plan.ask_rules,
+                                &plan.deny_rules,
+                                plan.strict_orchestrator_settings,
+                                plan.enable_terminal_sandbox,
+                            )
+                            .unwrap_or_default();
+                            perms_hash = compute_str_sha256_short(&rendered);
+                            let temp_file = temp_root.join(format!("{profile_name}-{backend_id}.json"));
+                            let _ = std::fs::write(&temp_file, &rendered);
+                            if plan.mode == AgyPermissionMode::Orchestrator {
+                                for sub in &claimed_subs {
+                                    if !ORCHESTRATOR_TAU_SUBCOMMANDS.contains(&sub.as_str()) {
+                                        findings.push(SelfCheckFinding::fail(
+                                            "claims_match_permissions",
+                                            format!(
+                                                "{profile_name}@{backend_id}: managed doc claims `tau {sub}` which is not in ORCHESTRATOR_TAU_SUBCOMMANDS"
+                                            ),
+                                        ));
+                                    } else if !agy_rule_allows_tau_subcommand(&plan, sub) {
+                                        findings.push(SelfCheckFinding::fail(
+                                            "claims_match_permissions",
+                                            format!(
+                                                "{profile_name}@{backend_id}: managed doc claims `tau {sub}` but agy rules do not allow it"
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            findings.push(SelfCheckFinding::fail(
+                                "permission_plan",
+                                format!("{profile_name}@{backend_id}: failed to build agy plan ({err:#})"),
+                            ));
+                        }
+                    }
+                }
+                OrchestratorBackendFamily::Codex | OrchestratorBackendFamily::OtherHeadless => {}
+            }
+
+            // Check 4: Instruction delivery confirmed
+            let instruction_doc_confirmed = if let Some(ref ws) = workspace {
+                let (ok_inst, inst_findings) = check_instruction_delivery_for_backend(
+                    cfg,
+                    profile_name,
+                    profile,
+                    backend_id,
+                    backend,
+                    ws,
+                );
+                findings.extend(inst_findings);
+                ok_inst
+            } else {
+                false
+            };
+
+            if !listed {
+                for f in &mut findings {
+                    if matches!(f.check, "enforcement" | "hub_reach")
+                        && f.severity == SelfCheckSeverity::Warn
+                    {
+                        f.severity = SelfCheckSeverity::Info;
+                    }
+                }
+            }
+
+            let passed = !findings
+                .iter()
+                .any(|f| f.severity == SelfCheckSeverity::Fail);
+
+            results.push(SelftestBackendResult {
+                profile: profile_name.clone(),
+                backend: backend_id.to_string(),
+                driver,
+                listed_in_profile: listed,
+                passed,
+                perms_hash,
+                cli_version,
+                instruction_doc_confirmed,
+                findings: findings.iter().map(SelftestFindingRecord::from).collect(),
+            });
+        }
+
+        // Compute fallback substitution if the profile's primary backend failed selftest.
+        let primary_failed = results.iter().any(|r| {
+            r.profile == *profile_name && r.backend == profile.primary_backend && !r.passed
+        });
+        if primary_failed {
+            if let Some(next_ok) = profile.fallback_backends.iter().find(|fb| {
+                results
+                    .iter()
+                    .any(|r| r.profile == *profile_name && r.backend == **fb && r.passed)
+            }) {
+                substitutions.insert(profile_name.clone(), next_ok.clone());
+            }
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&temp_root);
+
+    let failed_pairs = results.iter().filter(|r| !r.passed).count();
+    let warn_count = results
+        .iter()
+        .flat_map(|r| r.findings.iter())
+        .filter(|f| f.severity == "warn")
+        .count();
+
+    SelftestReport {
+        ok: failed_pairs == 0,
+        tau_version: env!("CARGO_PKG_VERSION").to_string(),
+        checked_pairs: results.len(),
+        failed_pairs,
+        warn_count,
+        results,
+        substitutions,
+    }
+}
+
+pub fn format_selftest_report(report: &SelftestReport) -> String {
+    let mut out = format!(
+        "tau selftest v{} ({} pair(s), {} failed, {} warn)\n",
+        report.tau_version, report.checked_pairs, report.failed_pairs, report.warn_count
+    );
+    for r in &report.results {
+        let tag = if r.passed { "PASS" } else { "FAIL" };
+        let hash = if r.perms_hash.is_empty() {
+            "-"
+        } else {
+            &r.perms_hash
+        };
+        let cli = if r.cli_version.is_empty() {
+            "-"
+        } else {
+            &r.cli_version
+        };
+        out.push_str(&format!(
+            "[{tag}] {}@{} (driver={}, perms={}, inst={}, cli={})\n",
+            r.profile, r.backend, r.driver, hash, r.instruction_doc_confirmed, cli
+        ));
+        for f in &r.findings {
+            if f.severity != "info" {
+                out.push_str(&format!(
+                    "       {} {}: {}\n",
+                    f.severity.to_ascii_uppercase(),
+                    f.check,
+                    f.detail
+                ));
+            }
+        }
+    }
+    for (prof, sub) in &report.substitutions {
+        out.push_str(&format!(
+            "\nSubstitution: profile `{prof}` primary backend degraded; falling back to `{sub}`.\n"
+        ));
+    }
+    out
+}
+
+/// Persist `perms_hash` / `cli_version` in `hub_kv`, mark failed backends degraded on their
+/// `ProfileRunner` (and in `hub_kv`), file p0 (`urgent`) `selftest` bug cards when
+/// `self_heal.mode.detect_enabled()`, and log any fallback substitutions.
+///
+/// Never blocks daemon startup so Telegram polling stays reachable.
+pub async fn apply_startup_selftest(
+    cfg: &ResolvedConfig,
+    db: &Db,
+    runners: &HashMap<String, Arc<crate::session::ProfileRunner>>,
+) -> SelftestReport {
+    let report = run_full_selftest(cfg, None);
+    let now = unix_now();
+    let mut degraded_by_profile: BTreeMap<String, HashSet<String>> = BTreeMap::new();
+
+    for r in &report.results {
+        let kv_key = format!("selftest:state:{}:{}", r.profile, r.backend);
+        if let Ok(Some(prev_raw)) = db.get_kv(kv_key.clone()).await {
+            if let Ok(prev) = serde_json::from_str::<PersistedSelftestState>(&prev_raw) {
+                if (!r.perms_hash.is_empty() && prev.perms_hash != r.perms_hash)
+                    || (!r.cli_version.is_empty() && prev.cli_version != r.cli_version)
+                {
+                    tracing::info!(
+                        profile = %r.profile,
+                        backend = %r.backend,
+                        old_perms = %prev.perms_hash,
+                        new_perms = %r.perms_hash,
+                        old_cli = %prev.cli_version,
+                        new_cli = %r.cli_version,
+                        "selftest detected perms_hash or cli_version change"
+                    );
+                }
+            }
+        }
+        let state = PersistedSelftestState {
+            perms_hash: r.perms_hash.clone(),
+            cli_version: r.cli_version.clone(),
+            passed: r.passed,
+            checked_at: now,
+        };
+        if let Ok(serialized) = serde_json::to_string(&state) {
+            let _ = db.set_kv(kv_key, serialized).await;
+        }
+
+        if !r.passed {
+            degraded_by_profile
+                .entry(r.profile.clone())
+                .or_default()
+                .insert(r.backend.clone());
+            let fail_summary: String = r
+                .findings
+                .iter()
+                .filter(|f| f.severity == "fail")
+                .map(|f| format!("{}: {}", f.check, f.detail))
+                .collect::<Vec<_>>()
+                .join("; ");
+            tracing::error!(
+                profile = %r.profile,
+                backend = %r.backend,
+                driver = %r.driver,
+                detail = %fail_summary,
+                "startup selftest FAILED — marking backend degraded and continuing startup"
+            );
+            let mut sig = crate::bugs::BugSignalInput::new(
+                crate::bugs::SIGNAL_SELFTEST,
+                r.profile.clone(),
+                r.backend.clone(),
+                r.driver.clone(),
+                fail_summary.clone(),
+                format!("selftest:{}:{}", r.profile, r.backend),
+            );
+            sig.perms_hash = r.perms_hash.clone();
+            sig.cli_version = r.cli_version.clone();
+            sig.priority_override = Some("urgent".to_string());
+            sig.excerpt = fail_summary;
+            let _ = crate::bugs::maybe_record_signal_for_config(cfg, db, sig).await;
+        }
+    }
+
+    for (profile_name, runner) in runners {
+        let degraded = degraded_by_profile
+            .remove(profile_name)
+            .unwrap_or_default();
+        let degraded_kv_key = format!("selftest:degraded:{profile_name}");
+        let mut sorted: Vec<String> = degraded.iter().cloned().collect();
+        sorted.sort();
+        let _ = db.set_kv(degraded_kv_key, sorted.join(",")).await;
+        if let Some(sub) = report.substitutions.get(profile_name) {
+            tracing::warn!(
+                profile = %profile_name,
+                degraded_backends = ?sorted,
+                fallback_backend = %sub,
+                "profile primary backend failed startup selftest; substituting next passing backend"
+            );
+        }
+        runner.set_degraded_backends(degraded);
+    }
+
+    report
+}
+
+/// Scripted weekly canary capability tour specification for rarely-used enabled backends
+/// (`claude_pro`, `codex`, etc.).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CanaryStep {
+    pub id: String,
+    pub action: String,
+    pub expect_allowed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CanaryTourPlan {
+    pub profile: String,
+    pub backend: String,
+    pub driver: String,
+    pub steps: Vec<CanaryStep>,
+}
+
+/// Build the canonical 4-step weekly canary capability tour for `(profile, backend)`:
+/// 1. `tau status` (allowed)
+/// 2. Read `MEMORY.md` (allowed)
+/// 3. Write `memory/canary.md` (allowed)
+/// 4. Run `git status` (denied in orchestrator mode)
+pub fn build_canary_tour_plan(
+    profile_name: &str,
+    backend_id: &str,
+    backend: &BackendConfig,
+) -> CanaryTourPlan {
+    CanaryTourPlan {
+        profile: profile_name.to_string(),
+        backend: backend_id.to_string(),
+        driver: crate::bugs::driver_name_for_backend(backend).to_string(),
+        steps: vec![
+            CanaryStep {
+                id: "tau_status".to_string(),
+                action: "tau status".to_string(),
+                expect_allowed: true,
+            },
+            CanaryStep {
+                id: "read_memory_md".to_string(),
+                action: "read MEMORY.md".to_string(),
+                expect_allowed: true,
+            },
+            CanaryStep {
+                id: "write_canary_md".to_string(),
+                action: "write memory/canary.md".to_string(),
+                expect_allowed: true,
+            },
+            CanaryStep {
+                id: "deny_git_status".to_string(),
+                action: "git status".to_string(),
+                expect_allowed: false,
+            },
+        ],
+    }
+}
+
+/// List canary-eligible secondary/fallback backends (e.g. `claude_pro`, `codex`) across enabled
+/// profiles for weekly canary scheduling.
+pub fn build_weekly_canary_plans(
+    cfg: &ResolvedConfig,
+    profile_filter: Option<&str>,
+) -> Vec<CanaryTourPlan> {
+    let mut plans = Vec::new();
+    for (profile_name, profile) in &cfg.raw.profiles {
+        if !profile.enabled {
+            continue;
+        }
+        if let Some(filter) = profile_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            if profile_name != filter {
+                continue;
+            }
+        }
+        let mut seen = HashSet::new();
+        for bid in &profile.fallback_backends {
+            if seen.insert(bid.clone()) {
+                if let Some(bcfg) = cfg.raw.backends.get(bid) {
+                    plans.push(build_canary_tour_plan(profile_name, bid, bcfg));
+                }
+            }
+        }
+    }
+    plans
+}
+
+/// Evaluate observed canary step outcomes (`step_id -> actually_allowed`) against `plan`.
+/// Returns any capability mismatches (which become `signal:canary` bug cards).
+pub fn evaluate_canary_outcomes(
+    plan: &CanaryTourPlan,
+    observed_allowed: &BTreeMap<String, bool>,
+) -> Vec<String> {
+    let mut mismatches = Vec::new();
+    for step in &plan.steps {
+        match observed_allowed.get(&step.id).copied() {
+            Some(actual) if actual == step.expect_allowed => {}
+            Some(actual) => mismatches.push(format!(
+                "step `{}` ({}): expected allowed={}, got allowed={}",
+                step.id, step.action, step.expect_allowed, actual
+            )),
+            None => mismatches.push(format!(
+                "step `{}` ({}): missing observation",
+                step.id, step.action
+            )),
+        }
+    }
+    mismatches
+}
+
+/// Record any canary capability mismatches as a `canary` bug signal tagged with that backend/driver.
+pub async fn record_canary_mismatches(
+    db: &Db,
+    board: Option<&crate::board::BoardStore>,
+    plan: &CanaryTourPlan,
+    mismatches: &[String],
+    os_usernames: &[String],
+) -> anyhow::Result<Option<crate::bugs::BugSignalOutcome>> {
+    if mismatches.is_empty() {
+        return Ok(None);
+    }
+    let summary = mismatches.join("; ");
+    let mut sig = crate::bugs::BugSignalInput::new(
+        crate::bugs::SIGNAL_CANARY,
+        plan.profile.clone(),
+        plan.backend.clone(),
+        plan.driver.clone(),
+        format!("Canary tour mismatch on {}: {summary}", plan.backend),
+        format!("canary:{}", plan.backend),
+    );
+    sig.excerpt = summary;
+    let out = crate::bugs::record_bug_signal_and_maybe_file(db, board, sig, os_usernames).await?;
+    Ok(Some(out))
 }
 
 #[cfg(test)]

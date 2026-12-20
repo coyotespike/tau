@@ -1151,9 +1151,18 @@ impl ProfileRunner {
                 }
                 other => other,
             };
-            if let Some(ref cplan) = claude_plan {
+            let claude_auto_memory_dir = claude_plan
+                .as_ref()
+                .and_then(|p| p.effective_auto_memory_dir());
+            let perms_hash = if let Some(ref cplan) = claude_plan {
                 let _ = cplan.sync_settings_file()?;
-            }
+                crate::selfcheck::compute_str_sha256_short(&cplan.settings_json)
+            } else if let Some(ref aplan) = effective_plan {
+                crate::selfcheck::compute_agy_plan_hash(aplan)
+            } else {
+                String::new()
+            };
+            let driver_name = crate::bugs::driver_name_for_backend(backend_cfg);
             let turn_model = crate::models::resolve_turn_model(
                 &self.profile_cfg,
                 backend_id,
@@ -1255,9 +1264,54 @@ impl ProfileRunner {
                     );
                 }
 
-                let opened = backend
+                let opened = match backend
                     .open_session(&self.profile_name, workspace, resume_id, &overrides, &env)
-                    .await?;
+                    .await
+                {
+                    Ok(o) => o,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let lower = msg.to_ascii_lowercase();
+                        let is_quota = lower.contains("429")
+                            || lower.contains("resource_exhausted")
+                            || lower.contains("quota")
+                            || lower.contains("rate_limit")
+                            || lower.contains("rate limit")
+                            || lower.contains("usage limit");
+                        if is_quota && opts.allow_failover && idx + 1 < candidates.len() {
+                            let cooldown_secs = backend_cfg.cooldown_secs_on_rate_limit;
+                            let _ = self
+                                .db
+                                .record_turn_metric(TurnMetricRow {
+                                    id: 0,
+                                    ts: unix_now(),
+                                    profile: self.profile_name.clone(),
+                                    backend: backend_id.clone(),
+                                    origin: opts.origin.clone(),
+                                    duration_ms: attempt_started.elapsed().as_millis() as u64,
+                                    outcome: "rate_limited".to_string(),
+                                    cooldown_hit: true,
+                                })
+                                .await;
+                            let _ = self
+                                .db
+                                .set_backend_cooldown(
+                                    backend_id.clone(),
+                                    msg.clone(),
+                                    cooldown_secs,
+                                )
+                                .await;
+                            warn!(
+                                from = %backend_id,
+                                to = %candidates[idx + 1],
+                                error = %msg,
+                                "failing over to next backend after rate limit during open_session"
+                            );
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                };
                 let fresh = !opened.resumed;
 
                 // P0-8: explicit notice on failed load; reject active_chat trigger unless allow_fresh=true
@@ -1510,6 +1564,23 @@ impl ProfileRunner {
                 attempt_input.text = format!(
                     "[Fallback from {} due to quota cooldown; read STATE.md / daily note if needed]\n\n{}",
                     candidates[idx - 1],
+                    attempt_input.text
+                );
+            } else if backend_id != preferred_backend {
+                let reason = if self.is_backend_degraded(preferred_backend) {
+                    "degraded startup selftest"
+                } else {
+                    "quota cooldown"
+                };
+                warn!(
+                    profile = %self.profile_name,
+                    requested = %preferred_backend,
+                    actual = %backend_id,
+                    reason,
+                    "substituting fallback backend for unavailable preferred backend"
+                );
+                attempt_input.text = format!(
+                    "[Fallback from {preferred_backend} to {backend_id} due to {reason}; read STATE.md / daily note if needed]\n\n{}",
                     attempt_input.text
                 );
             }
@@ -1988,11 +2059,68 @@ impl ProfileRunner {
                                         }
                                     }
                                 }
+                                ControlEvent::HintDriftObserved { detail } => {
+                                    let mut sig = crate::bugs::BugSignalInput::new(
+                                        crate::bugs::SIGNAL_HINT_DRIFT,
+                                        self.profile_name.clone(),
+                                        backend_id.clone(),
+                                        driver_name,
+                                        detail.clone(),
+                                        "clap_exit_2",
+                                    );
+                                    sig.perms_hash = perms_hash.clone();
+                                    sig.evidence_ref = opts
+                                        .job_id
+                                        .as_deref()
+                                        .map(|j| format!(".tau-jobs/{j}.md"))
+                                        .unwrap_or_default();
+                                    sig.excerpt = detail;
+                                    let _ = crate::bugs::maybe_record_signal_for_config(
+                                        &self.config,
+                                        &self.db,
+                                        sig,
+                                    )
+                                    .await;
+                                }
                                 ControlEvent::ToolDenied {
                                     tool_name,
                                     raw_input,
                                 } => {
                                     tool_seen = true;
+                                    let claimed_allowed = crate::bugs::is_claimed_allowed_denial(
+                                        &tool_name,
+                                        &raw_input,
+                                        workspace,
+                                        claude_auto_memory_dir.as_deref(),
+                                    );
+                                    let mut sig = crate::bugs::BugSignalInput::new(
+                                        crate::bugs::SIGNAL_PERMISSION_DENIAL,
+                                        self.profile_name.clone(),
+                                        backend_id.clone(),
+                                        driver_name,
+                                        format!("Tool `{tool_name}` denied by vendor permission rules"),
+                                        if claimed_allowed {
+                                            "claimed_allowed_denial"
+                                        } else {
+                                            "vendor_settings_deny"
+                                        },
+                                    );
+                                    sig.claimed_allowed = claimed_allowed;
+                                    sig.perms_hash = perms_hash.clone();
+                                    sig.evidence_ref = opts
+                                        .job_id
+                                        .as_deref()
+                                        .map(|j| format!(".tau-jobs/{j}.md"))
+                                        .unwrap_or_default();
+                                    sig.excerpt = format!(
+                                        "tool={tool_name} claimed_allowed={claimed_allowed} input={raw_input}"
+                                    );
+                                    let _ = crate::bugs::maybe_record_signal_for_config(
+                                        &self.config,
+                                        &self.db,
+                                        sig,
+                                    )
+                                    .await;
                                     let signature = build_denied_call_signature(
                                         &tool_name,
                                         "",
@@ -2162,6 +2290,8 @@ impl ProfileRunner {
                                             }));
                                         }
                                     }
+                                    let perm_tool_for_sig = tool_name.clone();
+                                    let perm_input_for_sig = raw_input.clone();
                                     match self
                                         .handle_permission_request(
                                             chat_id,
@@ -2188,9 +2318,79 @@ impl ProfileRunner {
                                         .await
                                     {
                                         PermissionHandlingOutcome::OrchestratorDenied(denied) => {
+                                            let claimed_allowed =
+                                                crate::bugs::is_claimed_allowed_denial(
+                                                    &perm_tool_for_sig,
+                                                    &perm_input_for_sig,
+                                                    workspace,
+                                                    claude_auto_memory_dir.as_deref(),
+                                                );
+                                            let mut sig = crate::bugs::BugSignalInput::new(
+                                                crate::bugs::SIGNAL_PERMISSION_DENIAL,
+                                                self.profile_name.clone(),
+                                                backend_id.clone(),
+                                                driver_name,
+                                                format!(
+                                                    "Tool `{perm_tool_for_sig}` denied in orchestrator mode"
+                                                ),
+                                                if claimed_allowed {
+                                                    "claimed_allowed_denial"
+                                                } else {
+                                                    "orchestrator_policy_deny"
+                                                },
+                                            );
+                                            sig.claimed_allowed = claimed_allowed;
+                                            sig.perms_hash = perms_hash.clone();
+                                            sig.evidence_ref = opts
+                                                .job_id
+                                                .as_deref()
+                                                .map(|j| format!(".tau-jobs/{j}.md"))
+                                                .unwrap_or_default();
+                                            sig.excerpt = denied.reason.clone();
+                                            let _ = crate::bugs::maybe_record_signal_for_config(
+                                                &self.config,
+                                                &self.db,
+                                                sig,
+                                            )
+                                            .await;
                                             orchestrator_denials.push(denied);
                                         }
                                         PermissionHandlingOutcome::PolicyDenied(denied) => {
+                                            let claimed_allowed =
+                                                crate::bugs::is_claimed_allowed_denial(
+                                                    &perm_tool_for_sig,
+                                                    &perm_input_for_sig,
+                                                    workspace,
+                                                    claude_auto_memory_dir.as_deref(),
+                                                );
+                                            let mut sig = crate::bugs::BugSignalInput::new(
+                                                crate::bugs::SIGNAL_PERMISSION_DENIAL,
+                                                self.profile_name.clone(),
+                                                backend_id.clone(),
+                                                driver_name,
+                                                format!(
+                                                    "Tool `{perm_tool_for_sig}` denied by permission policy"
+                                                ),
+                                                if claimed_allowed {
+                                                    "claimed_allowed_denial"
+                                                } else {
+                                                    "policy_deny"
+                                                },
+                                            );
+                                            sig.claimed_allowed = claimed_allowed;
+                                            sig.perms_hash = perms_hash.clone();
+                                            sig.evidence_ref = opts
+                                                .job_id
+                                                .as_deref()
+                                                .map(|j| format!(".tau-jobs/{j}.md"))
+                                                .unwrap_or_default();
+                                            sig.excerpt = denied.reason.clone();
+                                            let _ = crate::bugs::maybe_record_signal_for_config(
+                                                &self.config,
+                                                &self.db,
+                                                sig,
+                                            )
+                                            .await;
                                             policy_denials.push(denied);
                                         }
                                         PermissionHandlingOutcome::OrchestratorAllowed

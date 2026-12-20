@@ -291,6 +291,7 @@ pub struct ProfileRunner {
     inbound_batch_override: std::sync::RwLock<Option<InboundBatchSettings>>,
     retry_ladder_override: std::sync::RwLock<Option<crate::retry::RetryLadder>>,
     chat_queue_modes: std::sync::RwLock<HashMap<ChatTarget, QueueMode>>,
+    degraded_backends: std::sync::RwLock<HashSet<String>>,
     seen_callback_updates: Mutex<HashSet<i64>>,
     in_flight_synthetic_jobs: Arc<Mutex<HashSet<String>>>,
     turn_seq: AtomicI64,
@@ -359,6 +360,7 @@ impl ProfileRunner {
             inbound_batch_override: std::sync::RwLock::new(None),
             retry_ladder_override: std::sync::RwLock::new(None),
             chat_queue_modes: std::sync::RwLock::new(HashMap::new()),
+            degraded_backends: std::sync::RwLock::new(HashSet::new()),
             seen_callback_updates: Mutex::new(HashSet::new()),
             in_flight_synthetic_jobs: Arc::new(Mutex::new(HashSet::new())),
             turn_seq: AtomicI64::new(1),
@@ -376,6 +378,21 @@ impl ProfileRunner {
     /// Override maximum tool-boundary settle wait (ms) for soft steer (defaults to 3000ms).
     pub fn set_steer_tool_settle_ms(&self, ms: u64) {
         self.steer_tool_settle_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// Replace the set of backends marked degraded by startup `tau selftest` for this profile.
+    pub fn set_degraded_backends(&self, degraded: HashSet<String>) {
+        if let Ok(mut guard) = self.degraded_backends.write() {
+            *guard = degraded;
+        }
+    }
+
+    /// Return whether `backend_id` is currently marked degraded by startup `tau selftest`.
+    pub fn is_backend_degraded(&self, backend_id: &str) -> bool {
+        self.degraded_backends
+            .read()
+            .ok()
+            .is_some_and(|g| g.contains(backend_id))
     }
 
     /// Effective per-chat queue mode (`Followup` default, or `Steer`).
@@ -616,7 +633,8 @@ impl ProfileRunner {
             allow_failover,
         );
 
-        let mut eligible = Vec::new();
+        let mut healthy = Vec::new();
+        let mut degraded_fallback = Vec::new();
         for bid in raw_order {
             let Some(bcfg) = self.config.raw.backends.get(&bid) else {
                 continue;
@@ -637,9 +655,17 @@ impl ProfileRunner {
             {
                 continue;
             }
-            eligible.push(bid);
+            if allow_failover && self.is_backend_degraded(&bid) {
+                degraded_fallback.push(bid);
+            } else {
+                healthy.push(bid);
+            }
         }
-        eligible
+        if !healthy.is_empty() {
+            healthy
+        } else {
+            degraded_fallback
+        }
     }
 
     pub async fn handle_trigger(self: &Arc<Self>, req: TriggerRequest) -> Result<Option<String>> {

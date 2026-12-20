@@ -132,6 +132,11 @@ pub enum ControlEvent {
         tool_name: String,
         raw_input: serde_json::Value,
     },
+    /// Emitted when a tool result contains an unknown `tau` subcommand / clap exit-2 error
+    /// indicating hint or doc drift.
+    HintDriftObserved {
+        detail: String,
+    },
     /// Latched on first tool activity: once seen, automatic cross-backend failover is forbidden.
     ToolActivitySeen,
     /// Emitted once per unique tool call observed during a turn (used for self-review tool counters).

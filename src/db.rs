@@ -68,6 +68,22 @@ pub struct TurnMetricRow {
     pub cooldown_hit: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BugSignalRow {
+    pub id: i64,
+    pub ts: i64,
+    pub kind: String,
+    pub profile: String,
+    pub backend: String,
+    pub driver: String,
+    pub perms_hash: String,
+    pub cli_version: String,
+    pub tau_version: String,
+    pub fingerprint: String,
+    pub evidence_ref: String,
+    pub excerpt: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct VendorSessionRow {
     pub profile_name: String,
@@ -507,6 +523,96 @@ impl Db {
                         duration_ms: r.get::<_, i64>(5)?.max(0) as u64,
                         outcome: r.get(6)?,
                         cooldown_hit: r.get::<_, i64>(7)? != 0,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn record_bug_signal(&self, row: BugSignalRow) -> Result<i64> {
+        self.exec(move |conn| {
+            conn.execute(
+                "INSERT INTO bug_signals
+                 (ts, kind, profile, backend, driver, perms_hash, cli_version, tau_version, fingerprint, evidence_ref, excerpt)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    row.ts,
+                    row.kind,
+                    row.profile,
+                    row.backend,
+                    row.driver,
+                    row.perms_hash,
+                    row.cli_version,
+                    row.tau_version,
+                    row.fingerprint,
+                    row.evidence_ref,
+                    row.excerpt,
+                ],
+            )?;
+            Ok(conn.last_insert_rowid())
+        })
+        .await
+    }
+
+    pub async fn count_bug_signals_for_fingerprint_since(
+        &self,
+        fingerprint: String,
+        since_ts: i64,
+    ) -> Result<usize> {
+        self.exec(move |conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM bug_signals WHERE fingerprint = ?1 AND ts >= ?2",
+                params![fingerprint, since_ts],
+                |r| r.get(0),
+            )?;
+            Ok(count.max(0) as usize)
+        })
+        .await
+    }
+
+    pub async fn count_distinct_evidence_for_fingerprint_since(
+        &self,
+        fingerprint: String,
+        since_ts: i64,
+    ) -> Result<usize> {
+        self.exec(move |conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(DISTINCT CASE WHEN TRIM(evidence_ref) != '' THEN evidence_ref ELSE CAST(id AS TEXT) END)
+                 FROM bug_signals
+                 WHERE fingerprint = ?1 AND ts >= ?2",
+                params![fingerprint, since_ts],
+                |r| r.get(0),
+            )?;
+            Ok(count.max(0) as usize)
+        })
+        .await
+    }
+
+    pub async fn query_bug_signals_since(&self, since_ts: i64) -> Result<Vec<BugSignalRow>> {
+        self.exec(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, ts, kind, profile, backend, driver, perms_hash, cli_version, tau_version, fingerprint, evidence_ref, excerpt
+                 FROM bug_signals
+                 WHERE ts >= ?1
+                 ORDER BY ts ASC, id ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![since_ts], |r| {
+                    Ok(BugSignalRow {
+                        id: r.get(0)?,
+                        ts: r.get(1)?,
+                        kind: r.get(2)?,
+                        profile: r.get(3)?,
+                        backend: r.get(4)?,
+                        driver: r.get(5)?,
+                        perms_hash: r.get(6)?,
+                        cli_version: r.get(7)?,
+                        tau_version: r.get(8)?,
+                        fingerprint: r.get(9)?,
+                        evidence_ref: r.get(10)?,
+                        excerpt: r.get(11)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -3140,6 +3246,37 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
                 ON schedules (enabled, next_run_at, quota_hold_until);
 
             PRAGMA user_version = 10;
+            ",
+        )?;
+    }
+    if version < 11 {
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS bug_signals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                profile TEXT NOT NULL,
+                backend TEXT NOT NULL,
+                driver TEXT NOT NULL,
+                perms_hash TEXT NOT NULL DEFAULT '',
+                cli_version TEXT NOT NULL DEFAULT '',
+                tau_version TEXT NOT NULL DEFAULT '',
+                fingerprint TEXT NOT NULL,
+                evidence_ref TEXT NOT NULL DEFAULT '',
+                excerpt TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_bug_signals_fp_ts
+                ON bug_signals (fingerprint, ts DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_bug_signals_ts
+                ON bug_signals (ts DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_bug_signals_backend_ts
+                ON bug_signals (backend, ts DESC);
+
+            PRAGMA user_version = 11;
             ",
         )?;
     }

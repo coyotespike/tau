@@ -945,6 +945,34 @@ fn parse_headless_event(
                     }
                 }
             }
+            "user" => {
+                if let Some(blocks) = val
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(|c| c.as_array())
+                {
+                    for b in blocks {
+                        if b.get("type").and_then(|t| t.as_str()) == Some("tool_result") {
+                            let content_str = match b.get("content") {
+                                Some(Value::String(s)) => s.clone(),
+                                Some(Value::Array(arr)) => arr
+                                    .iter()
+                                    .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                                _ => String::new(),
+                            };
+                            if let Some(detail) =
+                                crate::bugs::detect_unknown_tau_subcommand_error(&content_str)
+                            {
+                                let _ = sink
+                                    .control_tx
+                                    .send(ControlEvent::HintDriftObserved { detail });
+                            }
+                        }
+                    }
+                }
+            }
             "result" => {
                 if let Some(res) = val.get("result") {
                     maybe_record_session_id(
@@ -1029,6 +1057,34 @@ fn parse_headless_event(
                     }
                 }
             }
+            "user" => {
+                if let Some(blocks) = val
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(|c| c.as_array())
+                {
+                    for b in blocks {
+                        if b.get("type").and_then(|t| t.as_str()) == Some("tool_result") {
+                            let content_str = match b.get("content") {
+                                Some(Value::String(s)) => s.clone(),
+                                Some(Value::Array(arr)) => arr
+                                    .iter()
+                                    .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                                _ => String::new(),
+                            };
+                            if let Some(detail) =
+                                crate::bugs::detect_unknown_tau_subcommand_error(&content_str)
+                            {
+                                let _ = sink
+                                    .control_tx
+                                    .send(ControlEvent::HintDriftObserved { detail });
+                            }
+                        }
+                    }
+                }
+            }
             "result" => {
                 maybe_record_session_id(
                     val.get("session_id").and_then(|v| v.as_str()),
@@ -1092,6 +1148,18 @@ fn parse_headless_event(
                                 active_tool: Some(label),
                                 updated_at: Some(Instant::now()),
                             });
+                            let cmd_out = item
+                                .get("aggregated_output")
+                                .or_else(|| item.get("output"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            if let Some(detail) =
+                                crate::bugs::detect_unknown_tau_subcommand_error(cmd_out)
+                            {
+                                let _ = sink
+                                    .control_tx
+                                    .send(ControlEvent::HintDriftObserved { detail });
+                            }
                         }
                         _ => {}
                     }

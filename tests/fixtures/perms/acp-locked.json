@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "allow": [],
+    "ask": [],
+    "deny": [
+      "read_file(<HOME>/.ssh)",
+      "write_file(<HOME>/.ssh)",
+      "read_file(<HOME>/.gemini)",
+      "write_file(<HOME>/.gemini)",
+      "read_file(<HOME>/.config/tau)",
+      "write_file(<HOME>/.config/tau)"
+    ]
+  }
+}

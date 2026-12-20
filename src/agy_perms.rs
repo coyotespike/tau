@@ -20,32 +20,11 @@ use crate::config::{
     ProfileConfig, ResolvedConfig,
 };
 
-const TAU_SEED_SUBCOMMANDS: [&str; 20] = [
-    "board",
-    "usage",
-    "send",
-    "send-media",
-    "status",
-    "delegate",
-    "job",
-    "memory",
-    "search",
-    "doctor",
-    "insights",
-    "review",
-    "kv",
-    "skills",
-    "peer",
-    "browser",
-    "intent",
-    "schedule",
-    "consult",
-    "models",
-];
-
 /// Fast, non-blocking `tau` subcommands allowlisted in `mode = "orchestrator"` (`consult` is a
 /// single read-only second-opinion turn run by the hub, not a worker).
-pub const ORCHESTRATOR_TAU_SUBCOMMANDS: [&str; 21] = [
+/// Also used as the single source of truth for `TAU_SEED_SUBCOMMANDS` and the generated managed
+/// workspace doc block so the three can never drift apart.
+pub const ORCHESTRATOR_TAU_SUBCOMMANDS: [&str; 23] = [
     "delegate",
     "job",
     "status",
@@ -59,6 +38,8 @@ pub const ORCHESTRATOR_TAU_SUBCOMMANDS: [&str; 21] = [
     "insights",
     "review",
     "doctor",
+    "selftest",
+    "ci-watch",
     "send",
     "send-media",
     "skills",
@@ -68,6 +49,8 @@ pub const ORCHESTRATOR_TAU_SUBCOMMANDS: [&str; 21] = [
     "consult",
     "models",
 ];
+
+const TAU_SEED_SUBCOMMANDS: &[&str] = &ORCHESTRATOR_TAU_SUBCOMMANDS;
 
 /// Heavy shell, build, VCS, runtime, network, and file-mutation binaries explicitly denied
 /// in `mode = "orchestrator"` so code/shell work must be delegated to background workers.
@@ -1491,7 +1474,7 @@ fn build_plan_from_sources(
         let subs: &[&str] = if mode == AgyPermissionMode::Orchestrator {
             &ORCHESTRATOR_TAU_SUBCOMMANDS
         } else {
-            &TAU_SEED_SUBCOMMANDS
+            TAU_SEED_SUBCOMMANDS
         };
         for sub in subs {
             // M4 / P0-2: never statically allow `tau board*` or `tau report*` so flag-first or

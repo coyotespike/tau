@@ -375,8 +375,13 @@ pub fn render_managed_block_for_doc(
             } else {
                 ""
             };
+            let allowed_tau_cmds = crate::agy_perms::ORCHESTRATOR_TAU_SUBCOMMANDS
+                .iter()
+                .map(|sub| format!("`{sub}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
             lines.push(format!(
-                "- **Allowlisted `tau` commands:** `delegate`, `job`, `status`, `search`, `memory`, `board`, `usage`, `peer`, `report`, `kv`, `intent`, `schedule`, `insights`, `review`, `doctor`, `send`, `send-media`, `skills`, `browser`.{sandbox_note}"
+                "- **Allowlisted `tau` commands:** {allowed_tau_cmds}.{sandbox_note}"
             ));
         }
         Some(AgyPermissionMode::Locked) => {

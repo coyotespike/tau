@@ -22,6 +22,65 @@ pub struct TauConfig {
     pub browser: Option<BrowserConfig>,
     #[serde(default)]
     pub peers: BTreeMap<String, PeerConfig>,
+    #[serde(default)]
+    pub self_heal: SelfHealConfig,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SelfHealMode {
+    #[default]
+    Off,
+    Detect,
+    Fix,
+    Merge,
+}
+
+impl SelfHealMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Detect => "detect",
+            Self::Fix => "fix",
+            Self::Merge => "merge",
+        }
+    }
+
+    pub fn detect_enabled(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SelfHealConfig {
+    pub mode: SelfHealMode,
+    pub max_concurrent_fix_jobs: usize,
+    pub max_fix_jobs_per_day: usize,
+    pub per_fingerprint_cooldown_hours: u64,
+    pub max_attempts_per_bug: u32,
+    pub fixer_backend: Option<String>,
+    pub reviewer_backend: Option<String>,
+    pub convergence_reviewer_backend: Option<String>,
+    pub quota_floor_pct: u8,
+    pub canary_enabled: bool,
+}
+
+impl Default for SelfHealConfig {
+    fn default() -> Self {
+        Self {
+            mode: SelfHealMode::Off,
+            max_concurrent_fix_jobs: 1,
+            max_fix_jobs_per_day: 4,
+            per_fingerprint_cooldown_hours: 24,
+            max_attempts_per_bug: 3,
+            fixer_backend: None,
+            reviewer_backend: None,
+            convergence_reviewer_backend: None,
+            quota_floor_pct: 30,
+            canary_enabled: false,
+        }
+    }
 }
 
 /// Remote peer `tau` hub configuration for A2A peer comms (`tau peer`).
@@ -1138,6 +1197,38 @@ impl ResolvedConfig {
                             VALID_HTTP_TOKEN_TARGETS.join("|")
                         );
                     }
+                }
+            }
+        }
+
+        // Validate optional [self_heal] settings
+        if raw.self_heal.max_concurrent_fix_jobs == 0 {
+            bail!("self_heal.max_concurrent_fix_jobs must be >= 1");
+        }
+        if raw.self_heal.max_attempts_per_bug == 0 {
+            bail!("self_heal.max_attempts_per_bug must be >= 1");
+        }
+        if raw.self_heal.quota_floor_pct > 100 {
+            bail!(
+                "self_heal.quota_floor_pct must be between 0 and 100 (got {})",
+                raw.self_heal.quota_floor_pct
+            );
+        }
+        for (field, maybe_backend) in [
+            ("fixer_backend", &raw.self_heal.fixer_backend),
+            ("reviewer_backend", &raw.self_heal.reviewer_backend),
+            (
+                "convergence_reviewer_backend",
+                &raw.self_heal.convergence_reviewer_backend,
+            ),
+        ] {
+            if let Some(ref bid) = maybe_backend {
+                let trimmed = bid.trim();
+                if !trimmed.is_empty() && !raw.backends.contains_key(trimmed) {
+                    bail!(
+                        "self_heal.{field} references unknown backend '{}'",
+                        trimmed
+                    );
                 }
             }
         }

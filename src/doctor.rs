@@ -111,6 +111,8 @@ pub struct InsightsReport {
     pub by_backend: BTreeMap<String, BackendInsight>,
     pub by_profile: BTreeMap<String, usize>,
     pub by_origin: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bug_skew: Option<crate::insights::BugSkewReport>,
 }
 
 /// Run the full read-only `tau doctor` audit against `config_path`.
@@ -252,7 +254,33 @@ pub async fn run_doctor_with_options(
         checks.extend(run_instruction_probes(&cfg).await);
     }
 
-    DoctorReport::from_checks(checks)
+    let report = DoctorReport::from_checks(checks);
+
+    // Phase 1 self-healing: record doctor check outcomes (`doctor:<check>` WARN/FAIL files card;
+    // 2 consecutive OK runs auto-close).
+    if cfg.raw.self_heal.mode.detect_enabled() {
+        if let Ok(db) = Db::open(&cfg.state_db_path) {
+            let board = cfg
+                .resolve_board_db_path()
+                .ok()
+                .and_then(|p| crate::board::BoardStore::open(&p).ok());
+            let usernames = crate::report::collect_current_os_usernames();
+            for check in &report.checks {
+                let is_ok = check.status == CheckStatus::Pass;
+                let _ = crate::bugs::record_doctor_check_outcome(
+                    &db,
+                    board.as_ref(),
+                    &check.name,
+                    is_ok,
+                    &check.detail,
+                    &usernames,
+                )
+                .await;
+            }
+        }
+    }
+
+    report
 }
 
 fn check_secrets_file(cfg: &ResolvedConfig) -> DoctorCheck {
@@ -2100,6 +2128,35 @@ pub async fn collect_insights(db: &Db, days: u32) -> Result<InsightsReport> {
     Ok(compute_insights(&rows, clamped_days))
 }
 
+/// Collect `InsightsReport` enriched with per-backend & per-driver bug skew (`bugs_per_100_turns`).
+/// When `cfg.raw.self_heal.mode.detect_enabled()`, files `parity:<backend>` high-priority cards
+/// for any backend with rate >= 3x median and >= 3 open bugs.
+pub async fn collect_insights_with_config(
+    db: &Db,
+    cfg: &ResolvedConfig,
+    days: u32,
+) -> Result<InsightsReport> {
+    let mut report = collect_insights(db, days).await?;
+    let board = cfg
+        .resolve_board_db_path()
+        .ok()
+        .and_then(|p| crate::board::BoardStore::open(&p).ok());
+    let usernames = crate::report::collect_current_os_usernames();
+    let (skew, _filed) = crate::insights::collect_bug_skew(
+        db,
+        board.as_ref(),
+        Some(cfg),
+        days,
+        cfg.raw.self_heal.mode.detect_enabled(),
+        &usernames,
+    )
+    .await?;
+    if !skew.by_backend.is_empty() || !skew.by_driver.is_empty() {
+        report.bug_skew = Some(skew);
+    }
+    Ok(report)
+}
+
 /// Pure deterministic aggregation over `TurnMetricRow` slices.
 pub fn compute_insights(rows: &[TurnMetricRow], days: u32) -> InsightsReport {
     let total = rows.len();
@@ -2198,6 +2255,7 @@ pub fn compute_insights(rows: &[TurnMetricRow], days: u32) -> InsightsReport {
         by_backend,
         by_profile,
         by_origin,
+        bug_skew: None,
     }
 }
 
@@ -2253,6 +2311,9 @@ pub fn format_insights_report(report: &InsightsReport) -> String {
         for (prof, cnt) in &report.by_profile {
             out.push_str(&format!("  {prof:<20} {cnt}\n"));
         }
+    }
+    if let Some(ref skew) = report.bug_skew {
+        out.push_str(&crate::insights::format_bug_skew_section(skew));
     }
     out
 }

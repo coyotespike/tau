@@ -27,7 +27,8 @@ use tau::chat_update::{daemon_config_path, set_daemon_config_path, validate_upda
 use tau::config::{expand_tilde, expand_tilde_str, BackendKind, KanbanMode, ResolvedConfig};
 use tau::db::{unix_now, Db, ScheduleRow, StandingIntentRow};
 use tau::doctor::{
-    collect_insights, format_doctor_report, format_insights_report, run_doctor_with_options,
+    collect_insights_with_config, format_doctor_report, format_insights_report,
+    run_doctor_with_options,
 };
 use tau::http::{resolve_http_tokens, run_deferred_delivery_loop, serve_http, HttpState};
 use tau::init::{run_init, InitOptions};
@@ -420,6 +421,40 @@ enum Commands {
         #[arg(long, default_value_t = 30)]
         days: u32,
         /// Emit machine-readable JSON report
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Zero-quota in-process self-test across enabled profiles x configured backends (permission plans, hints, instruction delivery)
+    Selftest {
+        /// Restrict self-test to a single profile name
+        #[arg(long)]
+        profile: Option<String>,
+        /// Show or evaluate weekly canary capability tour plans for secondary backends
+        #[arg(long, default_value_t = false)]
+        canary: bool,
+        /// Emit machine-readable JSON report
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Watch or verify a GitHub Actions workflow run with two-read failure verification (API conclusion + non-empty --log-failed)
+    #[command(name = "ci-watch")]
+    CiWatch {
+        /// GitHub repository (owner/repo); defaults to hub.update_repo or current gh repo
+        #[arg(long)]
+        repo: Option<String>,
+        /// Specific GitHub Actions run ID (defaults to latest run on --branch)
+        #[arg(long)]
+        run_id: Option<String>,
+        /// Branch filter when resolving the latest run
+        #[arg(long)]
+        branch: Option<String>,
+        /// Poll interval in seconds while run is in progress (0 = single check)
+        #[arg(long, default_value_t = 0)]
+        poll_secs: u64,
+        /// Maximum seconds to wait when polling
+        #[arg(long, default_value_t = 900)]
+        timeout_secs: u64,
+        /// Emit machine-readable JSON verdict
         #[arg(long, default_value_t = false)]
         json: bool,
     },
@@ -2726,11 +2761,136 @@ async fn main() -> Result<()> {
             json: as_json,
         } => {
             let db = Db::open(&cfg.state_db_path)?;
-            let report = collect_insights(&db, days).await?;
+            let report = collect_insights_with_config(&db, &cfg, days).await?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 println!("{}", format_insights_report(&report));
+            }
+            Ok(())
+        }
+        Commands::Selftest {
+            profile,
+            canary,
+            json: as_json,
+        } => {
+            let report = tau::selfcheck::run_full_selftest(&cfg, profile.as_deref());
+            if canary {
+                let plans = tau::selfcheck::build_weekly_canary_plans(&cfg, profile.as_deref());
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "selftest": report,
+                            "canary_enabled": cfg.raw.self_heal.canary_enabled,
+                            "canary_plans": plans,
+                        }))?
+                    );
+                } else {
+                    println!("{}", tau::selfcheck::format_selftest_report(&report));
+                    println!(
+                        "\nWeekly canary (enabled={}): {} secondary backend tour(s)",
+                        cfg.raw.self_heal.canary_enabled,
+                        plans.len()
+                    );
+                    for p in &plans {
+                        println!(
+                            "  {}@{} (driver={}): {}",
+                            p.profile,
+                            p.backend,
+                            p.driver,
+                            p.steps
+                                .iter()
+                                .map(|s| s.action.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" -> ")
+                        );
+                    }
+                }
+            } else if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", tau::selfcheck::format_selftest_report(&report));
+            }
+            if !report.ok {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        Commands::CiWatch {
+            repo,
+            run_id,
+            branch,
+            poll_secs,
+            timeout_secs,
+            json: as_json,
+        } => {
+            let effective_repo = repo.or_else(|| cfg.raw.hub.update_repo.clone());
+            let gh_bin = Path::new("gh");
+            let target_run_id = match run_id {
+                Some(id) if !id.trim().is_empty() => id.trim().to_string(),
+                _ => tau::ci_watch::resolve_latest_run_id(
+                    gh_bin,
+                    effective_repo.as_deref(),
+                    branch.as_deref(),
+                )?,
+            };
+            let started = std::time::Instant::now();
+            let view = loop {
+                let v = tau::ci_watch::fetch_run_view(
+                    gh_bin,
+                    effective_repo.as_deref(),
+                    &target_run_id,
+                )?;
+                if poll_secs == 0
+                    || v.status.eq_ignore_ascii_case("completed")
+                    || started.elapsed().as_secs() >= timeout_secs
+                {
+                    break v;
+                }
+                tokio::time::sleep(Duration::from_secs(poll_secs)).await;
+            };
+            let has_failed_job = view.jobs.iter().any(|j| {
+                j.conclusion
+                    .as_deref()
+                    .map(|c| c.trim().eq_ignore_ascii_case("failure"))
+                    .unwrap_or(false)
+            });
+            let log_failed = if has_failed_job {
+                Some(tau::ci_watch::fetch_run_log_failed(
+                    gh_bin,
+                    effective_repo.as_deref(),
+                    &target_run_id,
+                )?)
+            } else {
+                None
+            };
+            let db = Db::open(&cfg.state_db_path).ok();
+            let board = cfg
+                .resolve_board_db_path()
+                .ok()
+                .and_then(|p| BoardStore::open(&p).ok());
+            let usernames = collect_current_os_usernames();
+            let verdict = tau::ci_watch::evaluate_and_maybe_file_ci_run(
+                &target_run_id,
+                &view,
+                log_failed.as_deref(),
+                db.as_ref(),
+                board.as_ref(),
+                cfg.raw.self_heal.mode.detect_enabled(),
+                &usernames,
+            )
+            .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&verdict)?);
+            } else {
+                println!("{}", verdict.summary);
+                if let Some(ref cid) = verdict.filed_card_id {
+                    println!("Filed/updated bug card: {cid}");
+                }
+            }
+            if verdict.confirmed_failure {
+                std::process::exit(1);
             }
             Ok(())
         }
@@ -5079,6 +5239,18 @@ async fn run_daemon(cfg: Arc<ResolvedConfig>) -> Result<()> {
 
     let runners = Arc::new(runners_map);
 
+    // Phase 1 startup self-test (zero-quota, in-process, after sync-docs and before Telegram
+    // polling): tracks perms_hash/cli_version in hub_kv, marks failing backends degraded with
+    // fallback substitution, and files p0 bug cards without ever blocking daemon startup.
+    let selftest_report = tau::selfcheck::apply_startup_selftest(&cfg, &db, &runners).await;
+    info!(
+        ok = selftest_report.ok,
+        checked_pairs = selftest_report.checked_pairs,
+        failed_pairs = selftest_report.failed_pairs,
+        substitutions = selftest_report.substitutions.len(),
+        "completed startup selftest"
+    );
+
     // Reconcile any background jobs left non-terminal in SQLite from a prior daemon process
     // BEFORE accepting HTTP `/jobs` traffic or polling updates, then deliver missed notifications
     // asynchronously through the standard completion/orchestrator path.
@@ -5747,6 +5919,47 @@ token_env = "TG_TOKEN"
                 days: 14,
                 json: true
             }
+        ));
+
+        let c5 = Cli::try_parse_from([
+            "tau",
+            "selftest",
+            "--profile",
+            "main",
+            "--canary",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c5.command,
+            Commands::Selftest {
+                profile: Some(ref p),
+                canary: true,
+                json: true,
+            } if p == "main"
+        ));
+
+        let c6 = Cli::try_parse_from([
+            "tau",
+            "ci-watch",
+            "--repo",
+            "owner/tau",
+            "--run-id",
+            "12345",
+            "--poll-secs",
+            "10",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c6.command,
+            Commands::CiWatch {
+                repo: Some(ref r),
+                run_id: Some(ref id),
+                poll_secs: 10,
+                json: true,
+                ..
+            } if r == "owner/tau" && id == "12345"
         ));
     }
 
