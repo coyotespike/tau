@@ -463,3 +463,50 @@ fn orchestrator_note_steers_vendor_memory_and_delegation_on_every_backend() {
         assert!(note.contains("`tau board approve` stays owner-only"), "{backend_id}");
     }
 }
+
+/// card-83a8f659: CLAUDE.md (and GEMINI.md) as symlinks to the tau-managed AGENTS.md, as on the
+/// reporting hub. The Claude main chat (orchestrator) and workers must get the canonical
+/// AGENTS.md via `--append-system-prompt-file`, including its tau-managed block.
+#[cfg(unix)]
+#[test]
+fn claude_main_chat_resolves_claude_md_symlinked_to_agents_md() {
+    let (_tmp, ws, cfg) = setup("claude_pro");
+    std::fs::write(
+        ws.join("AGENTS.md"),
+        "# Rules\n<!-- tau:managed:start -->\n- use `tau job show <id>`\n<!-- tau:managed:end -->\n",
+    )
+    .unwrap();
+    for link in ["CLAUDE.md", "GEMINI.md"] {
+        std::fs::remove_file(ws.join(link)).unwrap();
+        std::os::unix::fs::symlink("AGENTS.md", ws.join(link)).unwrap();
+    }
+    let canon_agents = std::fs::canonicalize(ws.join("AGENTS.md")).unwrap();
+    let profile = &cfg.raw.profiles["main"];
+    let backend = &cfg.raw.backends["claude_pro"];
+    for is_worker in [false, true] {
+        let plan = resolve_claude_plan_for_turn(
+            &cfg,
+            "main",
+            profile,
+            "claude_pro",
+            backend,
+            is_worker,
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("claude plan");
+        let doc = plan.instruction_doc_path.clone().expect("instruction doc");
+        assert_eq!(doc, canon_agents, "is_worker={is_worker}");
+        assert!(std::fs::read_to_string(&doc)
+            .unwrap()
+            .contains("tau job show <id>"));
+        let flags = plan.build_cli_flags("settings.json");
+        assert!(
+            flags
+                .windows(2)
+                .any(|w| w[0] == "--append-system-prompt-file" && Path::new(&w[1]) == canon_agents),
+            "is_worker={is_worker}: {flags:?}"
+        );
+    }
+}
