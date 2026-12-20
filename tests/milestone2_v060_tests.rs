@@ -1077,6 +1077,7 @@ timeout_secs = 5
                 prompt: "Run cross-hub release check".into(),
                 workspace: None,
                 backend: None,
+                model: None,
                 chat_id: 10001,
                 thread_id: None,
                 notify: true,

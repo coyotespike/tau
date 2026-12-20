@@ -1074,6 +1074,27 @@ impl ProfileRunner {
             });
         }
 
+        // A job's `--model` (or the chat's `/backend <id> <model>`) belongs to one backend only.
+        let job_model_choice: Option<(String, String)> = match opts.job_id {
+            Some(ref jid) => self
+                .db
+                .get_background_job(jid.clone())
+                .await
+                .ok()
+                .flatten()
+                .and_then(|row| row.model.map(|m| (row.backend_id, m))),
+            None => None,
+        };
+        let chat_model_choice: Option<(String, String)> = if opts.job_id.is_some() {
+            None
+        } else {
+            session_row
+                .model_override
+                .clone()
+                .map(|m| (session_row.active_backend_id.clone(), m))
+        };
+        let model_choice = job_model_choice.or(chat_model_choice);
+
         for (idx, backend_id) in candidates.iter().enumerate() {
             let attempt_started = Instant::now();
             let backend = self
@@ -1108,9 +1129,38 @@ impl ProfileRunner {
                 Some(workspace),
                 None,
             )?;
+            // Deliver the generated instruction bundle via `--append-system-prompt-file`
+            // (workspace doc + fresh managed block + quick facts) unless the vendor CLI runs as
+            // another OS user that cannot read tau's state dir.
+            let claude_plan = match claude_plan {
+                Some(mut cplan) if self.profile_cfg.run_as_user.is_none() => {
+                    match crate::instructions::sync_claude_bundle(
+                        &self.config,
+                        &self.profile_name,
+                        &self.profile_cfg,
+                        cplan.instruction_doc_path.as_deref(),
+                    ) {
+                        Ok(path) => cplan.instruction_doc_path = Some(path),
+                        Err(err) => warn!(
+                            profile = %self.profile_name,
+                            error = %err,
+                            "failed to write Claude instruction bundle; using workspace doc"
+                        ),
+                    }
+                    Some(cplan)
+                }
+                other => other,
+            };
             if let Some(ref cplan) = claude_plan {
                 let _ = cplan.sync_settings_file()?;
             }
+            let turn_model = crate::models::resolve_turn_model(
+                &self.profile_cfg,
+                backend_id,
+                model_choice
+                    .as_ref()
+                    .map(|(b, m)| (b.as_str(), m.as_str())),
+            );
             let effective_plan_mode = effective_plan
                 .as_ref()
                 .map(|p| p.mode)
@@ -1147,6 +1197,35 @@ impl ProfileRunner {
                 if let Some(ref jid) = opts.job_id {
                     env.insert(crate::jobs::JOB_ID_ENV.to_string(), jid.clone());
                 }
+                if let Some(ref m) = turn_model {
+                    crate::models::apply_model_to_env(
+                        &crate::models::state_dir(&self.config),
+                        backend_cfg,
+                        &mut env,
+                        m,
+                    );
+                }
+                if crate::instructions::InstructionChannel::of(backend_cfg)
+                    == crate::instructions::InstructionChannel::CodexDeveloperInstructions
+                {
+                    match crate::instructions::sync_codex_bundle(
+                        &self.config,
+                        &self.profile_name,
+                        &self.profile_cfg,
+                    ) {
+                        Ok(path) => {
+                            env.insert(
+                                crate::instructions::INSTRUCTION_BUNDLE_ENV.to_string(),
+                                path.display().to_string(),
+                            );
+                        }
+                        Err(err) => warn!(
+                            profile = %self.profile_name,
+                            error = %err,
+                            "failed to write codex instruction bundle"
+                        ),
+                    }
+                }
                 let acp_args = effective_plan
                     .as_ref()
                     .map(|plan| plan.build_effective_args(&backend_cfg.args));
@@ -1158,7 +1237,7 @@ impl ProfileRunner {
                     None
                 };
                 let overrides = SessionOverrides {
-                    model: session_row.model_override.clone(),
+                    model: turn_model.clone(),
                     thought_level: session_row.effort_override.clone(),
                     mode: mode_override,
                     run_as_user: self.profile_cfg.run_as_user.clone(),

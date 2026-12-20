@@ -306,6 +306,8 @@ job_completion = "{job_completion}"
         allowed_origins: allowed_origins.iter().map(|s| s.to_string()).collect(),
         env,
         permissions: None,
+        openrouter: None,
+        models: Vec::new(),
     };
     let acp: Arc<dyn AgentBackend> = Arc::new(AcpBackend::new("mock_acp".into(), bcfg, 2));
     let mut backends: HashMap<String, Arc<dyn AgentBackend>> = HashMap::new();

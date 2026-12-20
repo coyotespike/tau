@@ -134,6 +134,8 @@ pub struct DelegateRequest {
     pub thread_id: Option<i64>,
     pub workspace: Option<PathBuf>,
     pub backend_override: Option<String>,
+    /// Optional model for the chosen backend (`--model`); validated against that backend's catalogue.
+    pub model_override: Option<String>,
     pub notify: bool,
     /// Origin used for backend policy checks: `"telegram"` for human-initiated Telegram commands/buttons,
     /// `"delegate"` for HTTP `POST /delegate`.
@@ -171,6 +173,7 @@ impl Default for DelegateRequest {
             thread_id: None,
             workspace: None,
             backend_override: None,
+            model_override: None,
             notify: true,
             origin: "delegate".to_string(),
             verify_cmd: None,
@@ -236,6 +239,7 @@ pub struct PeerDelegateTrackRequest {
     pub prompt: String,
     pub workspace: Option<String>,
     pub backend: Option<String>,
+    pub model: Option<String>,
     pub chat_id: i64,
     pub thread_id: Option<i64>,
     pub notify: bool,
@@ -1168,13 +1172,24 @@ impl JobManager {
                 );
             }
         }
+        let model = match req
+            .model_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(m) => Some(crate::models::resolve_model_choice(&runner.config, &backend_id, m).await?),
+            None => None,
+        };
         let resume_vendor_session_id = req
             .resume_vendor_session_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        let allow_failover = !has_backend_override && resume_vendor_session_id.is_none();
+        // A pinned model only makes sense on its own backend: never fail over away from it.
+        let allow_failover =
+            !has_backend_override && model.is_none() && resume_vendor_session_id.is_none();
         let cohort_id = req
             .cohort_id
             .as_deref()
@@ -1376,6 +1391,7 @@ impl JobManager {
                 last_tool: None,
                 card_id: card_id.clone(),
                 prompt_full: Some(prompt_full),
+                model: model.clone(),
             })
             .await
         {
@@ -2066,13 +2082,31 @@ impl JobManager {
                     .await;
             }
 
+            let report_model = {
+                let chosen = manager
+                    .db
+                    .get_background_job(job_id_bg.clone())
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|r| r.model)
+                    .filter(|_| used_backend == backend_id);
+                chosen.or_else(|| {
+                    runner.config.raw.backends.get(&used_backend).and_then(|b| {
+                        crate::models::profile_default_model(&runner.profile_cfg, &used_backend, b)
+                    })
+                })
+            };
             let result_path = match write_job_result_file(
                 &workspace,
-                &job_id_bg,
-                &profile_name,
-                &used_backend,
-                &final_status,
-                &current_preview,
+                JobResultFileMeta {
+                    job_id: &job_id_bg,
+                    profile_name: &profile_name,
+                    backend_id: &used_backend,
+                    model: report_model.as_deref(),
+                    status: &final_status,
+                    prompt_preview: &current_preview,
+                },
                 &full_body,
             )
             .await
@@ -2326,6 +2360,7 @@ impl JobManager {
             thread_id: reconciled.thread_id,
             workspace: Some(PathBuf::from(&reconciled.workspace)),
             backend_override: Some(reconciled.backend_id),
+            model_override: reconciled.model.clone(),
             notify: req.notify.unwrap_or(reconciled.notify),
             origin: "delegate".to_string(),
             verify_cmd: req.verify_cmd,
@@ -2361,6 +2396,7 @@ impl JobManager {
                 profile: req.remote_profile.clone(),
                 workspace: req.workspace.clone(),
                 backend: req.backend.clone(),
+                model: req.model.clone(),
                 notify: req.remote_notify,
                 wait: false,
             })
@@ -2450,6 +2486,7 @@ impl JobManager {
             last_tool: None,
             card_id: None,
             prompt_full: Some(prompt),
+            model: None,
         };
         self.db.insert_background_job(row.clone()).await?;
         if is_non_terminal_job_status(&row.status) {
@@ -3646,6 +3683,7 @@ impl JobManager {
                                     thread_id: rec.row.thread_id,
                                     workspace: if ws.is_dir() { Some(ws) } else { None },
                                     backend_override: Some(rec.row.backend_id.clone()),
+                                    model_override: rec.row.model.clone(),
                                     notify: rec.row.notify,
                                     origin: "delegate".to_string(),
                                     verify_cmd: None,
@@ -3718,6 +3756,7 @@ impl JobManager {
                                     thread_id: rec.row.thread_id,
                                     workspace: if ws.is_dir() { Some(ws) } else { None },
                                     backend_override: Some(rec.row.backend_id.clone()),
+                                    model_override: rec.row.model.clone(),
                                     notify: rec.row.notify,
                                     origin: "delegate".to_string(),
                                     verify_cmd: None,
@@ -5221,28 +5260,39 @@ pub fn render_job_peek_telegram(
     (html, vec![nav_row])
 }
 
+struct JobResultFileMeta<'a> {
+    job_id: &'a str,
+    profile_name: &'a str,
+    backend_id: &'a str,
+    model: Option<&'a str>,
+    status: &'a str,
+    prompt_preview: &'a str,
+}
+
 async fn write_job_result_file(
     workspace: &Path,
-    job_id: &str,
-    profile_name: &str,
-    backend_id: &str,
-    status: &str,
-    prompt_preview: &str,
+    meta: JobResultFileMeta<'_>,
     body: &str,
 ) -> Result<PathBuf> {
     let dir = workspace.join(".tau-jobs");
     tokio::fs::create_dir_all(&dir)
         .await
         .with_context(|| format!("failed to create {}", dir.display()))?;
-    let path = dir.join(format!("{job_id}.md"));
+    let path = dir.join(format!("{}.md", meta.job_id));
+    let model_line = meta
+        .model
+        .map(|m| format!("- Model: `{m}`\n"))
+        .unwrap_or_default();
     let content = format!(
-        "# Background Job {job_id}\n\n\
-         - Profile: `{profile_name}`\n\
-         - Backend: `{backend_id}`\n\
-         - Status: `{status}`\n\
-         - Prompt: {prompt_preview}\n\n\
+        "# Background Job {}\n\n\
+         - Profile: `{}`\n\
+         - Backend: `{}`\n\
+         {model_line}\
+         - Status: `{}`\n\
+         - Prompt: {}\n\n\
          ---\n\n\
-         {body}\n"
+         {body}\n",
+        meta.job_id, meta.profile_name, meta.backend_id, meta.status, meta.prompt_preview
     );
     tokio::fs::write(&path, content)
         .await

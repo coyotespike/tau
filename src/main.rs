@@ -185,6 +185,9 @@ enum Commands {
         workspace: Option<PathBuf>,
         #[arg(long)]
         backend: Option<String>,
+        /// Model for the chosen backend (validated against that backend's catalogue; see `tau models`)
+        #[arg(long)]
+        model: Option<String>,
         #[arg(long)]
         chat_id: Option<i64>,
         #[arg(
@@ -221,6 +224,42 @@ enum Commands {
         /// Optional env var name holding the Bearer token directly
         #[arg(long)]
         token_env: Option<String>,
+    },
+    /// Ask another backend/model one read-only question (no worker job) via localhost HTTP `/consult`
+    Consult {
+        #[arg(long)]
+        profile: String,
+        /// Backend to consult (defaults to the profile chain); quota errors fall back down the chain
+        #[arg(long)]
+        backend: Option<String>,
+        /// Model for `--backend` (e.g. `gpt-6.3-astra` on codex)
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        prompt: String,
+        /// Per-attempt timeout in seconds (default 300)
+        #[arg(long = "timeout")]
+        timeout_secs: Option<u64>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        #[arg(long)]
+        token_name: Option<String>,
+        #[arg(long)]
+        token_env: Option<String>,
+    },
+    /// List or search selectable models per backend (`--refresh` re-fetches the OpenRouter catalogue)
+    Models {
+        #[arg(long)]
+        backend: Option<String>,
+        /// Case-insensitive filter (e.g. `astra`, `deepseek flash`)
+        #[arg(long)]
+        search: Option<String>,
+        #[arg(long, default_value_t = false)]
+        refresh: bool,
+        #[arg(long, default_value_t = 40)]
+        limit: usize,
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Inspect, steer, or cancel detached background jobs via localhost HTTP
     Job {
@@ -499,6 +538,9 @@ enum Commands {
         workspace: Option<PathBuf>,
         #[arg(long)]
         backend: Option<String>,
+        /// Model for the browser backend (validated against that backend's catalogue)
+        #[arg(long)]
+        model: Option<String>,
         #[arg(long)]
         chat_id: Option<i64>,
         #[arg(
@@ -780,6 +822,9 @@ enum PeerAction {
         workspace: Option<String>,
         #[arg(long)]
         backend: Option<String>,
+        /// Model for `--backend` on the remote hub (passed through to its `POST /delegate`)
+        #[arg(long)]
+        model: Option<String>,
         #[arg(
             long,
             default_value_t = true,
@@ -1932,6 +1977,7 @@ async fn main() -> Result<()> {
             prompt,
             workspace,
             backend,
+            model,
             chat_id,
             notify,
             verify_cmd,
@@ -1951,6 +1997,7 @@ async fn main() -> Result<()> {
                     prompt,
                     workspace,
                     backend,
+                    model,
                     chat_id,
                     notify,
                     verify_cmd,
@@ -1975,6 +2022,7 @@ async fn main() -> Result<()> {
             retry_of,
             workspace,
             backend,
+            model,
             chat_id,
             notify,
             wait,
@@ -1993,6 +2041,7 @@ async fn main() -> Result<()> {
                     prompt,
                     workspace,
                     backend,
+                    model,
                     chat_id,
                     notify: notify.unwrap_or(true),
                     verify_cmd: None,
@@ -2007,6 +2056,146 @@ async fn main() -> Result<()> {
                 },
             )
             .await
+        }
+        Commands::Consult {
+            profile,
+            backend,
+            model,
+            prompt,
+            timeout_secs,
+            json: as_json,
+            token_name,
+            token_env,
+        } => {
+            let req = json!({
+                "profile": profile,
+                "backend": backend,
+                "model": model,
+                "prompt": prompt,
+                "timeout_secs": timeout_secs,
+            });
+            let token = match token_env {
+                Some(ref env_key) => cfg
+                    .gateway_secrets
+                    .get(env_key)
+                    .cloned()
+                    .or_else(|| std::env::var(env_key).ok())
+                    .filter(|v| !v.is_empty())
+                    .and_then(|t| {
+                        cfg.raw
+                            .http
+                            .as_ref()
+                            .map(|h| (h.bind.clone(), t))
+                    }),
+                None => resolve_delegate_token(&cfg, token_name.as_deref(), &profile).ok(),
+            };
+            let via_hub = match token {
+                Some((bind, secret)) => {
+                    let url = format!("http://{bind}/consult");
+                    let attempt_timeout = timeout_secs
+                        .unwrap_or(tau::consult::DEFAULT_CONSULT_TIMEOUT_SECS)
+                        .clamp(10, 1800);
+                    match reqwest::Client::new()
+                        .post(&url)
+                        .header("Authorization", format!("Bearer {secret}"))
+                        .timeout(std::time::Duration::from_secs(attempt_timeout * 4 + 30))
+                        .json(&req)
+                        .send()
+                        .await
+                    {
+                        Ok(resp) => {
+                            let status = resp.status();
+                            let v: serde_json::Value = resp.json().await.unwrap_or_else(|_| json!({}));
+                            if !status.is_success() {
+                                bail!(
+                                    "consult failed ({status}): {}",
+                                    v.get("error").and_then(|e| e.as_str()).unwrap_or("unknown error")
+                                );
+                            }
+                            Some(serde_json::from_value::<tau::consult::ConsultResult>(v)?)
+                        }
+                        Err(err) if err.is_connect() => None,
+                        Err(err) => return Err(err).context("POST /consult failed"),
+                    }
+                }
+                None => None,
+            };
+            let res = match via_hub {
+                Some(r) => r,
+                // Hub offline (or no HTTP token): run the read-only consult in-process.
+                None => {
+                    let creq: tau::consult::ConsultRequest = serde_json::from_value(req)?;
+                    tau::consult::run_consult(&cfg, &creq).await?
+                }
+            };
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                for fb in &res.fallbacks {
+                    eprintln!("↪ skipped {} ({})", fb.backend, fb.reason);
+                }
+                eprintln!(
+                    "[consult {} · {}]",
+                    res.backend,
+                    res.model.as_deref().unwrap_or("default model")
+                );
+                println!("{}", res.reply);
+            }
+            Ok(())
+        }
+        Commands::Models {
+            backend,
+            search,
+            refresh,
+            limit,
+            json: as_json,
+        } => {
+            let dir = tau::models::state_dir(&cfg);
+            let wants_openrouter = cfg.raw.backends.iter().any(|(id, b)| {
+                tau::models::ModelFamily::of(b) == tau::models::ModelFamily::OpenRouter
+                    && backend.as_deref().is_none_or(|x| x == id)
+            });
+            if wants_openrouter {
+                if let Err(err) = tau::models::load_openrouter_catalog(&dir, refresh).await {
+                    eprintln!("⚠️ OpenRouter catalogue unavailable: {err}");
+                }
+            }
+            let mut ids: Vec<&String> = cfg.raw.backends.keys().collect();
+            ids.sort();
+            let mut out = serde_json::Map::new();
+            for id in ids {
+                if backend.as_deref().is_some_and(|b| b != id) {
+                    continue;
+                }
+                let b = &cfg.raw.backends[id];
+                let family = tau::models::ModelFamily::of(b);
+                let models = tau::models::list_models(&cfg, b, search.as_deref(), limit.max(1));
+                if as_json {
+                    out.insert(
+                        id.clone(),
+                        json!({
+                            "family": format!("{family:?}"),
+                            "default": tau::models::backend_default_model(b),
+                            "models": models.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+                        }),
+                    );
+                    continue;
+                }
+                println!(
+                    "{id} ({family:?}) default: {}",
+                    tau::models::backend_default_model(b).as_deref().unwrap_or("-")
+                );
+                if family == tau::models::ModelFamily::Acp {
+                    println!("  (live catalogue via /model on an open agy session)");
+                }
+                for m in &models {
+                    println!("  {}", m.label);
+                }
+            }
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::Value::Object(out))?);
+            }
+            Ok(())
         }
         Commands::Job { action } => match action {
             JobAction::Steer {
@@ -2475,6 +2664,61 @@ async fn main() -> Result<()> {
                 auto_update_summary,
                 cfg.state_db_path.display()
             );
+            let mut profile_names: Vec<&String> = cfg
+                .raw
+                .profiles
+                .iter()
+                .filter(|(_, p)| p.enabled)
+                .map(|(k, _)| k)
+                .collect();
+            profile_names.sort();
+            for pname in profile_names {
+                let pcfg = &cfg.raw.profiles[pname];
+                let chat = pcfg
+                    .telegram
+                    .as_ref()
+                    .and_then(|t| t.default_chat_id)
+                    .unwrap_or(0);
+                let session = db.get_session(pname.clone(), chat).await.ok().flatten();
+                let backend = session
+                    .as_ref()
+                    .map(|s| s.active_backend_id.clone())
+                    .unwrap_or_else(|| pcfg.primary_backend.clone());
+                let model = session
+                    .as_ref()
+                    .and_then(|s| s.model_override.clone())
+                    .or_else(|| {
+                        cfg.raw
+                            .backends
+                            .get(&backend)
+                            .and_then(|b| tau::models::profile_default_model(pcfg, &backend, b))
+                    })
+                    .unwrap_or_else(|| "default".to_string());
+                println!("profile={pname} backend={backend} model={model}");
+                let jobs = db
+                    .list_background_jobs(Some(pname.clone()), None, 50)
+                    .await
+                    .unwrap_or_default();
+                for j in jobs
+                    .iter()
+                    .filter(|j| matches!(j.status.as_str(), "queued" | "running" | "finishing" | "steering"))
+                {
+                    let jm = j
+                        .model
+                        .clone()
+                        .or_else(|| {
+                            cfg.raw
+                                .backends
+                                .get(&j.backend_id)
+                                .and_then(|b| tau::models::profile_default_model(pcfg, &j.backend_id, b))
+                        })
+                        .unwrap_or_else(|| "default".to_string());
+                    println!(
+                        "  job={} status={} backend={} model={jm}",
+                        j.job_id, j.status, j.backend_id
+                    );
+                }
+            }
             Ok(())
         }
         Commands::Insights {
@@ -2783,6 +3027,7 @@ async fn run_peer_command(cfg: &ResolvedConfig, action: PeerAction) -> Result<()
             profile,
             workspace,
             backend,
+            model,
             notify,
             wait,
             local_profile,
@@ -2818,6 +3063,7 @@ async fn run_peer_command(cfg: &ResolvedConfig, action: PeerAction) -> Result<()
                         "prompt": prompt,
                         "workspace": workspace,
                         "backend": backend,
+                        "model": model,
                         "notify": notify,
                         "remote_notify": notify,
                         "cohort_id": cohort_id,
@@ -2861,6 +3107,7 @@ async fn run_peer_command(cfg: &ResolvedConfig, action: PeerAction) -> Result<()
                         profile,
                         workspace: workspace.clone(),
                         backend,
+                        model,
                         notify,
                         wait: false,
                     })
@@ -2921,6 +3168,7 @@ async fn run_peer_command(cfg: &ResolvedConfig, action: PeerAction) -> Result<()
                     profile,
                     workspace,
                     backend,
+                    model,
                     notify,
                     wait,
                 })
@@ -3036,6 +3284,7 @@ struct DelegateCall {
     prompt: String,
     workspace: Option<PathBuf>,
     backend: Option<String>,
+    model: Option<String>,
     chat_id: Option<i64>,
     notify: bool,
     verify_cmd: Option<String>,
@@ -3055,6 +3304,7 @@ async fn run_delegate(cfg: &ResolvedConfig, call: DelegateCall) -> Result<()> {
         prompt,
         workspace,
         backend,
+        model,
         chat_id,
         notify,
         verify_cmd,
@@ -3108,6 +3358,7 @@ async fn run_delegate(cfg: &ResolvedConfig, call: DelegateCall) -> Result<()> {
         "prompt": prompt,
         "workspace": workspace_str,
         "backend": backend,
+        "model": model,
         "chat_id": chat_id,
         "notify": notify,
         "verify_cmd": verify_cmd,
@@ -6012,6 +6263,7 @@ token_env = "TG_TOKEN"
                 retry_of,
                 workspace,
                 backend,
+                model,
                 chat_id,
                 notify,
                 wait,
@@ -6019,6 +6271,7 @@ token_env = "TG_TOKEN"
                 token_env,
             } => {
                 assert!(action.is_none());
+                assert!(model.is_none());
                 assert_eq!(profile.as_deref(), Some("default"));
                 assert_eq!(task.as_deref(), Some("order item on the example portal"));
                 assert_eq!(url.as_deref(), Some("https://example.com/checkout"));

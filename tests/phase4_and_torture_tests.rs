@@ -73,6 +73,8 @@ fn mock_acp_backend(mode: &str) -> (AcpBackend, BTreeMap<String, String>) {
         allowed_origins: vec!["telegram".into(), "trigger".into(), "kanban".into()],
         env: env.clone(),
         permissions: None,
+        openrouter: None,
+        models: Vec::new(),
     };
     (AcpBackend::new("mock_acp".into(), cfg, 2), env)
 }
@@ -2483,6 +2485,8 @@ default_chat_id = 123456789
         allowed_origins: vec!["telegram".into(), "trigger".into(), "delegate".into()],
         env,
         permissions: None,
+        openrouter: None,
+        models: Vec::new(),
     };
     let acp_arc: Arc<dyn AgentBackend> = Arc::new(AcpBackend::new("mock_acp".into(), bcfg, max_warm));
     let mut backends: HashMap<String, Arc<dyn AgentBackend>> = HashMap::new();

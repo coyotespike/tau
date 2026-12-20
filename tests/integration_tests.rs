@@ -320,6 +320,8 @@ fn mock_acp_backend(mode: &str) -> (AcpBackend, BTreeMap<String, String>) {
         allowed_origins: vec!["telegram".into()],
         env: env.clone(),
         permissions: None,
+        openrouter: None,
+        models: Vec::new(),
     };
     (AcpBackend::new("mock_acp".into(), cfg, 2), env)
 }
@@ -725,6 +727,8 @@ print(json.dumps({"id": "1", "msg": {"type": "agent_message", "message": "CODEX_
         allowed_origins: vec!["telegram".into()],
         env: env.clone(),
         permissions: None,
+        openrouter: None,
+        models: Vec::new(),
     };
     let backend = HeadlessCliBackend::new("codex".into(), cfg);
     let handle = backend

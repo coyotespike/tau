@@ -389,6 +389,7 @@ async fn peer_client_and_cli_end_to_end_card_comment_status_ping_delegate() {
             profile: None, // uses default_profile = "worker"
             workspace: None,
             backend: None,
+            model: None,
             notify: false,
             wait: true,
         })

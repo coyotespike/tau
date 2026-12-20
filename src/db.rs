@@ -161,6 +161,9 @@ pub struct BackgroundJobRow {
     pub card_id: Option<String>,
     #[serde(default)]
     pub prompt_full: Option<String>,
+    /// Model chosen for this job (`--model`); `None` = profile/backend default.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 impl Default for BackgroundJobRow {
@@ -194,6 +197,7 @@ impl Default for BackgroundJobRow {
             last_tool: None,
             card_id: None,
             prompt_full: None,
+            model: None,
         }
     }
 }
@@ -202,7 +206,7 @@ const BACKGROUND_JOB_SELECT_COLS: &str = "job_id, profile_name, chat_id, thread_
 status, result_path, result_preview, delivered_to_chat, injected_to_context, \
 created_at, started_at, finished_at, notify, parent_job_id, attempt, \
 cohort_id, remote_peer, remote_job_id, vendor_session_id, tool_calls_count, \
-auto_resume_attempts, resume_deadline, last_tool, card_id, prompt_full";
+auto_resume_attempts, resume_deadline, last_tool, card_id, prompt_full, model";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReviewCountersRow {
@@ -1267,9 +1271,9 @@ impl Db {
                   result_path, result_preview, delivered_to_chat, injected_to_context,
                   created_at, started_at, finished_at, notify, parent_job_id, attempt,
                   cohort_id, remote_peer, remote_job_id, vendor_session_id, tool_calls_count,
-                  auto_resume_attempts, resume_deadline, last_tool, card_id, prompt_full)
+                  auto_resume_attempts, resume_deadline, last_tool, card_id, prompt_full, model)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-                         ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
+                         ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
                 params![
                     row.job_id,
                     row.profile_name,
@@ -1299,6 +1303,7 @@ impl Db {
                     row.last_tool,
                     row.card_id,
                     row.prompt_full,
+                    row.model,
                 ],
             )?;
             Ok(())
@@ -3051,6 +3056,7 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
                 ("last_tool", "ALTER TABLE background_jobs ADD COLUMN last_tool TEXT"),
                 ("card_id", "ALTER TABLE background_jobs ADD COLUMN card_id TEXT"),
                 ("prompt_full", "ALTER TABLE background_jobs ADD COLUMN prompt_full TEXT"),
+                ("model", "ALTER TABLE background_jobs ADD COLUMN model TEXT"),
             ];
             for (col, ddl) in additions {
                 if !cols.contains(*col) {
@@ -3271,6 +3277,7 @@ fn map_background_job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BackgroundJ
         last_tool: r.get(25)?,
         card_id: r.get(26)?,
         prompt_full: r.get(27)?,
+        model: r.get(28)?,
     })
 }
 

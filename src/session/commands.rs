@@ -585,8 +585,8 @@ pub fn render_model_menu_telegram(data: &ModelMenuData) -> (String, Vec<Vec<Inli
         }
     }
 
-    // 2. ACP models (when active backend is ACP and models are available; 2 per row)
-    if data.active_backend_is_acp && !data.acp_models.is_empty() {
+    // 2. Models for the active backend (ACP live catalogue or headless driver list; 2 per row)
+    if !data.acp_models.is_empty() {
         let model_buttons: Vec<InlineButton> = data
             .acp_models
             .iter()
@@ -2040,11 +2040,28 @@ impl ProfileRunner {
                 if arg.is_empty() {
                     let mut list = vec![self.profile_cfg.primary_backend.clone()];
                     list.extend(self.profile_cfg.fallback_backends.clone());
+                    let model = session
+                        .model_override
+                        .clone()
+                        .or_else(|| {
+                            self.config
+                                .raw
+                                .backends
+                                .get(&session.active_backend_id)
+                                .and_then(|b| {
+                                    crate::models::profile_default_model(
+                                        &self.profile_cfg,
+                                        &session.active_backend_id,
+                                        b,
+                                    )
+                                })
+                        })
+                        .unwrap_or_else(|| "(backend default)".to_string());
                     let _ = tg
                         .send_message_in_thread(
                             chat_id,
                             &format!(
-                                "Active backend: `{}`\nConfigured chain: `{}`\nSwitch with `/backend <id>`, `/backend auto`, or `/model`.",
+                                "Active backend: `{}` · model `{model}`\nConfigured chain: `{}`\nSwitch with `/backend <id> [model]`, `/backend <id> search <text>`, `/backend auto`, or `/model`.",
                                 session.active_backend_id,
                                 list.join(" -> ")
                             ),
@@ -2055,14 +2072,18 @@ impl ProfileRunner {
                         .await;
                     return true;
                 }
-                let chosen = if arg.eq_ignore_ascii_case("auto") {
+                let (backend_arg, model_arg) = match arg.split_once(char::is_whitespace) {
+                    Some((b, rest)) => (b.trim(), rest.trim()),
+                    None => (arg, ""),
+                };
+                let chosen = if backend_arg.eq_ignore_ascii_case("auto") {
                     self.profile_cfg.primary_backend.clone()
                 } else {
-                    if !self.backends.contains_key(arg) {
+                    if !self.backends.contains_key(backend_arg) {
                         let _ = tg
                             .send_message_in_thread(
                                 chat_id,
-                                &format!("Unknown backend `{arg}`."),
+                                &format!("Unknown backend `{backend_arg}`."),
                                 true,
                                 None,
                                 thread_id,
@@ -2070,23 +2091,86 @@ impl ProfileRunner {
                             .await;
                         return true;
                     }
-                    arg.to_string()
+                    backend_arg.to_string()
+                };
+                let search = model_arg
+                    .strip_prefix("search")
+                    .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+                    .map(str::trim);
+                let model_choice = if model_arg.is_empty() || search.is_some() {
+                    None
+                } else {
+                    match crate::models::resolve_model_choice(&self.config, &chosen, model_arg).await {
+                        Ok(m) => Some(m),
+                        Err(err) => {
+                            let _ = tg
+                                .send_message_in_thread(
+                                    chat_id,
+                                    &format!("⚠️ {err}\nTry `/backend {chosen} search <text>` to browse models."),
+                                    true,
+                                    None,
+                                    thread_id,
+                                )
+                                .await;
+                            return true;
+                        }
+                    }
                 };
                 if session.active_backend_id != chosen {
                     session.active_backend_id = chosen.clone();
                     session.model_override = None;
                 }
+                if model_choice.is_some() {
+                    session.model_override = model_choice.clone();
+                }
                 session.last_activity_at = unix_now();
-                let _ = self.db.upsert_session(session).await;
-                let _ = tg
-                    .send_message_in_thread(
+                let _ = self.db.upsert_session(session.clone()).await;
+                if let Some(ref m) = model_choice {
+                    let _ = self
+                        .apply_live_session_config(&scope_key, chat_id, thread_id, &chosen, "model", m)
+                        .await;
+                    let _ = tg
+                        .send_message_in_thread(
+                            chat_id,
+                            &format!("Backend set to `{chosen}` · model `{m}`."),
+                            true,
+                            None,
+                            thread_id,
+                        )
+                        .await;
+                    return true;
+                }
+                // No model given: show the backend's model list as an inline keyboard.
+                if let Some(b) = self.config.raw.backends.get(&chosen) {
+                    if crate::models::ModelFamily::of(b) == crate::models::ModelFamily::OpenRouter {
+                        let _ = crate::models::load_openrouter_catalog(
+                            &crate::models::state_dir(&self.config),
+                            false,
+                        )
+                        .await;
+                    }
+                }
+                let menu_data = self
+                    .collect_model_menu_data_filtered(&scope_key, chat_id, &session, search.filter(|q| !q.is_empty()))
+                    .await;
+                let (html, rows) = render_model_menu_telegram(&menu_data);
+                let header = match search.filter(|q| !q.is_empty()) {
+                    Some(q) => format!("Backend set to <code>{}</code> · models matching <code>{}</code>:\n", escape_html(&chosen), escape_html(q)),
+                    None => format!("Backend set to <code>{}</code>. Pick a model:\n", escape_html(&chosen)),
+                };
+                if let Ok(sent) = tg
+                    .send_html_with_keyboard_rows_in_thread(
                         chat_id,
-                        &format!("Backend set to `{chosen}`."),
-                        true,
+                        &format!("{header}{html}"),
+                        &rows,
                         None,
                         thread_id,
                     )
-                    .await;
+                    .await
+                {
+                    self.store_model_menu_snapshot(&scope_key, chat_id, sent.message_id, &menu_data)
+                        .await;
+                }
                 true
             }
             "/model" => {
@@ -2233,6 +2317,26 @@ impl ProfileRunner {
                     return true;
                 }
 
+                let is_headless_backend = self
+                    .config
+                    .raw
+                    .backends
+                    .get(&session.active_backend_id)
+                    .is_some_and(|b| b.kind != BackendKind::Acp);
+                if is_headless_backend {
+                    if let Err(err) = crate::models::resolve_model_choice(
+                        &self.config,
+                        &session.active_backend_id,
+                        arg,
+                    )
+                    .await
+                    {
+                        let _ = tg
+                            .send_message_in_thread(chat_id, &format!("⚠️ {err}"), true, None, thread_id)
+                            .await;
+                        return true;
+                    }
+                }
                 session.model_override = Some(arg.to_string());
                 session.last_activity_at = unix_now();
                 let _ = self.db.upsert_session(session.clone()).await;
@@ -2684,9 +2788,22 @@ impl ProfileRunner {
 
     pub async fn collect_model_menu_data(
         &self,
+        scope_key: &str,
+        chat_id: i64,
+        session: &SessionRow,
+    ) -> ModelMenuData {
+        self.collect_model_menu_data_filtered(scope_key, chat_id, session, None)
+            .await
+    }
+
+    /// Same as [`Self::collect_model_menu_data`], filtering headless model lists by `model_filter`
+    /// (e.g. `/backend openrouter_deepseek_flash search astra`).
+    pub async fn collect_model_menu_data_filtered(
+        &self,
         _scope_key: &str,
         chat_id: i64,
         session: &SessionRow,
+        model_filter: Option<&str>,
     ) -> ModelMenuData {
         let mut ordered_eligible: Vec<String> = Vec::new();
         let mut seen_backends: HashSet<String> = HashSet::new();
@@ -2776,10 +2893,15 @@ impl ProfileRunner {
         let active_backend_is_acp = active_bcfg
             .map(|b| b.kind == BackendKind::Acp)
             .unwrap_or(false);
-        let active_model = session
-            .model_override
-            .clone()
-            .or_else(|| active_bcfg.and_then(|b| b.acp_model.clone()));
+        let active_model = session.model_override.clone().or_else(|| {
+            active_bcfg.and_then(|b| {
+                crate::models::profile_default_model(
+                    &self.profile_cfg,
+                    &session.active_backend_id,
+                    b,
+                )
+            })
+        });
         let active_effort = session
             .effort_override
             .clone()
@@ -2885,6 +3007,19 @@ impl ProfileRunner {
                 }
             } else if catalog.models.is_empty() || active_effort.is_some() {
                 thought_levels = default_acp_thought_levels();
+            }
+        } else if let Some(b) = active_bcfg {
+            // Headless drivers (Claude Code, OpenRouter, codex): static/cached catalogues.
+            for m in crate::models::list_models(
+                &self.config,
+                b,
+                model_filter,
+                MODEL_PICKER_MAX_MODELS,
+            ) {
+                acp_models.push(ModelMenuChoice {
+                    value: m.id,
+                    label: m.label,
+                });
             }
         }
 
@@ -3119,6 +3254,22 @@ impl ProfileRunner {
                 format!("Switched to {bid}")
             }
             ModelCallbackAction::AcpModel(mid) => {
+                if self
+                    .config
+                    .raw
+                    .backends
+                    .get(&session.active_backend_id)
+                    .is_some_and(|b| {
+                        crate::models::ModelFamily::of(b) == crate::models::ModelFamily::OpenRouter
+                    })
+                {
+                    let _ = crate::models::resolve_model_choice(
+                        &self.config,
+                        &session.active_backend_id,
+                        &mid,
+                    )
+                    .await;
+                }
                 session.model_override = Some(mid.clone());
                 session.last_activity_at = unix_now();
                 let _ = self.db.upsert_session(session.clone()).await;
@@ -3163,6 +3314,22 @@ impl ProfileRunner {
                         .await;
                     return;
                 };
+                if self
+                    .config
+                    .raw
+                    .backends
+                    .get(&session.active_backend_id)
+                    .is_some_and(|b| {
+                        crate::models::ModelFamily::of(b) == crate::models::ModelFamily::OpenRouter
+                    })
+                {
+                    let _ = crate::models::resolve_model_choice(
+                        &self.config,
+                        &session.active_backend_id,
+                        &mid,
+                    )
+                    .await;
+                }
                 session.model_override = Some(mid.clone());
                 session.last_activity_at = unix_now();
                 let _ = self.db.upsert_session(session.clone()).await;

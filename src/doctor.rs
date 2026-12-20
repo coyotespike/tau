@@ -27,7 +27,7 @@ use crate::claude_perms::{
 };
 use crate::config::{
     check_workspace_not_forbidden, expand_tilde, expand_tilde_str, AgyPermissionMode,
-    BackendConfig, BackendKind, ProfileConfig, ResolvedConfig,
+    BackendConfig, ProfileConfig, ResolvedConfig,
 };
 use crate::db::{unix_now, Db, TurnMetricRow};
 use crate::memory::{inspect_workspace_budgets, resolve_optional_board_db};
@@ -177,6 +177,11 @@ pub async fn run_doctor_with_options(
     // 3b2. Static Claude instruction-delivery verification (--append-system-prompt-file)
     if let Some(claude_inst_check) = check_claude_instruction_delivery(&cfg) {
         checks.push(claude_inst_check);
+    }
+
+    // 3b3. OpenRouter backends: pinned slug/route and API key presence (never printed)
+    if let Some(or_check) = check_openrouter_backends(&cfg) {
+        checks.push(or_check);
     }
 
     // 3c. Built-in Tau skills (short-brief-video) sync state & uv/ffmpeg/.venv readiness
@@ -447,7 +452,6 @@ fn check_workspace_docs(cfg: &ResolvedConfig) -> DoctorCheck {
     }
 }
 
-const INSTRUCTION_PROBE_PROMPT: &str = "Do NOT call any tools. Quote verbatim the first non-empty heading or line of your workspace instruction document (CLAUDE.md / GEMINI.md / AGENTS.md) that is already loaded in your system context. If no workspace instruction document is loaded, reply exactly: NO_INSTRUCTIONS_LOADED";
 const INSTRUCTION_PROBE_TIMEOUT_SECS: u64 = 60;
 
 /// Fast, zero-quota static check: for every enabled profile referencing any `claude_stream_json`
@@ -687,50 +691,237 @@ fn preview_snippet(raw: &str, max_chars: usize) -> String {
     }
 }
 
-async fn run_instruction_probes(cfg: &ResolvedConfig) -> Vec<DoctorCheck> {
-    let mut profile_names: Vec<&String> = cfg
+/// Static OpenRouter check: every `[backends.<id>.openrouter]` names its pinned model + provider
+/// route, and its API key secret is present (presence only).
+pub fn check_openrouter_backends(cfg: &ResolvedConfig) -> Option<DoctorCheck> {
+    let mut ids: Vec<&String> = cfg
+        .raw
+        .backends
+        .iter()
+        .filter(|(_, b)| b.openrouter.is_some())
+        .map(|(k, _)| k)
+        .collect();
+    if ids.is_empty() {
+        return None;
+    }
+    ids.sort();
+    let mut missing = Vec::new();
+    let mut parts = Vec::new();
+    for id in ids {
+        let or = cfg.raw.backends[id].openrouter.as_ref().expect("filtered");
+        parts.push(format!(
+            "{id}: {} via [{}] fallbacks={}",
+            or.model,
+            or.provider_order.join(","),
+            or.allow_fallbacks
+        ));
+        if !cfg.has_openrouter_key(or) {
+            missing.push(format!("{id} needs `{}` in gateway_secrets_file", or.key_env()));
+        }
+    }
+    Some(if missing.is_empty() {
+        DoctorCheck {
+            name: "openrouter".to_string(),
+            status: CheckStatus::Pass,
+            detail: parts.join("; "),
+        }
+    } else {
+        DoctorCheck {
+            name: "openrouter".to_string(),
+            status: CheckStatus::Warn,
+            detail: format!("{} ({})", missing.join("; "), parts.join("; ")),
+        }
+    })
+}
+
+/// Pick the profile a backend is probed under: the first enabled profile that references it
+/// (primary, worker, browser, or fallback), else the first enabled profile.
+fn probe_profile_for_backend<'a>(cfg: &'a ResolvedConfig, backend_id: &str) -> Option<&'a str> {
+    let mut names: Vec<&String> = cfg
         .raw
         .profiles
         .iter()
         .filter(|(_, p)| p.enabled)
         .map(|(k, _)| k)
         .collect();
-    profile_names.sort();
+    names.sort();
+    names
+        .iter()
+        .find(|n| {
+            let p = &cfg.raw.profiles[n.as_str()];
+            p.primary_backend == backend_id
+                || p.worker_backend.as_deref() == Some(backend_id)
+                || p.browser_backend.as_deref() == Some(backend_id)
+                || p.fallback_backends.iter().any(|f| f == backend_id)
+        })
+        .or_else(|| names.first())
+        .map(|n| n.as_str())
+}
+
+/// Live canary turn on EVERY configured backend: the model must recite the tau delegation
+/// command and the profile's browser backend from the instructions its driver delivered.
+async fn run_instruction_probes(cfg: &ResolvedConfig) -> Vec<DoctorCheck> {
+    let mut backend_ids: Vec<&String> = cfg.raw.backends.keys().collect();
+    backend_ids.sort();
 
     let mut checks = Vec::new();
-    for pname in profile_names {
+    for bid in backend_ids {
+        let bcfg = &cfg.raw.backends[bid];
+        let Some(pname) = probe_profile_for_backend(cfg, bid) else {
+            continue;
+        };
         let pcfg = &cfg.raw.profiles[pname];
-        let mut seen_backends: HashSet<&str> = HashSet::new();
-        let mut interactive_ids: Vec<&str> = Vec::new();
-        if seen_backends.insert(pcfg.primary_backend.as_str()) {
-            interactive_ids.push(pcfg.primary_backend.as_str());
-        }
-        for fb in &pcfg.fallback_backends {
-            if seen_backends.insert(fb.as_str()) {
-                interactive_ids.push(fb.as_str());
+        let check = match crate::instructions::InstructionChannel::of(bcfg) {
+            crate::instructions::InstructionChannel::ClaudeSystemPromptFile => {
+                probe_claude_instructions(cfg, pname, pcfg, bid, bcfg).await
             }
-        }
-
-        for bid in interactive_ids {
-            let Some(bcfg) = cfg.raw.backends.get(bid) else {
-                continue;
-            };
-            if bcfg.is_claude_stream_json_backend() {
-                checks.push(probe_claude_instructions(cfg, pname, pcfg, bid, bcfg).await);
-            } else if bcfg.kind == BackendKind::Acp {
-                checks.push(probe_acp_instructions(cfg, pname, pcfg, bid, bcfg).await);
+            crate::instructions::InstructionChannel::GeminiWorkspaceDoc => {
+                probe_acp_instructions(cfg, pname, pcfg, bid, bcfg).await
             }
-        }
+            crate::instructions::InstructionChannel::CodexDeveloperInstructions => {
+                probe_codex_instructions(cfg, pname, pcfg, bid).await
+            }
+            crate::instructions::InstructionChannel::None => DoctorCheck {
+                name: format!("probe_instructions:{pname}/{bid}"),
+                status: CheckStatus::Pass,
+                detail: "skipped: driver ships its own fixed instructions (no tau channel)"
+                    .to_string(),
+            },
+        };
+        checks.push(check);
     }
 
     if checks.is_empty() {
         checks.push(DoctorCheck {
             name: "probe_instructions".to_string(),
             status: CheckStatus::Warn,
-            detail: "no enabled interactive claude_stream_json or acp backends to probe".to_string(),
+            detail: "no configured backends with an enabled profile to probe".to_string(),
         });
     }
     checks
+}
+
+/// Turn a canary reply into a doctor check.
+fn canary_check(
+    check_name: String,
+    channel: crate::instructions::InstructionChannel,
+    reply: &str,
+    facts: &crate::instructions::CanaryFacts,
+    delivered: &str,
+) -> DoctorCheck {
+    use crate::instructions::CanaryVerdict;
+    match crate::instructions::verify_canary_reply(reply, facts, delivered) {
+        CanaryVerdict::Pass => DoctorCheck {
+            name: check_name,
+            status: CheckStatus::Pass,
+            detail: format!(
+                "canary ok via {} (reply: {:?})",
+                channel.label(),
+                preview_snippet(reply, 100)
+            ),
+        },
+        CanaryVerdict::PassStaleBrowser => DoctorCheck {
+            name: check_name,
+            status: CheckStatus::Warn,
+            detail: format!(
+                "model recited `{}` via {}, but the delivered instructions do not name browser backend `{}` yet (stale doc; run `tau sync-docs` after upgrading) (reply: {:?})",
+                facts.delegate_command,
+                channel.label(),
+                facts.browser_backend.as_deref().unwrap_or("-"),
+                preview_snippet(reply, 100)
+            ),
+        },
+        CanaryVerdict::Fail(why) => DoctorCheck {
+            name: check_name,
+            status: CheckStatus::Fail,
+            detail: format!(
+                "canary failed via {}: {why} (got: {:?})",
+                channel.label(),
+                preview_snippet(reply, 120)
+            ),
+        },
+    }
+}
+
+/// Codex canary: real `codex exec` driver, read-only sandbox, bundle via `developer_instructions`.
+async fn probe_codex_instructions(
+    cfg: &ResolvedConfig,
+    profile_name: &str,
+    pcfg: &ProfileConfig,
+    backend_id: &str,
+) -> DoctorCheck {
+    let check_name = format!("probe_instructions:{profile_name}/{backend_id}");
+    let workspace = match expand_tilde_str(&pcfg.workspace) {
+        Ok(ws) => ws,
+        Err(err) => {
+            return DoctorCheck {
+                name: check_name,
+                status: CheckStatus::Fail,
+                detail: format!("failed to expand workspace: {err}"),
+            };
+        }
+    };
+    let bundle = match crate::instructions::sync_codex_bundle(cfg, profile_name, pcfg) {
+        Ok(p) => p,
+        Err(err) => {
+            return DoctorCheck {
+                name: check_name,
+                status: CheckStatus::Fail,
+                detail: format!("failed to write codex instruction bundle: {err}"),
+            };
+        }
+    };
+    let delivered = std::fs::read_to_string(&bundle).unwrap_or_default();
+    let (backend, overrides, mut env) = match crate::consult::prepare_consult_turn(
+        cfg,
+        profile_name,
+        pcfg,
+        backend_id,
+        None,
+        &workspace,
+    ) {
+        Ok(t) => t,
+        Err(err) => {
+            return DoctorCheck {
+                name: check_name,
+                status: CheckStatus::Fail,
+                detail: format!("failed to prepare codex probe: {err}"),
+            };
+        }
+    };
+    env.insert(
+        crate::instructions::INSTRUCTION_BUNDLE_ENV.to_string(),
+        bundle.display().to_string(),
+    );
+    match crate::consult::run_one_shot(
+        backend,
+        profile_name,
+        &workspace,
+        &overrides,
+        &env,
+        crate::instructions::CANARY_PROMPT,
+        Duration::from_secs(INSTRUCTION_PROBE_TIMEOUT_SECS * 2),
+    )
+    .await
+    {
+        crate::consult::OneShot::Reply { text, .. } => canary_check(
+            check_name,
+            crate::instructions::InstructionChannel::CodexDeveloperInstructions,
+            &text,
+            &crate::instructions::canary_facts(cfg, profile_name),
+            &delivered,
+        ),
+        crate::consult::OneShot::RateLimited(msg) => DoctorCheck {
+            name: check_name,
+            status: CheckStatus::Warn,
+            detail: format!("codex quota/rate limit: {}", preview_snippet(&msg, 160)),
+        },
+        crate::consult::OneShot::Failed(msg) => DoctorCheck {
+            name: check_name,
+            status: CheckStatus::Fail,
+            detail: format!("codex probe failed: {}", preview_snippet(&msg, 160)),
+        },
+    }
 }
 
 async fn probe_claude_instructions(
@@ -741,7 +932,19 @@ async fn probe_claude_instructions(
     bcfg: &BackendConfig,
 ) -> DoctorCheck {
     let check_name = format!("probe_instructions:{profile_name}/{backend_id}");
-    let plan = match resolve_claude_plan_for_turn(
+    if let Some(ref or) = bcfg.openrouter {
+        if !cfg.has_openrouter_key(or) {
+            return DoctorCheck {
+                name: check_name,
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "`{}` missing from gateway_secrets_file; live OpenRouter canary skipped (no spend)",
+                    or.key_env()
+                ),
+            };
+        }
+    }
+    let mut plan = match resolve_claude_plan_for_turn(
         cfg,
         profile_name,
         pcfg,
@@ -768,13 +971,24 @@ async fn probe_claude_instructions(
         }
     };
 
-    let Some(ref doc_path) = plan.instruction_doc_path else {
-        return DoctorCheck {
-            name: check_name,
-            status: CheckStatus::Fail,
-            detail: "no readable in-workspace CLAUDE.md/AGENTS.md resolved".to_string(),
-        };
+    // Probe the exact bundle real turns receive via `--append-system-prompt-file`.
+    let bundle_path = match crate::instructions::sync_claude_bundle(
+        cfg,
+        profile_name,
+        pcfg,
+        plan.instruction_doc_path.as_deref(),
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            return DoctorCheck {
+                name: check_name,
+                status: CheckStatus::Fail,
+                detail: format!("failed to write Claude instruction bundle: {err}"),
+            };
+        }
     };
+    plan.instruction_doc_path = Some(bundle_path.clone());
+    let doc_path = &bundle_path;
 
     let doc_content = match std::fs::read_to_string(doc_path) {
         Ok(c) if !c.trim().is_empty() => c,
@@ -835,7 +1049,7 @@ async fn probe_claude_instructions(
         argv.push("--no-session-persistence".to_string());
     }
     argv.push("--".to_string());
-    argv.push(INSTRUCTION_PROBE_PROMPT.to_string());
+    argv.push(crate::instructions::CANARY_PROMPT.to_string());
 
     let mut env = match cfg.build_child_env(pcfg, bcfg) {
         Ok(e) => e,
@@ -856,6 +1070,9 @@ async fn probe_claude_instructions(
         if let Ok(user) = std::env::var("USER") {
             env.insert("USER".to_string(), user);
         }
+    }
+    if bcfg.openrouter.is_some() {
+        crate::openrouter::apply_probe_caps(&mut env);
     }
 
     let mut cmd = tokio::process::Command::new(&cmd_path);
@@ -973,29 +1190,13 @@ async fn probe_claude_instructions(
         };
     }
 
-    if verify_instruction_probe_reply(&reply, &[&doc_content]) {
-        let doc_name = doc_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("instruction doc");
-        DoctorCheck {
-            name: check_name,
-            status: CheckStatus::Pass,
-            detail: format!(
-                "verified {doc_name} in context (--no-session-persistence; reply: {:?})",
-                preview_snippet(&reply, 80)
-            ),
-        }
-    } else {
-        DoctorCheck {
-            name: check_name,
-            status: CheckStatus::Fail,
-            detail: format!(
-                "workspace instruction doc not reflected in reply (got: {:?})",
-                preview_snippet(&reply, 120)
-            ),
-        }
-    }
+    canary_check(
+        check_name,
+        crate::instructions::InstructionChannel::ClaudeSystemPromptFile,
+        &reply,
+        &crate::instructions::canary_facts(cfg, profile_name),
+        &doc_content,
+    )
 }
 
 fn collect_acp_instruction_docs(
@@ -1217,7 +1418,7 @@ async fn probe_acp_instructions(
         backend.prompt(
             &handle,
             PromptInput {
-                text: INSTRUCTION_PROBE_PROMPT.to_string(),
+                text: crate::instructions::CANARY_PROMPT.to_string(),
                 attachments: vec![],
             },
             sink,
@@ -1228,26 +1429,18 @@ async fn probe_acp_instructions(
     let check = match prompt_res {
         Ok(Ok(())) => match ctrl_task.await {
             Ok((reply, None, false)) => {
-                let doc_refs: Vec<&str> = docs.iter().map(|(_, c)| c.as_str()).collect();
-                if verify_instruction_probe_reply(&reply, &doc_refs) {
-                    DoctorCheck {
-                        name: check_name,
-                        status: CheckStatus::Pass,
-                        detail: format!(
-                            "verified workspace instruction doc in ephemeral ACP session (reply: {:?})",
-                            preview_snippet(&reply, 80)
-                        ),
-                    }
-                } else {
-                    DoctorCheck {
-                        name: check_name,
-                        status: CheckStatus::Fail,
-                        detail: format!(
-                            "workspace instruction doc not reflected in ACP reply (got: {:?})",
-                            preview_snippet(&reply, 120)
-                        ),
-                    }
-                }
+                let delivered: String = docs
+                    .iter()
+                    .map(|(_, c)| c.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                canary_check(
+                    check_name,
+                    crate::instructions::InstructionChannel::GeminiWorkspaceDoc,
+                    &reply,
+                    &crate::instructions::canary_facts(cfg, profile_name),
+                    &delivered,
+                )
             }
             Ok((_, None, true)) => DoctorCheck {
                 name: check_name,
@@ -2432,7 +2625,7 @@ primary_backend = "agy"
                 "#!/bin/sh\n\
                  if [ \"$1\" = \"--help\" ]; then echo '--permission-prompts --restricted --setting-sources'; exit 0; fi\n\
                  printf '%s\\n' \"$@\" > {:?}\n\
-                 echo '{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"# Probe Workspace Sentinel Heading\"}}'\n",
+                 echo '{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"DELEGATE: tau delegate\\nBROWSER: NONE\"}}'\n",
                 args_log.display().to_string(),
             ),
         )
@@ -2476,13 +2669,16 @@ primary_backend = "agy"
         assert!(logged_lines
             .windows(2)
             .any(|w| w == ["--setting-sources", ""]));
-        let canon_doc = std::fs::canonicalize(ws.join("AGENTS.md"))
-            .unwrap()
-            .display()
-            .to_string();
+        let bundle_path = dir
+            .path()
+            .join("instructions")
+            .join("default.claude.md");
         assert!(logged_lines
             .windows(2)
-            .any(|w| w[0] == "--append-system-prompt-file" && w[1] == canon_doc));
+            .any(|w| w[0] == "--append-system-prompt-file" && w[1] == bundle_path.display().to_string()));
+        let bundle_text = std::fs::read_to_string(&bundle_path).unwrap();
+        assert!(bundle_text.contains("# Probe Workspace Sentinel Heading"));
+        assert!(bundle_text.contains("tau delegate"));
 
         // Failing probe (model attempts tool_use) must report FAIL
         let bin_tool = dir.path().join("mock-claude-tool.sh");
@@ -2491,7 +2687,7 @@ primary_backend = "agy"
             "#!/bin/sh\n\
              if [ \"$1\" = \"--help\" ]; then echo '--permission-prompts --restricted --setting-sources'; exit 0; fi\n\
              echo '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{}}]}}'\n\
-             echo '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"# Probe Workspace Sentinel Heading\"}'\n",
+             echo '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"DELEGATE: tau delegate\\nBROWSER: NONE\"}'\n",
         )
         .unwrap();
         std::fs::set_permissions(&bin_tool, std::fs::Permissions::from_mode(0o755)).unwrap();

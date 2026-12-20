@@ -260,6 +260,8 @@ default_chat_id = 123456789
         allowed_origins: vec!["telegram".into(), "trigger".into(), "delegate".into()],
         env,
         permissions: None,
+        openrouter: None,
+        models: Vec::new(),
     };
     let acp_arc: Arc<dyn AgentBackend> = Arc::new(AcpBackend::new("mock_acp".into(), bcfg, 4));
     let mut backends: HashMap<String, Arc<dyn AgentBackend>> = HashMap::new();

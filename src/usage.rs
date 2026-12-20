@@ -1202,6 +1202,8 @@ Single Space Provider Weekly Limit Remaining 100% 2026-12-24 00:00 UTC\n";
             allowed_origins: vec![],
             env: BTreeMap::new(),
             permissions: None,
+            openrouter: None,
+            models: Vec::new(),
         };
         let started = std::time::Instant::now();
         let res = run_agy_usage_cmd(&script_path, &backend_cfg, &[], Duration::from_secs(2)).await;
@@ -1256,6 +1258,8 @@ Single Space Provider Weekly Limit Remaining 100% 2026-12-24 00:00 UTC\n";
                 allowed_origins: vec!["telegram".to_string()],
                 env: BTreeMap::new(),
                 permissions: None,
+                openrouter: None,
+                models: Vec::new(),
             },
         );
 
@@ -1452,6 +1456,8 @@ Single Space Provider Weekly Limit Remaining 100% 2026-12-24 00:00 UTC\n";
                 allowed_origins: vec!["telegram".to_string()],
                 env: BTreeMap::new(),
                 permissions: None,
+                openrouter: None,
+                models: Vec::new(),
             },
         );
         let raw_cfg = TauConfig {

@@ -173,6 +173,7 @@ fn sample_job_row(profile_name: &str, backend_id: &str) -> BackgroundJobRow {
         last_tool: None,
         card_id: None,
         prompt_full: None,
+        model: None,
     }
 }
 

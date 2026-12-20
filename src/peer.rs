@@ -125,6 +125,8 @@ pub struct PeerDelegateRequest {
     pub profile: Option<String>,
     pub workspace: Option<String>,
     pub backend: Option<String>,
+    /// Optional model passed through to the remote hub's `POST /delegate`.
+    pub model: Option<String>,
     pub notify: bool,
     pub wait: bool,
 }
@@ -412,6 +414,7 @@ impl PeerClient {
             "prompt": req.prompt,
             "workspace": req.workspace,
             "backend": req.backend,
+            "model": req.model,
             "notify": req.notify,
         });
 

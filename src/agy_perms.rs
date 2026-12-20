@@ -20,7 +20,7 @@ use crate::config::{
     ProfileConfig, ResolvedConfig,
 };
 
-const TAU_SEED_SUBCOMMANDS: [&str; 18] = [
+const TAU_SEED_SUBCOMMANDS: [&str; 20] = [
     "board",
     "usage",
     "send",
@@ -39,10 +39,13 @@ const TAU_SEED_SUBCOMMANDS: [&str; 18] = [
     "browser",
     "intent",
     "schedule",
+    "consult",
+    "models",
 ];
 
-/// Fast, non-blocking `tau` subcommands allowlisted in `mode = "orchestrator"`.
-pub const ORCHESTRATOR_TAU_SUBCOMMANDS: [&str; 19] = [
+/// Fast, non-blocking `tau` subcommands allowlisted in `mode = "orchestrator"` (`consult` is a
+/// single read-only second-opinion turn run by the hub, not a worker).
+pub const ORCHESTRATOR_TAU_SUBCOMMANDS: [&str; 21] = [
     "delegate",
     "job",
     "status",
@@ -62,6 +65,8 @@ pub const ORCHESTRATOR_TAU_SUBCOMMANDS: [&str; 19] = [
     "browser",
     "intent",
     "schedule",
+    "consult",
+    "models",
 ];
 
 /// Heavy shell, build, VCS, runtime, network, and file-mutation binaries explicitly denied

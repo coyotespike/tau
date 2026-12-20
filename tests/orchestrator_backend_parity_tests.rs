@@ -412,6 +412,7 @@ fn job_row(job_id: &str, prompt_full: &str) -> BackgroundJobRow {
         last_tool: None,
         card_id: None,
         prompt_full: Some(prompt_full.to_string()),
+        model: None,
     }
 }
 

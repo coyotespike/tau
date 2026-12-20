@@ -34,6 +34,8 @@ const LABEL_MAX_CHARS: usize = 80;
 struct HeadlessSessionState {
     env: BTreeMap<String, String>,
     claude_plan: Option<ManagedClaudePlan>,
+    /// Model chosen for this session (`--model` for Claude Code, `-m` for codex).
+    model: Option<String>,
 }
 
 #[derive(Debug)]
@@ -160,6 +162,23 @@ impl HeadlessCliBackend {
         Ok(args)
     }
 
+    /// Session-level flags on top of the static argv: the chosen model and (codex) the tau
+    /// instruction bundle as `-c developer_instructions=...`.
+    fn apply_session_extras(&self, argv: &mut Vec<String>, state: &HeadlessSessionState) {
+        if let Some(ref model) = state.model {
+            crate::models::apply_model_to_args(&self.config, argv, model);
+        }
+        if self.protocol() == "codex_jsonl" {
+            if let Some(path) = state.env.get(crate::instructions::INSTRUCTION_BUNDLE_ENV) {
+                let extra = crate::instructions::codex_instruction_args(Path::new(path));
+                let pos = argv.iter().position(|a| a == "exec").map_or(0, |p| p + 1);
+                for (i, a) in extra.into_iter().enumerate() {
+                    argv.insert(pos + i, a);
+                }
+            }
+        }
+    }
+
     async fn resolve_session_state(&self, process_epoch: u64) -> Option<HeadlessSessionState> {
         self.session_states.lock().await.get(&process_epoch).cloned()
     }
@@ -261,6 +280,12 @@ impl AgentBackend for HeadlessCliBackend {
         let state = HeadlessSessionState {
             env: env.clone(),
             claude_plan: overrides.claude_plan.clone(),
+            model: overrides
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(ToString::to_string),
         };
         self.session_states.lock().await.insert(epoch, state);
 
@@ -335,12 +360,13 @@ impl AgentBackend for HeadlessCliBackend {
         };
 
         let cmd_path = expand_tilde_str(&self.config.command)?;
-        let argv = self.build_argv(
+        let mut argv = self.build_argv(
             &prompt_text,
             resume_opt,
             session_state.claude_plan.as_ref(),
             settings_arg.as_deref(),
         )?;
+        self.apply_session_extras(&mut argv, &session_state);
 
         let mut merged_env = self.config.env.clone();
         for (k, v) in &session_state.env {
@@ -1218,6 +1244,8 @@ mod tests {
                 allowed_origins: vec!["telegram".to_string(), "delegate".to_string()],
                 env: BTreeMap::new(),
                 permissions: None,
+                openrouter: None,
+                models: Vec::new(),
             },
         )
     }

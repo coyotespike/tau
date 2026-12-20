@@ -123,6 +123,9 @@ pub struct DelegatePayload {
     pub workspace: Option<String>,
     #[serde(default)]
     pub backend: Option<String>,
+    /// Optional model for `backend` (or the profile's worker backend); validated per driver.
+    #[serde(default)]
+    pub model: Option<String>,
     #[serde(default)]
     pub chat_id: Option<i64>,
     #[serde(default)]
@@ -195,6 +198,8 @@ pub struct PeerDelegateHttpPayload {
     #[serde(default)]
     pub backend: Option<String>,
     #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
     pub chat_id: Option<i64>,
     #[serde(default)]
     pub thread_id: Option<i64>,
@@ -266,6 +271,7 @@ pub fn build_router(state: HttpState, max_body_bytes: usize) -> Router {
         .route("/usage.png", get(handle_usage_png))
         .route("/trigger", post(handle_trigger))
         .route("/delegate", post(handle_delegate))
+        .route("/consult", post(handle_consult))
         .route("/jobs", get(handle_list_jobs))
         .route("/jobs/{job_id}", get(handle_get_job))
         .route("/jobs/{job_id}/steer", post(handle_steer_job))
@@ -605,6 +611,56 @@ async fn handle_trigger(
     )
 }
 
+/// `POST /consult`: one read-only second-opinion turn (no worker job), with quota fallback.
+async fn handle_consult(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(payload): Json<crate::consult::ConsultRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if !check_host_header(&headers, &state.allowed_hosts) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "invalid Host header" })));
+    }
+    let Some(token_cfg) = authenticate_bearer(&headers, &state.scoped_tokens) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "missing or invalid Bearer token" })),
+        );
+    };
+    if !token_cfg.profiles.iter().any(|p| p == &payload.profile)
+        || !token_cfg
+            .targets
+            .iter()
+            .any(|t| t == "delegate" || t == "isolated")
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": format!("token '{}' not scoped for consult on profile '{}'", token_cfg.name, payload.profile) })),
+        );
+    }
+    if state.db.is_paused().await.unwrap_or(false) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "tau hub is paused" })),
+        );
+    }
+    if !state.runners.contains_key(&payload.profile) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("profile '{}' is not active", payload.profile) })),
+        );
+    }
+    match crate::consult::run_consult(&state.config, &payload).await {
+        Ok(res) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(res).unwrap_or_else(|_| json!({}))),
+        ),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
 async fn handle_delegate(
     State(state): State<Arc<HttpState>>,
     headers: HeaderMap,
@@ -792,6 +848,7 @@ async fn handle_delegate(
             thread_id: payload.thread_id,
             workspace: validated_workspace,
             backend_override: payload.backend,
+            model_override: payload.model,
             notify: payload.notify,
             origin: "delegate".to_string(),
             verify_cmd: payload.verify_cmd,
@@ -1212,6 +1269,7 @@ async fn handle_peer_delegate(
                 prompt: payload.prompt,
                 workspace: payload.workspace,
                 backend: payload.backend,
+                model: payload.model,
                 chat_id,
                 thread_id: payload.thread_id,
                 notify: payload.notify,

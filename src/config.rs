@@ -393,6 +393,14 @@ pub struct BackendConfig {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub permissions: Option<AgyPermissionsConfig>,
+    /// Run a `claude_stream_json` backend against one pinned OpenRouter model + provider route
+    /// (see [`crate::openrouter`]).
+    #[serde(default)]
+    pub openrouter: Option<crate::openrouter::OpenRouterConfig>,
+    /// Extra model ids selectable on this backend (`--model`, `/backend <id> <model>`), on top of
+    /// the driver's own catalogue (e.g. codex ids your ChatGPT plan adds later).
+    #[serde(default)]
+    pub models: Vec<String>,
 }
 
 impl BackendConfig {
@@ -549,6 +557,10 @@ pub struct ProfileConfig {
     pub browser_backend: Option<String>,
     #[serde(default)]
     pub fallback_backends: Vec<String>,
+    /// Default model per backend for this profile (`backend_id = "model"`), used when no
+    /// `--model` / `/backend <id> <model>` choice is active.
+    #[serde(default)]
+    pub default_models: BTreeMap<String, String>,
     #[serde(default)]
     pub idle_reset_minutes: u64,
     #[serde(default = "default_turn_timeout")]
@@ -959,7 +971,8 @@ impl ResolvedConfig {
             forbidden_prefixes.push(expand_tilde_str(p)?);
         }
 
-        // Load gateway secrets into memory only (NEVER forwarded to child CLIs)
+        // Load gateway secrets into memory only (never forwarded to child CLIs, except an
+        // OpenRouter backend's own `openrouter.api_key_env` key, scoped to that backend's child)
         let mut gateway_secrets = HashMap::new();
         if let Some(ref sec_path) = raw.security.gateway_secrets_file {
             let expanded = expand_tilde_str(sec_path)?;
@@ -990,6 +1003,14 @@ impl ResolvedConfig {
                     &format!("backends.{name}.permissions"),
                     perms,
                 )?;
+            }
+            if let Some(ref or) = b.openrouter {
+                if !b.is_claude_stream_json_backend() {
+                    bail!(
+                        "backend '{name}' sets [backends.{name}.openrouter], which requires kind = \"headless_cli\" with protocol = \"claude_stream_json\""
+                    );
+                }
+                or.validate(name)?;
             }
         }
 
@@ -1232,6 +1253,11 @@ impl ResolvedConfig {
         resolve_gateway_secret(&peer.token_env, &self.gateway_secrets).is_some()
     }
 
+    /// Check whether an OpenRouter backend's API key is present and non-empty (without returning it).
+    pub fn has_openrouter_key(&self, or: &crate::openrouter::OpenRouterConfig) -> bool {
+        resolve_gateway_secret(or.key_env(), &self.gateway_secrets).is_some()
+    }
+
     /// Resolve the effective `board.sqlite` path for this hub (`kanban.board_db` if configured,
     /// otherwise sibling `board.sqlite` beside `hub.state_db`).
     pub fn resolve_board_db_path(&self) -> Result<PathBuf> {
@@ -1264,6 +1290,18 @@ impl ResolvedConfig {
         // Explicit backend env overrides passthrough (e.g. full PATH under launchd)
         for (k, v) in &backend.env {
             env.insert(k.clone(), v.clone());
+        }
+        // OpenRouter gateway vars (pinned model/route + scoped API key) win over backend env.
+        // Without the key, refuse to spawn: Claude Code could otherwise fall back to the user's
+        // own Anthropic login and send that credential to the gateway URL.
+        if let Some(ref or) = backend.openrouter {
+            let key = resolve_gateway_secret(or.key_env(), &self.gateway_secrets).with_context(|| {
+                format!(
+                    "OpenRouter backend needs `{}` in gateway_secrets_file (secrets.env)",
+                    or.key_env()
+                )
+            })?;
+            or.apply_env(&mut env, Some(&key));
         }
         // Optional per-profile secrets file (strictly separate from gateway_secrets_file)
         if let Some(ref sec_file) = profile.secrets_file {
@@ -1745,5 +1783,81 @@ primary_backend = "cli"
             err_repo.to_string().contains("update_repo"),
             "expected update_repo error, got: {err_repo}"
         );
+    }
+
+    #[test]
+    fn openrouter_backend_config_validation_and_child_env() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let secrets = dir.path().join("secrets.env");
+        std::fs::write(&secrets, "OPENROUTER_API_KEY=sk-or-test-key\n").unwrap();
+        let state_db = dir.path().join("tau.sqlite");
+        let ws = dir.path().join("ws");
+
+        let valid_toml = format!(
+            r#"
+[hub]
+name = "or-test"
+state_db = {:?}
+[security]
+allowed_telegram_user_ids = [123456789]
+gateway_secrets_file = {:?}
+[backends.openrouter_flash]
+kind = "headless_cli"
+protocol = "claude_stream_json"
+command = "/usr/local/bin/claude"
+args = ["-p", "--output-format", "stream-json"]
+models = ["openai/gpt-6.3-astra"]
+[backends.openrouter_flash.openrouter]
+model = "deepseek/deepseek-v4.1-flash-1214"
+provider_order = ["deepseek"]
+allow_fallbacks = false
+require_parameters = true
+[backends.openrouter_flash.openrouter.model_providers]
+"openai/gpt-6.3-astra" = ["openai"]
+[profiles.main]
+enabled = true
+workspace = {:?}
+primary_backend = "openrouter_flash"
+[profiles.main.default_models]
+openrouter_flash = "deepseek/deepseek-v4.1-flash-1214"
+"#,
+            state_db.display().to_string(),
+            secrets.display().to_string(),
+            ws.display().to_string(),
+        );
+        let raw: TauConfig = toml::from_str(&valid_toml).expect("valid OpenRouter TOML");
+        let resolved = ResolvedConfig::from_raw(raw).expect("valid OpenRouter ResolvedConfig");
+        let prof = &resolved.raw.profiles["main"];
+        let bcfg = &resolved.raw.backends["openrouter_flash"];
+        let env = resolved.build_child_env(prof, bcfg).expect("child env");
+        assert_eq!(env["ANTHROPIC_BASE_URL"], "https://openrouter.ai/api");
+        assert_eq!(env["ANTHROPIC_AUTH_TOKEN"], "sk-or-test-key");
+        assert_eq!(env["ANTHROPIC_API_KEY"], "");
+        assert_eq!(env["ANTHROPIC_MODEL"], "deepseek/deepseek-v4.1-flash-1214");
+
+        // Missing API key fails closed in build_child_env
+        let empty_secrets = dir.path().join("empty.env");
+        std::fs::write(&empty_secrets, "OTHER_KEY=1\n").unwrap();
+        let no_key_toml = valid_toml.replace(
+            &secrets.display().to_string(),
+            &empty_secrets.display().to_string(),
+        );
+        let mut resolved_no_key =
+            ResolvedConfig::from_raw(toml::from_str(&no_key_toml).unwrap()).unwrap();
+        resolved_no_key.gateway_secrets.remove("OPENROUTER_API_KEY");
+        if std::env::var_os("OPENROUTER_API_KEY").is_none() {
+            let err = resolved_no_key
+                .build_child_env(
+                    &resolved_no_key.raw.profiles["main"],
+                    &resolved_no_key.raw.backends["openrouter_flash"],
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("OPENROUTER_API_KEY"));
+        }
+
+        // Reject [openrouter] on non-claude_stream_json backend
+        let bad_proto = valid_toml.replace("claude_stream_json", "codex_jsonl");
+        let err = ResolvedConfig::from_raw(toml::from_str(&bad_proto).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("claude_stream_json"));
     }
 }
