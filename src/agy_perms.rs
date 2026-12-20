@@ -1606,6 +1606,12 @@ fn build_plan_from_sources(
             }
         }
         if let Some(ref home) = target_home {
+            // Unlike Claude Code (Bug 1: auto-memory under the denied `~/.claude/**`), agy has
+            // no model-facing built-in memory tool (no `save_memory`), so this deny does not
+            // strand vendor memory: agy's own conversation/brain/log state under
+            // `~/.gemini/antigravity-cli/` is written by the agy process itself, not through the
+            // gated `read_file`/`write_file` tools. Orchestrator memory lives in the workspace
+            // (`MEMORY.md`, `STATE.md`, `memory/**`), which `selfcheck` verifies stays writable.
             for rel in [".ssh", ".gemini"] {
                 let sensitive = home.join(rel);
                 push_unique(

@@ -15,7 +15,8 @@ use tau::jobs::{
     MAX_WORKER_BROWSER_ESCALATIONS,
 };
 use tau::selfcheck::{
-    check_memory_access_for_backend, OrchestratorBackendFamily, SelfCheckSeverity,
+    check_memory_access_for_backend, run_orchestrator_selfcheck, OrchestratorBackendFamily,
+    SelfCheckSeverity,
 };
 use tau::workspace_docs::{render_managed_block_for_doc, DocAudience};
 use tempfile::TempDir;
@@ -107,6 +108,46 @@ fn orchestrator_memory_writes_promised_by_hints_are_allowed_on_every_backend() {
                 "codex must surface that orchestrator rules are hint-only"
             );
         }
+    }
+}
+
+#[test]
+fn doctor_selfcheck_skips_browser_only_and_downgrades_unlisted_hint_only_backends() {
+    // agy primary: codex is only reachable via `/backend` (advisory INFO, not WARN) and the
+    // designated browser backend is a browser-only worker (no orchestrator findings at all).
+    let (_tmp, _ws, cfg) = setup("agy_neon");
+    let findings = run_orchestrator_selfcheck(&cfg);
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f.detail.contains("@local_qwen_browser")),
+        "browser-only backend must not be orchestrator-checked: {findings:#?}"
+    );
+    let codex: Vec<_> = findings
+        .iter()
+        .filter(|f| f.detail.contains("main@codex"))
+        .collect();
+    assert!(!codex.is_empty(), "codex advisory still surfaced");
+    assert!(
+        codex.iter().all(|f| f.severity == SelfCheckSeverity::Info),
+        "{codex:#?}"
+    );
+    assert!(
+        !findings.iter().any(|f| f.severity != SelfCheckSeverity::Info),
+        "{findings:#?}"
+    );
+
+    // codex as the primary chat backend: hint-only enforcement and the sandbox blocking the
+    // localhost hub (every `tau` CLI call) are real WARNs.
+    let (_tmp, _ws, cfg) = setup("codex");
+    let findings = run_orchestrator_selfcheck(&cfg);
+    for check in ["enforcement", "hub_reach"] {
+        assert!(
+            findings.iter().any(|f| f.check == check
+                && f.detail.starts_with("main@codex")
+                && f.severity == SelfCheckSeverity::Warn),
+            "{check}: {findings:#?}"
+        );
     }
 }
 

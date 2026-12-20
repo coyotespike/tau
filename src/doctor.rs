@@ -1563,24 +1563,39 @@ fn check_orchestrator_selfcheck(cfg: &ResolvedConfig) -> DoctorCheck {
         .filter(|f| f.check != "memory_budget")
         .collect();
     let backends: HashSet<&str> = cfg.raw.backends.keys().map(String::as_str).collect();
-    let status = if findings.iter().any(|f| f.severity == SelfCheckSeverity::Fail) {
+    let (notes, problems): (Vec<&SelfCheckFinding>, Vec<&SelfCheckFinding>) = findings
+        .iter()
+        .partition(|f| f.severity == SelfCheckSeverity::Info);
+    let status = if problems.iter().any(|f| f.severity == SelfCheckSeverity::Fail) {
         CheckStatus::Fail
-    } else if !findings.is_empty() {
+    } else if !problems.is_empty() {
         CheckStatus::Warn
     } else {
         CheckStatus::Pass
     };
-    let detail = if findings.is_empty() {
+    let detail = if problems.is_empty() {
         let mut names: Vec<&str> = backends.into_iter().collect();
         names.sort_unstable();
-        format!(
+        let mut d = format!(
             "memory-write rules and hint commands verified on {} backend(s) ({})",
             names.len(),
             names.join(", ")
-        )
+        );
+        if !notes.is_empty() {
+            d.push_str("; note: ");
+            d.push_str(
+                &notes
+                    .iter()
+                    .map(|f| f.detail.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            );
+        }
+        d
     } else {
-        findings
+        problems
             .iter()
+            .chain(notes.iter())
             .map(|f| f.detail.as_str())
             .collect::<Vec<_>>()
             .join("; ")
@@ -2268,7 +2283,7 @@ sync_builtin_skills = false
         let ws_empty = dir.path().join("ws_empty");
         std::fs::create_dir_all(&ws_ok).unwrap();
         std::fs::create_dir_all(&ws_empty).unwrap();
-        std::fs::write(ws_ok.join("AGENTS.md"), "# Jarvis Rules\nPlain markdown, no tables.\n")
+        std::fs::write(ws_ok.join("AGENTS.md"), "# Workspace Rules\nPlain markdown, no tables.\n")
             .unwrap();
         #[cfg(unix)]
         {

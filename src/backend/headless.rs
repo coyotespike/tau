@@ -1325,6 +1325,107 @@ mod tests {
         );
     }
 
+    /// Claude Code 2.1.311 `result` event shape (stream-json). The `permission_denials` element
+    /// schema in the installed CLI is `{tool_name: string, tool_use_id: string, tool_input:
+    /// record<string, unknown>}`; path-scoped deny rules on Read/Edit/Write are included since
+    /// 2.1.269. A denied turn that ends with empty text must reach tau's denial recovery.
+    #[test]
+    fn claude_result_permission_denials_trigger_orchestrator_denial_recovery() {
+        use crate::agy_perms::OrchestratorToolDialect;
+        use crate::session::{
+            build_denied_call_signature, decide_denial_recovery_action,
+            format_permission_denial_recovery_prompt, DenialRecoveryAction, DeniedToolCall,
+        };
+
+        let (view_tx, _view_rx) = watch::channel(TurnView::default());
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+        let sink = TurnSink {
+            view_tx,
+            control_tx,
+        };
+        let mut text = String::new();
+        let mut final_res = None;
+        let mut tool_latched = false;
+        let mut rl = None;
+        let mut obs_sid = None;
+
+        let raw = r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":5321,"duration_api_ms":4870,"num_turns":2,"result":"","stop_reason":"end_turn","session_id":"0b6f5a52-1c7e-4d0a-9a51-2f1f3c0d9e11","total_cost_usd":0.0123,"usage":{"input_tokens":12,"cache_creation_input_tokens":0,"cache_read_input_tokens":4096,"output_tokens":48,"server_tool_use":{"web_search_requests":0},"service_tier":"standard"},"modelUsage":{},"permission_denials":[{"tool_name":"Read","tool_use_id":"toolu_01AbCdEfGhIjKlMnOpQrStUv","tool_input":{"file_path":"/tmp/ws/.claude/denied/dummy.txt"}},{"tool_name":"Bash","tool_use_id":"toolu_01WxYzAbCdEfGhIjKlMnOpQr","tool_input":{"command":"cat /tmp/ws/.claude/denied/dummy.txt","description":"Read dummy file"}}],"terminal_reason":"completed","uuid":"5d1c2b8e-7f0a-4c3e-9b6d-8a2e4f1c0d77"}"#;
+        let ev: Value = serde_json::from_str(raw).unwrap();
+        parse_headless_event(
+            &ev,
+            &mut text,
+            &mut final_res,
+            &mut tool_latched,
+            &mut rl,
+            &mut obs_sid,
+            &sink,
+        );
+        assert_eq!(final_res.as_deref(), Some(""));
+        assert!(rl.is_none());
+
+        let mut denials: Vec<(String, Value)> = Vec::new();
+        while let Ok(ev) = control_rx.try_recv() {
+            if let ControlEvent::ToolDenied {
+                tool_name,
+                raw_input,
+            } = ev
+            {
+                denials.push((tool_name, raw_input));
+            }
+        }
+        assert_eq!(denials.len(), 2, "{denials:?}");
+        assert_eq!(denials[0].0, "Read");
+        assert_eq!(
+            denials[0].1["file_path"],
+            "/tmp/ws/.claude/denied/dummy.txt"
+        );
+        assert_eq!(denials[1].0, "Bash");
+
+        // Same mapping stream.rs applies to `ControlEvent::ToolDenied`.
+        let calls: Vec<DeniedToolCall> = denials
+            .iter()
+            .map(|(tool_name, raw_input)| DeniedToolCall {
+                title: tool_name.clone(),
+                reason: format!("`{tool_name}` denied by the generated permission rules"),
+                tool_name: tool_name.clone(),
+                signature: build_denied_call_signature(tool_name, "", raw_input, &[]),
+            })
+            .collect();
+        assert!(calls[0].signature.starts_with("read|"));
+        assert_ne!(calls[0].signature, calls[1].signature);
+        let mut seen = std::collections::HashSet::new();
+        assert_eq!(
+            decide_denial_recovery_action(true, 0, false, &calls, &mut seen),
+            DenialRecoveryAction::RetryWithTools
+        );
+        let prompt = format_permission_denial_recovery_prompt(
+            "main",
+            true,
+            &calls,
+            OrchestratorToolDialect::Claude,
+        );
+        assert!(prompt.contains("`Read` denied by the generated permission rules"));
+        assert!(prompt.contains("`Bash` call"));
+        // Repeating the identical denied calls escalates to the plain-text-only nudge.
+        assert_eq!(
+            decide_denial_recovery_action(true, 1, false, &calls, &mut seen),
+            DenialRecoveryAction::PlainTextOnlyNudge
+        );
+
+        // Older/partial result events without the field are tolerated.
+        let bare = json!({"type": "result", "subtype": "success", "result": "ok"});
+        parse_headless_event(
+            &bare,
+            &mut text,
+            &mut final_res,
+            &mut tool_latched,
+            &mut rl,
+            &mut obs_sid,
+            &sink,
+        );
+        assert!(control_rx.try_recv().is_err());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn cancel_emits_cancelled_stop_reason_not_fatal_error_on_exit_143() {

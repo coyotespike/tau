@@ -842,13 +842,37 @@ fn build_claude_plan_from_sources(
     // Claude Code built-in auto-memory defaults to `~/.claude/projects/<slug>/memory/`, which the
     // sensitive `~/.claude/**` deny blocks in Orchestrator/Locked. Redirect it into the workspace
     // memory tree for Orchestrator (covered by the workspace Read and `<ws>/memory/**` Edit/Write
-    // allows) and disable it wherever the model cannot write memory at all.
+    // allows) and disable it wherever the model cannot write memory at all. Managed/Trusted keep
+    // the CLI default (tau adds no `~/.claude` deny there) unless an owner-configured deny rule
+    // covers it, in which case they get the same workspace redirect (or Disabled if that is
+    // denied too), so built-in memory is never silently pointed at a denied path. Only explicit
+    // denies are considered (deny always wins in Claude Code); tau adds no allow rule here, so
+    // Managed's allowlist is never widened by this redirect.
     let auto_memory = match mode {
         AgyPermissionMode::Orchestrator if allow_memory_writes => {
             AutoMemorySetting::Directory(claude_auto_memory_dir(&workspace))
         }
         AgyPermissionMode::Orchestrator | AgyPermissionMode::Locked => AutoMemorySetting::Disabled,
-        AgyPermissionMode::Managed | AgyPermissionMode::Trusted => AutoMemorySetting::Default,
+        AgyPermissionMode::Managed | AgyPermissionMode::Trusted => {
+            let default_denied = resolve_process_home().is_some_and(|home| {
+                memory_index_denied(
+                    &deny_rules,
+                    &home
+                        .join(".claude")
+                        .join("projects")
+                        .join(claude_project_slug(&workspace))
+                        .join("memory"),
+                )
+            });
+            let redirected = claude_auto_memory_dir(&workspace);
+            if !default_denied {
+                AutoMemorySetting::Default
+            } else if memory_index_denied(&deny_rules, &redirected) {
+                AutoMemorySetting::Disabled
+            } else {
+                AutoMemorySetting::Directory(redirected)
+            }
+        }
     };
     let auto_memory_dir = match auto_memory {
         AutoMemorySetting::Directory(ref dir) => Some(dir.clone()),
@@ -1347,15 +1371,12 @@ impl ManagedClaudePlan {
     /// Simulate a Claude file tool (`Read`, `Edit`, `Write`, `Glob`, `Grep`) on an absolute path
     /// against this plan's generated rules. `Trusted` (`bypassPermissions`) only honours denies.
     pub fn simulate_file_tool(&self, tool: &str, path: &Path) -> ClaudeRuleVerdict {
-        let matches_any = |rules: &[String]| {
-            rules.iter().any(|r| {
-                r == tool || claude_file_rule_matches(r, tool, path) || r == &format!("{tool}(*)")
-            })
-        };
-        if matches_any(&self.deny_rules) {
+        if claude_file_rules_cover(&self.deny_rules, tool, path) {
             return ClaudeRuleVerdict::Denied;
         }
-        if self.mode == AgyPermissionMode::Trusted || matches_any(&self.allow_rules) {
+        if self.mode == AgyPermissionMode::Trusted
+            || claude_file_rules_cover(&self.allow_rules, tool, path)
+        {
             ClaudeRuleVerdict::Allowed
         } else {
             ClaudeRuleVerdict::NotAllowed
@@ -1394,6 +1415,23 @@ impl ManagedClaudePlan {
                 .join("memory"),
         )
     }
+}
+
+/// Whether any rule in `rules` covers Claude file tool `tool` on absolute `path` (bare tool
+/// name, `Tool(*)`, or a matching `Tool(//abs/glob)` rule).
+fn claude_file_rules_cover(rules: &[String], tool: &str, path: &Path) -> bool {
+    let wildcard = format!("{tool}(*)");
+    rules
+        .iter()
+        .any(|r| r == tool || *r == wildcard || claude_file_rule_matches(r, tool, path))
+}
+
+/// Whether `deny_rules` block Read/Edit/Write of the `MEMORY.md` index inside `memory_dir`.
+fn memory_index_denied(deny_rules: &[String], memory_dir: &Path) -> bool {
+    let index = memory_dir.join("MEMORY.md");
+    ["Read", "Edit", "Write"]
+        .iter()
+        .any(|tool| claude_file_rules_cover(deny_rules, tool, &index))
 }
 
 /// Claude Code's per-project directory slug (every non-alphanumeric character becomes `-`).
@@ -2423,6 +2461,52 @@ token_env = "TG_TOKEN"
                     dir.display()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn managed_and_trusted_redirect_auto_memory_only_when_owner_deny_covers_default() {
+        let home = resolve_process_home().expect("process home");
+        let claude_home = home.join(".claude");
+        for mode in ["managed", "trusted"] {
+            // Default: tau adds no `~/.claude` deny here, so Claude keeps its own default.
+            let tmp = TempDir::new().unwrap();
+            let (plan, _ws) = claude_plan_for_mode(&tmp, mode, "");
+            assert!(plan.auto_memory_dir.is_none(), "{mode}");
+            let default_dir = plan.effective_auto_memory_dir().expect("default on");
+            assert!(default_dir.starts_with(&claude_home), "{mode}");
+
+            // Owner deny over `~/.claude`: same workspace redirect as Orchestrator.
+            let tmp = TempDir::new().unwrap();
+            let deny = format!("deny = [\"write_file({})\"]", claude_home.display());
+            let (plan, ws) = claude_plan_for_mode(&tmp, mode, &deny);
+            let expected = claude_auto_memory_dir(&ws);
+            assert_eq!(plan.auto_memory_dir.as_deref(), Some(expected.as_path()), "{mode}");
+            let parsed: Value = serde_json::from_str(&plan.settings_json).unwrap();
+            assert_eq!(
+                parsed["autoMemoryDirectory"],
+                Value::String(expected.display().to_string()),
+                "{mode}"
+            );
+            for tool in ["Read", "Edit", "Write"] {
+                assert_ne!(
+                    plan.simulate_file_tool(tool, &expected.join("MEMORY.md")),
+                    ClaudeRuleVerdict::Denied,
+                    "{mode} {tool}"
+                );
+            }
+
+            // Workspace denied as well: built-in memory is switched off, never left dangling.
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            let deny = format!(
+                "deny = [\"write_file({})\", \"write_file({})\"]",
+                claude_home.display(),
+                ws.join("memory").display()
+            );
+            let (plan, _ws) = claude_plan_for_mode(&tmp, mode, &deny);
+            assert!(plan.auto_memory_dir.is_none(), "{mode}");
+            assert!(plan.effective_auto_memory_dir().is_none(), "{mode}");
         }
     }
 

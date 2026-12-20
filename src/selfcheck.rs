@@ -48,6 +48,10 @@ fn cli_validator() -> Option<CliValidator> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelfCheckSeverity {
+    /// Advisory only: reported as a note under a PASS doctor check and never injected into
+    /// orchestrator sessions (e.g. hint-only enforcement on a backend reachable only via a
+    /// manual `/backend` switch).
+    Info,
     Warn,
     Fail,
 }
@@ -55,7 +59,7 @@ pub enum SelfCheckSeverity {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelfCheckFinding {
     pub severity: SelfCheckSeverity,
-    /// Check family: `memory_access`, `hint_commands`, or `memory_budget`.
+    /// Check family: `memory_access`, `enforcement`, `hint_commands`, or `memory_budget`.
     pub check: &'static str,
     pub detail: String,
 }
@@ -533,6 +537,19 @@ pub fn check_memory_access_for_backend(
             }
         }
         OrchestratorBackendFamily::Codex | OrchestratorBackendFamily::OtherHeadless => {
+            // Every `tau` control-plane command (delegate/job/browser/...) talks to the hub over
+            // localhost HTTP, which codex's `workspace-write` seatbelt blocks unless network
+            // access is enabled (verified with codex-cli 0.178 `codex sandbox`: HTTP 000 vs 200).
+            if OrchestratorBackendFamily::of(backend) == OrchestratorBackendFamily::Codex
+                && !codex_sandbox_allows_local_hub(&backend.args)
+            {
+                findings.push(SelfCheckFinding::warn(
+                    "hub_reach",
+                    format!(
+                        "{label}: codex sandbox blocks localhost (unless ~/.codex/config.toml enables it), so `tau` commands run inside codex turns cannot reach the hub (add `-c sandbox_workspace_write.network_access=true` to the backend args to allow it; this opens all outbound network for codex; workers otherwise fall back to the ESCALATE_BROWSER stop tag)"
+                    ),
+                ));
+            }
             // `codex exec` has no tau-managed permission plan: orchestrator rules are hint-only
             // and memory writes depend on the static `--sandbox` level.
             if profile.effective_permission_mode(Some(backend)).is_none()
@@ -543,7 +560,7 @@ pub fn check_memory_access_for_backend(
                     .is_some_and(|m| m == AgyPermissionMode::Orchestrator)
             {
                 findings.push(SelfCheckFinding::warn(
-                    "memory_access",
+                    "enforcement",
                     format!(
                         "{label}: orchestrator mode is not enforced on {} backends (no generated permission rules; shell/edit limits are hint-only)",
                         backend.protocol.as_deref().unwrap_or("headless_cli")
@@ -566,6 +583,50 @@ pub fn check_memory_access_for_backend(
         }
     }
     findings
+}
+
+/// Whether codex `exec` args let sandboxed commands reach tau's localhost HTTP hub: full access
+/// (`--sandbox danger-full-access` / `--dangerously-bypass-approvals-and-sandbox`) or
+/// `workspace-write` with `sandbox_workspace_write.network_access=true`. The `--sandbox` flag
+/// wins over `-c sandbox_mode=...`; with neither, the mode comes from `~/.codex/config.toml`
+/// (unknown here), so this conservatively returns `false`.
+pub fn codex_sandbox_allows_local_hub(args: &[String]) -> bool {
+    let unquote = |v: &str| v.trim().trim_matches(['"', '\'']).to_string();
+    let mut flag_mode: Option<String> = None;
+    let mut config_mode: Option<String> = None;
+    let mut network = false;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(a) = it.next() {
+        let config_kv = match a {
+            "--dangerously-bypass-approvals-and-sandbox" | "--yolo" => return true,
+            "--sandbox" | "-s" => {
+                flag_mode = it.next().map(unquote);
+                None
+            }
+            "-c" | "--config" => it.next().map(str::to_string),
+            _ => {
+                if let Some(v) = a.strip_prefix("--sandbox=") {
+                    flag_mode = Some(unquote(v));
+                }
+                a.strip_prefix("--config=").map(str::to_string)
+            }
+        };
+        if let Some(kv) = config_kv {
+            let kv: String = kv.chars().filter(|c| !c.is_whitespace()).collect();
+            if let Some((k, v)) = kv.split_once('=') {
+                match k {
+                    "sandbox_workspace_write.network_access" => network = unquote(v) == "true",
+                    "sandbox_mode" => config_mode = Some(unquote(v)),
+                    _ => {}
+                }
+            }
+        }
+    }
+    match flag_mode.or(config_mode).as_deref() {
+        Some("danger-full-access") => true,
+        Some("workspace-write") => network,
+        _ => false,
+    }
 }
 
 /// Every configured backend a profile's orchestrator chat could run on: primary + fallbacks
@@ -617,15 +678,35 @@ pub fn run_orchestrator_selfcheck_for_backend(
     findings
 }
 
+/// The profile's explicitly designated `browser_backend`. When it is not also in the profile's
+/// primary/fallback chain it is a browser-only worker (spawned by `tau browser`), never an
+/// orchestrator chat backend for that profile, so orchestrator checks do not apply to it.
+fn designated_browser_backend(profile: &ProfileConfig) -> Option<&str> {
+    profile
+        .browser_backend
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+}
+
 /// Run the orchestrator self-check for every enabled profile across every backend it can run
 /// interactive turns on, plus the MEMORY.md budget check per workspace.
+///
+/// Backends outside the profile's primary/fallback chain are only reachable through a manual
+/// `/backend` switch: browser-only backends are skipped, and "hint-only enforcement" advisories
+/// are downgraded to [`SelfCheckSeverity::Info`] (the live session check still WARNs if the
+/// owner actually switches to one). Broken memory rules or hint commands stay WARN/FAIL.
 pub fn run_orchestrator_selfcheck(cfg: &ResolvedConfig) -> Vec<SelfCheckFinding> {
     let mut findings = Vec::new();
     for (profile_name, profile) in &cfg.raw.profiles {
         if !profile.enabled {
             continue;
         }
+        let browser_only = designated_browser_backend(profile);
         for (backend_id, listed) in profile_candidate_backends(cfg, profile) {
+            if !listed && browser_only == Some(backend_id) {
+                continue;
+            }
             let Some(backend) = cfg.raw.backends.get(backend_id) else {
                 continue;
             };
@@ -637,6 +718,11 @@ pub fn run_orchestrator_selfcheck(cfg: &ResolvedConfig) -> Vec<SelfCheckFinding>
                 backend,
             ) {
                 if !listed {
+                    if matches!(f.check, "enforcement" | "hub_reach")
+                        && f.severity == SelfCheckSeverity::Warn
+                    {
+                        f.severity = SelfCheckSeverity::Info;
+                    }
                     f.detail.push_str(
                         " (backend not in profile primary/fallbacks; reachable via /backend)",
                     );
@@ -657,6 +743,10 @@ pub fn run_orchestrator_selfcheck(cfg: &ResolvedConfig) -> Vec<SelfCheckFinding>
 /// Format self-check findings as a factual context block injected into a fresh orchestrator
 /// session (`None` when everything passed).
 pub fn format_selfcheck_session_warning(findings: &[SelfCheckFinding]) -> Option<String> {
+    let findings: Vec<&SelfCheckFinding> = findings
+        .iter()
+        .filter(|f| f.severity != SelfCheckSeverity::Info)
+        .collect();
     if findings.is_empty() {
         return None;
     }
@@ -665,6 +755,7 @@ pub fn format_selfcheck_session_warning(findings: &[SelfCheckFinding]) -> Option
         let sev = match f.severity {
             SelfCheckSeverity::Fail => "FAIL",
             SelfCheckSeverity::Warn => "WARN",
+            SelfCheckSeverity::Info => "INFO",
         };
         lines.push(format!("- {sev} {}: {}", f.check, f.detail));
     }
@@ -714,6 +805,66 @@ mod tests {
     }
 
     #[test]
+    fn codex_local_hub_reachability_follows_sandbox_args() {
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(!codex_sandbox_allows_local_hub(&v(&[
+            "exec",
+            "--json",
+            "--sandbox",
+            "workspace-write"
+        ])));
+        assert!(codex_sandbox_allows_local_hub(&v(&[
+            "exec",
+            "--sandbox",
+            "workspace-write",
+            "-c",
+            "sandbox_workspace_write.network_access=true"
+        ])));
+        assert!(codex_sandbox_allows_local_hub(&v(&[
+            "exec",
+            "--sandbox=danger-full-access"
+        ])));
+        assert!(!codex_sandbox_allows_local_hub(&v(&[
+            "exec",
+            "--sandbox",
+            "read-only",
+            "-c",
+            "sandbox_workspace_write.network_access=true"
+        ])));
+        assert!(codex_sandbox_allows_local_hub(&v(&[
+            "exec",
+            "--dangerously-bypass-approvals-and-sandbox"
+        ])));
+        // `-c sandbox_mode=read-only` is honoured, and the `--sandbox` flag wins over it.
+        assert!(!codex_sandbox_allows_local_hub(&v(&[
+            "exec",
+            "-c",
+            "sandbox_mode=read-only",
+            "-c",
+            "sandbox_workspace_write.network_access=true"
+        ])));
+        assert!(!codex_sandbox_allows_local_hub(&v(&[
+            "exec",
+            "-c",
+            "sandbox_mode=\"danger-full-access\"",
+            "--sandbox",
+            "read-only"
+        ])));
+        assert!(codex_sandbox_allows_local_hub(&v(&[
+            "exec",
+            "--config=sandbox_mode='workspace-write'",
+            "-c",
+            "sandbox_workspace_write.network_access=true"
+        ])));
+        // No sandbox mode in args: unknown (config.toml), keep the WARN.
+        assert!(!codex_sandbox_allows_local_hub(&v(&[
+            "exec",
+            "-c",
+            "sandbox_workspace_write.network_access=true"
+        ])));
+    }
+
+    #[test]
     fn memory_budget_warns_at_and_over_budget_only() {
         assert!(memory_md_budget_finding(1024).is_none());
         assert!(memory_md_budget_finding(MEMORY_MD_WARN_BYTES * 90 / 100).is_none());
@@ -734,5 +885,13 @@ mod tests {
         .unwrap();
         assert!(w.contains("FAIL memory_access: x"));
         crate::kanban::lint_prompt_is_compliant(&w).unwrap();
+
+        // Info-only findings are advisory and never injected into a session.
+        let info = SelfCheckFinding {
+            severity: SelfCheckSeverity::Info,
+            check: "enforcement",
+            detail: "y".to_string(),
+        };
+        assert!(format_selfcheck_session_warning(std::slice::from_ref(&info)).is_none());
     }
 }
