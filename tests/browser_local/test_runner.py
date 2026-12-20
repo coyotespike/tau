@@ -185,6 +185,18 @@ class LegacyStateDirTests(unittest.TestCase):
             self.assertEqual(runner.retire_legacy_state_dir_server(link), [])
             self.assertTrue((real / "server.pid").exists())
 
+    def test_writable_legacy_dir_is_ignored(self):
+        with tempfile.TemporaryDirectory() as td:
+            legacy = Path(td) / "legacy"
+            legacy.mkdir()
+            (legacy / "server.pid").write_text(f"{os.getpid()}\n")
+            os.chmod(legacy, 0o777)
+            try:
+                self.assertEqual(runner.retire_legacy_state_dir_server(legacy), [])
+                self.assertTrue((legacy / "server.pid").exists())
+            finally:
+                os.chmod(legacy, 0o700)
+
 
 if __name__ == "__main__":
     unittest.main()

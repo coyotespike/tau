@@ -380,7 +380,11 @@ def retire_legacy_state_dir_server(legacy_dir: Path = LEGACY_STATE_DIR) -> List[
         st = os.lstat(legacy_dir)
     except OSError:
         return []
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+    if (
+        not stat.S_ISDIR(st.st_mode)
+        or st.st_uid != os.getuid()
+        or (stat.S_IMODE(st.st_mode) & 0o022) != 0
+    ):
         return []
     stopped: List[int] = []
     port = read_int_file(legacy_dir / "server.port")

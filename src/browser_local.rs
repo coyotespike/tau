@@ -2008,8 +2008,19 @@ enabled = false
 
     #[test]
     fn embedded_python_assets_enforce_security_invariants() {
-        // H1: No shared /tmp/tau-local-browser paths anywhere in embedded scripts.
-        assert!(!EMBEDDED_RUNNER_PY.contains("/tmp/tau-local-browser"));
+        // H1: No shared /tmp/tau-local-browser state dir in embedded scripts; runner.py may only
+        // reference it once as LEGACY_STATE_DIR for read-only/unlink retirement guarded by lstat,
+        // uid, non-writable mode, and ps cmdline verification.
+        let legacy_refs: Vec<&str> = EMBEDDED_RUNNER_PY
+            .lines()
+            .filter(|l| l.contains("/tmp/tau-local-browser"))
+            .collect();
+        assert_eq!(
+            legacy_refs,
+            vec!["LEGACY_STATE_DIR = Path(\"/tmp/tau-local-browser\")"],
+            "only LEGACY_STATE_DIR retirement constant may reference /tmp/tau-local-browser"
+        );
+        assert!(EMBEDDED_RUNNER_PY.contains("def retire_legacy_state_dir_server"));
         assert!(!EMBEDDED_REAPER_PY.contains("/tmp/tau-local-browser"));
         assert!(!EMBEDDED_CDP_CLIENT_PY.contains("/tmp/tau-local-browser"));
         assert!(EMBEDDED_RUNNER_PY.contains("os.lstat"));
@@ -2022,7 +2033,11 @@ enabled = false
         assert!(EMBEDDED_RUNNER_PY.contains("validate_navigation_url"));
         assert!(EMBEDDED_RUNNER_PY.contains("<untrusted_page_content>"));
         assert!(EMBEDDED_RUNNER_PY.contains("signal.SIGTERM"));
+        assert!(EMBEDDED_RUNNER_PY.contains("attached_host"));
+        assert!(EMBEDDED_RUNNER_PY.contains("data-tau-redacted"));
         assert!(EMBEDDED_CDP_CLIENT_PY.contains("\"accept\": False"));
+        assert!(EMBEDDED_CDP_CLIENT_PY.contains("match_attach_target"));
+        assert!(EMBEDDED_CDP_CLIENT_PY.contains("owns_target"));
         assert!(EMBEDDED_REAPER_PY.contains("is_owned_mlx_server_pid"));
 
         // Skydive-speed + zero-secret 1Password invariants.
