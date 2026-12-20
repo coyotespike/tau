@@ -291,6 +291,27 @@ function() {
 """
 
 
+def match_attach_target(pages: List[Dict[str, Any]], selector: str) -> Dict[str, Any]:
+    """Pick exactly one page target by exact CDP target id or unique http(s) URL prefix.
+
+    Raises RuntimeError (fail closed) on zero or multiple matches, or when the target has no
+    DevTools websocket (already claimed by an exclusive client).
+    """
+    sel = (selector or "").strip()
+    if not sel:
+        raise RuntimeError("attach refused: empty tab selector")
+    matches = [t for t in pages if t.get("id") == sel]
+    if not matches and sel.lower().startswith(("http://", "https://")):
+        matches = [t for t in pages if str(t.get("url") or "").startswith(sel)]
+    if len(matches) != 1:
+        raise RuntimeError(
+            f"attach refused: {len(matches)} page targets match {sel!r} (need exactly 1)"
+        )
+    if "webSocketDebuggerUrl" not in matches[0]:
+        raise RuntimeError("attach refused: target already has an exclusive DevTools client")
+    return matches[0]
+
+
 class CDPBrowserTab:
     """Isolated tab controller over Chrome DevTools Protocol (with flattened OOPIF support)."""
 
@@ -298,6 +319,11 @@ class CDPBrowserTab:
         self.cdp_url = cdp_url.rstrip("/")
         self.settle_s = settle_s
         self.target_id: Optional[str] = None
+        # False when attached to a pre-existing user tab: close() must then only detach.
+        self.owns_target: bool = True
+        # Host of an attached user tab at attach time ("" for non-http tabs); None when tau owns
+        # the tab. 1Password fills on an attached tab are bound to this host (runner.py).
+        self.attached_host: Optional[str] = None
         self.ws: Optional[SimpleWebSocket] = None
         self._msg_id = 0
         self.last_dialog_type: str = ""
@@ -330,7 +356,31 @@ class CDPBrowserTab:
                 raise
         if not target or "webSocketDebuggerUrl" not in target:
             raise RuntimeError(f"Failed to open CDP tab: {target}")
+        self.owns_target = True
+        self.attached_host = None
+        self._connect(target)
 
+    def list_page_targets(self) -> List[Dict[str, Any]]:
+        with urllib.request.urlopen(f"{self.cdp_url}/json/list", timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return [t for t in data if isinstance(t, dict) and t.get("type") == "page"]
+
+    def attach_tab(self, selector: str) -> str:
+        """Attach to an EXISTING page target by exact target id or unique http(s) URL prefix.
+
+        Fails closed on zero or ambiguous matches. Never creates or closes targets.
+        """
+        pages = self.list_page_targets()
+        target = match_attach_target(pages, selector)
+        parsed = urllib.parse.urlparse(str(target.get("url") or ""))
+        self.attached_host = (
+            (parsed.hostname or "").lower() if parsed.scheme in ("http", "https") else ""
+        )
+        self.owns_target = False
+        self._connect(target)
+        return self.target_id or ""
+
+    def _connect(self, target: Dict[str, Any]) -> None:
         self.target_id = target["id"]
         self.attached_targets.clear()
         self.ws = SimpleWebSocket(target["webSocketDebuggerUrl"], timeout=30.0)
@@ -824,7 +874,10 @@ class CDPBrowserTab:
             self.ws.close()
             self.ws = None
         self.attached_targets.clear()
-        if self.target_id:
+        if self.target_id and not self.owns_target:
+            # Detach only: never close a tab the user opened.
+            self.target_id = None
+        elif self.target_id:
             tid = self.target_id
             self.target_id = None
             for _ in range(2):

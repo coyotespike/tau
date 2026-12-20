@@ -365,6 +365,49 @@ def ensure_reaper_running(state_dir: Path, port: int, idle_timeout: int) -> Opti
     return proc.pid if pid_alive(proc.pid) else None
 
 
+LEGACY_STATE_DIR = Path("/tmp/tau-local-browser")
+
+
+def retire_legacy_state_dir_server(legacy_dir: Path = LEGACY_STATE_DIR) -> List[int]:
+    """Stop an mlx_vlm.server + reaper.py still running from the pre-0.6.8 `/tmp` state dir.
+
+    Since STATE_DIR moved to ~/.local/state, `ensure_mlx_server` no longer sees that server and
+    would load a second copy of the model on another port (card-15fe1442). Only acts on a real
+    (non-symlink) directory owned by the current UID, and only signals processes `ps` verifies are
+    ours with the expected cmdline. Returns the pids sent SIGTERM.
+    """
+    try:
+        st = os.lstat(legacy_dir)
+    except OSError:
+        return []
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        return []
+    stopped: List[int] = []
+    port = read_int_file(legacy_dir / "server.port")
+    for name, needle, want_port in (
+        ("server.pid", "mlx_vlm.server", port),
+        ("reaper.pid", "reaper.py", None),
+    ):
+        pid = read_int_file(legacy_dir / name)
+        if pid is None or pid <= 1 or pid == os.getpid() or not pid_alive(pid):
+            continue
+        if not is_owned_process_pid(pid, needle, expected_port=want_port):
+            continue
+        try:
+            os.kill(pid, signal.SIGTERM)
+            stopped.append(pid)
+        except OSError:
+            continue
+    for name in ("server.pid", "server.port", "reaper.pid"):
+        try:
+            (legacy_dir / name).unlink()
+        except OSError:
+            pass
+    if stopped:
+        log_err(f"stopped legacy /tmp state-dir mlx server/reaper pids={stopped} (STATE_DIR is now {STATE_DIR})")
+    return stopped
+
+
 def ensure_mlx_server(
     port: int,
     idle_timeout: int,
@@ -404,6 +447,11 @@ def ensure_mlx_server(
                     f"(pid={recorded_pid}, reaper_pid={reaper_pid})"
                 )
                 return recorded_pid, reaper_pid, recorded_port
+
+            # Never double-load the model next to a server started from the legacy state dir.
+            if state_dir != LEGACY_STATE_DIR:
+                if retire_legacy_state_dir_server():
+                    time.sleep(1.0)
 
             # Clean stale pid/port records before starting a fresh verified server.
             server_pid_path.unlink(missing_ok=True)
@@ -910,9 +958,12 @@ def verify_1pw_origin_binding(
     item_meta: Dict[str, Any],
     top_url: str,
     frame_url: str,
+    attached_host: Optional[str] = None,
 ) -> Tuple[str, str]:
     """
     Enforce C1 origin binding & H1 LOGIN category before calling `op item get` or inserting a secret.
+    When the run is attached to a pre-existing user tab, `attached_host` is that tab's host at
+    attach time: fills are additionally refused unless the live top-level host is still exactly it.
     Returns (top_host, frame_host) on success; raises RuntimeError on any mismatch or missing URL.
     """
     category = str(item_meta.get("category") or "").strip().upper()
@@ -934,6 +985,14 @@ def verify_1pw_origin_binding(
         raise RuntimeError(
             "1Password fill refused: item has no valid http/https URLs for origin binding"
         )
+
+    if attached_host is not None:
+        bound = str(attached_host or "").strip().lower().rstrip(".")
+        if not bound or top_host != bound:
+            raise RuntimeError(
+                f"1Password fill refused: attached tab moved from '{bound or 'non-http origin'}' "
+                f"to '{top_host}'; fills are bound to the attached tab's original origin"
+            )
 
     frame_matches = any(_hosts_match(frame_host, ih) for ih in item_hosts)
     if not frame_matches:
@@ -1356,6 +1415,7 @@ def fetch_1pw_secret(
     top_url: Optional[str] = None,
     frame_url: Optional[str] = None,
     item_meta: Optional[Dict[str, Any]] = None,
+    attached_host: Optional[str] = None,
 ) -> str:
     """
     Fetch ONLY the requested allowlisted LOGIN field secret via `op item get`
@@ -1377,7 +1437,7 @@ def fetch_1pw_secret(
         meta = resolve_1pw_item_metadata(op_cfg, clean_item, target_frame_host=target_frame_host)
 
     # C1 + H1: enforce LOGIN category and origin binding BEFORE invoking `op item get`.
-    verify_1pw_origin_binding(meta, resolved_top_url, resolved_frame_url)
+    verify_1pw_origin_binding(meta, resolved_top_url, resolved_frame_url, attached_host=attached_host)
 
     child_env = _build_op_child_env(op_cfg)
     tok_for_scrub = child_env.get("OP_SERVICE_ACCOUNT_TOKEN", "")
@@ -1899,6 +1959,88 @@ EXTRACT_FULL_TEXT_JS = r"""
       return false;
     }
   };
+  // DOM-aware serializer (card-15fe1442): unlike flat innerText it keeps form state inline
+  // ([input value="21"], [SELECTED]) and separates item cards with "---" so a small model does
+  // not bind one card's price to the next card. Password/hidden/OTP/card fields are never read.
+  const BLOCK_TAGS = new Set(["ADDRESS","ARTICLE","ASIDE","BLOCKQUOTE","BR","DD","DETAILS","DIV","DL","DT",
+    "FIELDSET","FIGCAPTION","FIGURE","FOOTER","FORM","H1","H2","H3","H4","H5","H6","HEADER","HR","LI",
+    "MAIN","NAV","OL","P","PRE","SECTION","SUMMARY","TABLE","TBODY","TD","TFOOT","TH","THEAD","TR","UL"]);
+  const CARD_SEL = '[data-testid*="cart-item" i],[data-testid*="line-item" i],[data-testid*="product" i],' +
+    'article,[role="listitem"],[role="row"],li,tr';
+  const SKIP_TAGS = new Set(["SCRIPT","STYLE","NOSCRIPT","TEMPLATE","SVG","CANVAS","IFRAME","HEAD"]);
+  const SECRET_AC = /(password|one-time-code|cc-|csc|card)/i;
+  const isShown = (el) => {
+    try {
+      if (typeof el.checkVisibility === "function") {
+        return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+      }
+      const st = el.ownerDocument.defaultView.getComputedStyle(el);
+      return !(st.display === "none" || st.visibility === "hidden");
+    } catch (e) { return true; }
+  };
+  const isSelected = (el) => {
+    const a = (n) => (el.getAttribute(n) || "").toLowerCase() === "true";
+    return a("aria-checked") || a("aria-pressed") || a("aria-selected") ||
+      (el.getAttribute("aria-current") || "false").toLowerCase() !== "false";
+  };
+  const fieldText = (el) => {
+    const tag = el.tagName;
+    if (tag === "SELECT") {
+      const opt = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
+      return opt ? `[select value="${String(opt.text || opt.value || "").trim().slice(0, 80)}"]` : "";
+    }
+    const type = String(el.type || "text").toLowerCase();
+    if (["password","hidden","file","submit","button","reset","image"].includes(type)) return "";
+    if (el.getAttribute("data-tau-redacted") === "1") return "";
+    if (SECRET_AC.test(el.getAttribute("autocomplete") || "") || SECRET_AC.test(el.name || "")) return "";
+    if (type === "checkbox" || type === "radio") {
+      return el.checked ? "[SELECTED]" : "";
+    }
+    const v = String(el.value || "").trim();
+    return v ? `[input value="${v.slice(0, 80)}"]` : "";
+  };
+  const serialize = (root) => {
+    const out = [];
+    let nodes = 0;
+    const walk = (node, depth) => {
+      if (!node || depth > 60 || ++nodes > 60000) return;
+      if (node.nodeType === 3) {
+        const t = node.nodeValue.replace(/\s+/g, " ");
+        if (t.trim()) out.push(t);
+        return;
+      }
+      if (node.nodeType !== 1 && node.nodeType !== 11) return;
+      const el = node.nodeType === 1 ? node : null;
+      if (el) {
+        if (SKIP_TAGS.has(el.tagName) || !isShown(el)) return;
+        if (el.getAttribute("data-tau-redacted") === "1") return;
+        if (el.tagName === "INPUT" || el.tagName === "SELECT" || el.tagName === "TEXTAREA") {
+          const f = el.tagName === "TEXTAREA" ? "" : fieldText(el);
+          if (f) out.push(" " + f + " ");
+          return;
+        }
+      }
+      const block = el && BLOCK_TAGS.has(el.tagName);
+      let card = false;
+      try { card = !!el && el.matches(CARD_SEL) && (el.textContent || "").trim().length >= 40; } catch (e) {}
+      if (card) out.push("\n---\n"); else if (block) out.push("\n");
+      if (el && isSelected(el)) out.push("[SELECTED] ");
+      if (el && el.shadowRoot) walk(el.shadowRoot, depth + 1);
+      for (const c of node.childNodes) walk(c, depth + 1);
+      if (card) out.push("\n---\n"); else if (block) out.push("\n");
+    };
+    walk(root, 0);
+    if (nodes > 60000) return null;
+    return cleanLines(out.join("")).replace(/(?:^---\n)+/gm, "---\n").replace(/(?:---\n?){2,}/g, "---\n")
+      .replace(/^---\n/, "").replace(/\n---$/, "");
+  };
+  const pageText = (bodyEl) => {
+    try {
+      const t = serialize(bodyEl);
+      if (t) return t;
+    } catch (e) {}
+    return cleanLines(bodyEl ? bodyEl.innerText : "");
+  };
   const iframeTexts = [];
   const collectSameOriginFrames = (root, win, depth = 0) => {
     if (!root || depth > 5) return;
@@ -1916,7 +2058,7 @@ EXTRACT_FULL_TEXT_JS = r"""
         let childUrl = "";
         try { childUrl = cwin.location.href || frame.getAttribute("src") || ""; } catch (e) {}
         if (doc.body) {
-          const t = cleanLines(doc.body.innerText || "");
+          const t = pageText(doc.body);
           if (t) iframeTexts.push({ url: childUrl, text: t });
         }
         collectSameOriginFrames(doc, cwin, depth + 1);
@@ -1924,7 +2066,7 @@ EXTRACT_FULL_TEXT_JS = r"""
     } catch (e) {}
   };
   const body = document.body || document.documentElement;
-  const mainText = cleanLines(body ? body.innerText : "");
+  const mainText = body ? pageText(body) : "";
   collectSameOriginFrames(document, window, 0);
   return {
     url: location.href || "",
@@ -2409,6 +2551,26 @@ def extract_full_snapshot(
         for meta in element_map.values():
             meta["label"] = scrubber.scrub_text(str(meta.get("label") or ""))
     return snap, element_map
+
+
+def classify_read_text_result(
+    complete_reads: Dict[str, Tuple[int, int]],
+    rt: Dict[str, Any],
+    step: int,
+) -> Tuple[str, int]:
+    """Classify a read_text payload: ("duplicate", first_step) when the same URL's complete text
+    (offset 0, has_more=false) was already returned unchanged; ("complete", step) for a first
+    complete retrieval (recorded); ("partial", step) otherwise."""
+    url = str(rt.get("url") or "")
+    complete = int(rt.get("offset") or 0) == 0 and not rt.get("has_more")
+    if not complete:
+        return "partial", step
+    fp = hash(str(rt.get("text") or ""))
+    prior = complete_reads.get(url)
+    if prior is not None and prior[0] == fp:
+        return "duplicate", prior[1]
+    complete_reads[url] = (fp, step)
+    return "complete", step
 
 
 def extract_full_page_text(
@@ -3204,7 +3366,9 @@ def execute_action(
                 clean_item,
                 target_frame_host=target_frame_host,
             )
-            verify_1pw_origin_binding(item_meta, top_url, frame_url)
+            verify_1pw_origin_binding(
+                item_meta, top_url, frame_url, attached_host=getattr(tab, "attached_host", None)
+            )
         except Exception as exc:
             return _finish(f"FILL_1PW_FAILED: {exc}", {"error": True})
 
@@ -3239,6 +3403,7 @@ def execute_action(
                 top_url=top_url,
                 frame_url=frame_url,
                 item_meta=item_meta,
+                attached_host=getattr(tab, "attached_host", None),
             )
         except Exception as exc:
             return _finish(f"FILL_1PW_FAILED: {exc}", {"error": True})
@@ -3288,7 +3453,12 @@ def execute_action(
 
             recheck_top, recheck_frame = get_cdp_target_frame_urls(tab, target_meta, marker_attr=marker_attr)
             try:
-                verify_1pw_origin_binding(item_meta, recheck_top, recheck_frame)
+                verify_1pw_origin_binding(
+                    item_meta,
+                    recheck_top,
+                    recheck_frame,
+                    attached_host=getattr(tab, "attached_host", None),
+                )
             except Exception as exc:
                 return _finish(f"FILL_1PW_FAILED: pre-insert origin check failed ({exc})", {"error": True})
 
@@ -3682,8 +3852,27 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
         default=None,
         help="Optional path to 1Password `op` CLI binary (default: /opt/homebrew/bin/op or `op` in PATH)",
     )
+    ap.add_argument(
+        "--attach",
+        dest="attach",
+        default=None,
+        help="Attach to an existing page target (exact CDP target id or unique http(s) URL prefix) instead of opening a new tab; the tab is detached, never closed",
+    )
     ap.add_argument("prompt", nargs="*", help="Task prompt (positional or via stdin)")
     return ap.parse_args(argv)
+
+
+# tau passes only the prompt to headless_cli/plain_text backends, so an explicit operator line
+# `ATTACH_TAB: <target-id|url-prefix>` in the task text requests tab takeover too.
+ATTACH_LINE_RE = re.compile(r"^[ \t]*ATTACH_TAB:[ \t]*(\S+)[ \t]*$", re.MULTILINE)
+
+
+def resolve_attach_selector(cli_attach: Optional[str], prompt: str) -> Optional[str]:
+    """`--attach` wins; else the first `ATTACH_TAB:` line of the task prompt; else None."""
+    if cli_attach is not None and cli_attach.strip():
+        return cli_attach.strip()
+    m = ATTACH_LINE_RE.search(prompt or "")
+    return m.group(1) if m else None
 
 
 def resolve_prompt(positional: List[str]) -> str:
@@ -3763,10 +3952,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         # 3. Load static system prompt (instructions + strict JSON schema).
         system_prompt = load_system_prompt(args.instructions_file)
 
-        # 4. Open isolated working tab on visible Chrome.
+        # 4. Open an isolated working tab on visible Chrome, or attach to an explicitly named
+        #    existing tab (exactly one match, else refuse; detached at the end, never closed).
         tabs_before = count_cdp_page_tabs(args.cdp_url)
         tab = CDPBrowserTab(args.cdp_url, settle_s=0.35)
-        tab.open_tab("about:blank")
+        attach_sel = resolve_attach_selector(getattr(args, "attach", None), prompt)
+        if attach_sel:
+            attached_id = tab.attach_tab(attach_sel)
+            log_err(f"attached to existing tab target={attached_id} (will detach, not close)")
+        else:
+            tab.open_tab("about:blank")
 
         # Append-only conversation messages for maximum RAM APC prefix-cache reuse.
         messages: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
@@ -3774,6 +3969,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         consecutive_parse_errors = 0
         consecutive_noop_scrolls = 0
         last_img_size: Tuple[int, int] = (0, 0)
+        # url -> (text fingerprint, step) of a complete (has_more=false) read_text retrieval, so a
+        # duplicate read_text of an unchanged page is answered with a short note (card-15fe1442).
+        complete_reads: Dict[str, Tuple[int, int]] = {}
 
         # Initial snapshot before Step 1 (text-only by default).
         snap, element_map = extract_full_snapshot(tab, scrubber=scrubber, marker_attr=run_dom_marker)
@@ -3786,7 +3984,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "role": "user",
                 "content": (
                     f"TASK:\n{prompt}\n\n"
-                    f"STEP 1/{args.max_steps} (text/DOM mode)\n"
+                    + (
+                        f"ATTACHED TAB TARGET ID: {tab.target_id} (the user's own tab; it stays open)\n\n"
+                        if not tab.owns_target
+                        else ""
+                    )
+                    + f"STEP 1/{args.max_steps} (text/DOM mode)\n"
                     f"CURRENT PAGE SNAPSHOT:\n{wrap_untrusted_page_content(init_snap_txt)}"
                 ),
             }
@@ -4002,18 +4205,33 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
             elif read_text_payload is not None:
                 rt = read_text_payload
-                chunk_header = (
-                    f"--- [read_text chars {rt['offset']}..{rt['end_offset']} of {rt['total_chars']} "
-                    f"| next_offset={rt['next_offset']} | has_more={str(rt['has_more']).lower()}] ---"
-                )
+                verdict, prior_step = classify_read_text_result(complete_reads, rt, step_idx)
+                if verdict == "duplicate":
+                    log_err(f"step {step_idx}: duplicate read_text of unchanged complete page (first at step {prior_step})")
+                    rt_body = (
+                        f"[COMPLETE PAGE TEXT ALREADY LOADED at step {prior_step} and unchanged — "
+                        "do NOT call read_text again. Answer from it with done, or interact with the page.]"
+                    )
+                else:
+                    chunk_header = (
+                        f"--- [read_text chars {rt['offset']}..{rt['end_offset']} of {rt['total_chars']} "
+                        f"| next_offset={rt['next_offset']} | has_more={str(rt['has_more']).lower()}] ---"
+                    )
+                    if verdict == "complete":
+                        chunk_header += (
+                            "\n[COMPLETE PAGE TEXT — this is the whole page; do NOT call read_text again unless the page changes. "
+                            "Lines between --- separators belong to one item/card; [input value=...] and [SELECTED] mark form state.]"
+                        )
+                    rt_body = "RETRIEVED PAGE TEXT:\n" + wrap_untrusted_page_content(
+                        chunk_header + chr(10) + str(rt["text"])
+                    )
                 messages.append(
                     {
                         "role": "user",
                         "content": scrubber.scrub_text(
                             f"STEP {next_step}/{args.max_steps} (text/DOM mode)\n"
                             f"LAST RESULT:\n{last_action_summary}\n\n"
-                            f"RETRIEVED PAGE TEXT:\n"
-                            f"{wrap_untrusted_page_content(chunk_header + chr(10) + str(rt['text']))}"
+                            f"{rt_body}"
                         ),
                     }
                 )
