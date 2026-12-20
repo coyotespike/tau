@@ -437,3 +437,29 @@ fn browser_escalation_is_depth_one_and_capped_per_job() {
     let recursive = check_browser_escalation_guard(true, Some(&browser_job), 0).unwrap_err();
     assert!(recursive.contains("depth 1"));
 }
+
+/// Vendor built-in memory parity (Bug 1 class): Claude auto-memory is redirected into the
+/// workspace, and agy is steered off its native `memory_write` store under the denied `~/.gemini`
+/// toward the workspace memory files. Every backend's note frames denials as "delegate", never
+/// "impossible" (card-bb69af0d), and tells the orchestrator to file cards directly
+/// (card-0bb634ac).
+#[test]
+fn orchestrator_note_steers_vendor_memory_and_delegation_on_every_backend() {
+    for (backend_id, _) in BACKENDS {
+        let (_tmp, _ws, cfg) = setup(backend_id);
+        let dialect = OrchestratorToolDialect::for_backend(&cfg.raw.backends[backend_id]);
+        let note =
+            format_orchestrator_session_note_for("main", Some(AgyPermissionMode::Trusted), dialect);
+        assert!(note.contains("`MEMORY.md`, `STATE.md`, and `memory/**`"), "{backend_id}");
+        match dialect {
+            OrchestratorToolDialect::Claude => assert!(note.contains("memory/claude-auto/")),
+            _ => assert!(note.contains("not agy's built-in `memory_write` store under `~/.gemini`")),
+        }
+        assert!(note.contains("does NOT make them impossible"), "{backend_id}");
+        assert!(!note.contains("are auto-denied here"), "{backend_id}");
+        assert!(note.contains("tau delegate --profile main"), "{backend_id}");
+        assert!(note.contains("before concluding anything is unreachable"), "{backend_id}");
+        assert!(note.contains("tau board create --title"), "{backend_id}");
+        assert!(note.contains("`tau board approve` stays owner-only"), "{backend_id}");
+    }
+}

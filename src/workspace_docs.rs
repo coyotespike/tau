@@ -353,7 +353,7 @@ pub fn render_managed_block_for_doc(
             let is_agy_primary = primary_backend.is_some_and(|b| b.is_agy_backend());
             let max_orch_retries = profile.persistence.effective_max_orchestrator_retries();
             lines.push(format!(
-                "- **Orchestrator mode (main chat):** Stay fast and non-blocking. Only {mem_scope} and fast `tau` CLI commands are allowlisted here; direct shell/build/code edits are auto-denied."
+                "- **Orchestrator mode (main chat):** Stay fast and non-blocking. Only {mem_scope} and fast `tau` CLI commands are allowlisted here. Other file edits, shell/build commands, web search/fetch and GitHub work are not impossible — delegate them with `tau delegate` right away instead of telling the user they can't be done; if one route fails (e.g. `gh` unauthenticated), try another (a worker, a peer, `tau board create`) before calling anything unreachable. File bugs directly with `tau board create` / `tau board comment` rather than stopping at a draft."
             ));
             lines.push(format!(
                 "- **Delegate heavy work:** Use `tau delegate --profile {profile_name} --prompt '...'` (optional `--verify`, `--done-when`, `--max-nudges`, `--retry-of <job_id>`, `--cohort <id>`; workers run in `{worker_mode}` mode) instead of blocking in-process subagents. Manage jobs via `tau job list|show|steer|continue|cancel` (e.g. `tau job steer <id> --prompt '...'`, `tau job continue <id> --prompt '...'`) or `/jobs`."

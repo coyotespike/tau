@@ -238,13 +238,82 @@ pub fn format_permission_denial_recovery_prompt(
         let shell_tool = dialect.shell_tool();
         let read_tool = dialect.read_tool();
         format!(
-            "[System recovery: Your previous turn ended with no reply after a tool call was auto-denied in orchestrator mode ({reason_summary}). Do not repeat the blocked call. Remember: strictly one allowlisted `tau` command per `{shell_tool}` call (no `&&`, `;`, `|`), never `{read_tool}` on `~/.config/tau`. Either reply directly to the user now, or delegate cleanly via single-quoted `tau delegate --profile {profile_name} --prompt '...'` (always wrap prompts containing backticks, `<`/`>`, `;`, `|`, or `$(...)` in POSIX single quotes — never double quotes).]"
+            "[System recovery: Your previous turn ended with no reply after a tool call was auto-denied in orchestrator mode ({reason_summary}). Do not repeat the blocked call. Remember: strictly one allowlisted `tau` command per `{shell_tool}` call (no `&&`, `;`, `|`), never `{read_tool}` on `~/.config/tau`. Either reply directly to the user now, or delegate cleanly via single-quoted `tau delegate --profile {profile_name} --prompt '...'` (always wrap prompts containing backticks, `<`/`>`, `;`, `|`, or `$(...)` in POSIX single quotes — never double quotes). {coaching}]",
+            coaching = crate::agy_perms::orchestrator_delegation_coaching(profile_name)
         )
     } else {
         format!(
             "[System recovery: Your previous turn ended with no reply after a tool call was auto-denied by the active permission policy ({reason_summary}). Do not repeat the blocked call. Reply directly to the user or continue without that tool.]"
         )
     }
+}
+
+/// Heuristic: an orchestrator reply that tells the user something cannot be done (after a
+/// denied tool call) instead of delegating it. Only consulted when the same turn had at least one
+/// orchestrator denial, and only triggers a single coaching follow-up per user turn.
+pub fn looks_like_capability_dead_end(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase().replace('\u{2019}', "'");
+    if lower.contains("tau delegate") || lower.contains("tau browser") || lower.contains("job-") {
+        return false;
+    }
+    [
+        "i can't",
+        "i cannot",
+        "i can not",
+        "i'm unable",
+        "i am unable",
+        "i'm not able",
+        "i am not able",
+        "unable to",
+        "not allowed",
+        "not permitted",
+        "don't have access",
+        "do not have access",
+        "no access to",
+        "was denied",
+        "were denied",
+        "is blocked",
+        "permission denied",
+        "unreachable",
+        "can't reach",
+        "cannot reach",
+        "you'll need to",
+        "you will need to",
+        "please sign in",
+        "you could run",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+}
+
+/// One-shot follow-up sent when an orchestrator turn hit a denial and the reply reported a dead
+/// end: names `tau delegate` as the route for edits, shell and web work (G1 user-turn text).
+pub fn format_orchestrator_denial_coaching_prompt(
+    profile_name: &str,
+    denied_calls: &[DeniedToolCall],
+) -> String {
+    let mut tools: Vec<&str> = Vec::new();
+    for c in denied_calls {
+        if !tools.contains(&c.tool_name.as_str()) {
+            tools.push(c.tool_name.as_str());
+        }
+        if tools.len() >= 4 {
+            break;
+        }
+    }
+    let tools = if tools.is_empty() {
+        "a tool call".to_string()
+    } else {
+        tools
+            .iter()
+            .map(|t| format!("`{t}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "[System coaching: {tools} was denied in orchestrator mode, and your reply told the user it can't be done. A denial here is not a dead end. {coaching} Do that now (or explain the concrete hard-stop reason if one applies), then give the user a short updated reply.]",
+        coaching = crate::agy_perms::orchestrator_delegation_coaching(profile_name)
+    )
 }
 
 /// Build the final bounded plain-text-only recovery nudge (instructing ZERO tool calls)
@@ -1412,6 +1481,7 @@ impl ProfileRunner {
             let mut denial_recoveries: u8 = 0;
             let mut plain_text_nudge_sent = false;
             let mut empty_after_tools_nudges: u8 = 0;
+            let mut denial_coaching_sent = false;
             let mut transient_retries: usize = 0;
             let interactive_retry_ladder = self.effective_retry_ladder();
             let allow_interactive_retry_ladder =
@@ -1547,6 +1617,7 @@ impl ProfileRunner {
                 let mut policy_denials: Vec<DeniedToolCall> = Vec::new();
                 let mut pending_denial_action: Option<DenialRecoveryAction> = None;
                 let mut trigger_empty_after_tools_nudge = false;
+                let mut pending_denial_coaching = false;
                 let mut fatal_err_raw: Option<String> = None;
 
                 loop {
@@ -2090,9 +2161,8 @@ impl ProfileRunner {
                                             } else {
                                                 Some(cause.cancel_notice().to_string())
                                             };
-                                        } else if backend_cfg.kind == BackendKind::Acp
-                                            && (!orchestrator_denials.is_empty()
-                                                || !policy_denials.is_empty())
+                                        } else if !orchestrator_denials.is_empty()
+                                            || !policy_denials.is_empty()
                                         {
                                             let is_orch = !orchestrator_denials.is_empty();
                                             let active_denials = if is_orch {
@@ -2226,6 +2296,11 @@ impl ProfileRunner {
                                             && prior_orchestrator_denials.is_empty()
                                         {
                                             cancelled = true;
+                                        } else if !denial_coaching_sent
+                                            && !orchestrator_denials.is_empty()
+                                            && looks_like_capability_dead_end(&final_text)
+                                        {
+                                            pending_denial_coaching = true;
                                         }
                                         final_output = Some(final_text);
                                     }
@@ -2339,6 +2414,32 @@ impl ProfileRunner {
                         };
                         continue;
                     }
+                }
+
+                if pending_denial_coaching
+                    && !cancelled
+                    && !timed_out
+                    && !interrupt_cancel_sent
+                    && rate_limited.is_none()
+                {
+                    denial_coaching_sent = true;
+                    info!(
+                        profile = %self.profile_name,
+                        chat_id,
+                        turn_id,
+                        denials = ?redacted_denial_signatures(&orchestrator_denials),
+                        "orchestrator reply reported a dead end after a denied tool call; sending 1-shot delegation coaching follow-up"
+                    );
+                    let coaching = format_orchestrator_denial_coaching_prompt(
+                        &self.profile_name,
+                        &orchestrator_denials,
+                    );
+                    prior_orchestrator_denials = orchestrator_denials;
+                    current_input = PromptInput {
+                        text: coaching,
+                        attachments: Vec::new(),
+                    };
+                    continue;
                 }
 
                 if trigger_empty_after_tools_nudge
@@ -3365,5 +3466,52 @@ mod tests {
             !legacy_preview.contains("✍️ Drafting"),
             "Text mode must not include Progress header: {legacy_preview}"
         );
+    }
+
+    fn denied(tool: &str) -> DeniedToolCall {
+        DeniedToolCall {
+            title: tool.to_string(),
+            reason: format!("`{tool}` denied by the generated permission rules"),
+            tool_name: tool.to_string(),
+            signature: format!("{}|x", tool.to_ascii_lowercase()),
+        }
+    }
+
+    /// card-7e12979c / card-146a7d5e: every orchestrator denial path names `tau delegate` for
+    /// edits, shell and web work, and asks for another route before "unreachable".
+    #[test]
+    fn every_orchestrator_denial_path_carries_delegation_coaching() {
+        let calls = vec![denied("WebFetch"), denied("Edit")];
+        for dialect in [OrchestratorToolDialect::Agy, OrchestratorToolDialect::Claude] {
+            let recovery = format_permission_denial_recovery_prompt("main", true, &calls, dialect);
+            let coaching = format_orchestrator_denial_coaching_prompt("main", &calls);
+            for text in [&recovery, &coaching] {
+                assert!(text.contains("tau delegate --profile main"), "{text}");
+                assert!(text.contains("file edits outside memory"), "{text}");
+                assert!(text.contains("shell/build/test commands"), "{text}");
+                assert!(text.contains("web search/fetch"), "{text}");
+                assert!(text.contains("before concluding anything is unreachable"), "{text}");
+            }
+            assert!(coaching.contains("`WebFetch`, `Edit` was denied"));
+        }
+    }
+
+    #[test]
+    fn capability_dead_end_heuristic() {
+        assert!(looks_like_capability_dead_end(
+            "I can't edit system/reference/agent-lessons.md from here."
+        ));
+        assert!(looks_like_capability_dead_end(
+            "WebSearch was denied, so I have no verified answers."
+        ));
+        assert!(looks_like_capability_dead_end(
+            "GitHub is unreachable; you'll need to sign in to gh."
+        ));
+        assert!(looks_like_capability_dead_end("I\u{2019}m unable to run that."));
+        // Already delegated or substantive replies are left alone.
+        assert!(!looks_like_capability_dead_end(
+            "I can't do that inline, so I started job-1a2b3c4d via tau delegate."
+        ));
+        assert!(!looks_like_capability_dead_end("Here is the summary you asked for."));
     }
 }

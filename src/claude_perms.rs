@@ -1010,9 +1010,14 @@ fn render_claude_settings_json(
 /// public GitHub issues with `--confirm` / `--observed-file` / `--repo`.
 fn push_owner_only_tau_denies(deny_rules: &mut Vec<String>, tau_bins: &[String]) {
     for bin in tau_bins {
+        // `--db` is the only option `tau board` takes before its action, so only that form needs
+        // a gap glob; a bare `board * approve*` also denied `tau board comment <id> 'approve …'`.
         push_unique(deny_rules, format!("Bash({bin} board approve*)"));
-        push_unique(deny_rules, format!("Bash({bin} board * approve*)"));
-        push_unique(deny_rules, format!("Bash({bin} board * approve)"));
+        push_unique(deny_rules, format!("Bash({bin} board --db * approve*)"));
+        push_unique(deny_rules, format!("Bash({bin} board --db=* approve*)"));
+        push_unique(deny_rules, format!("Bash({bin} -c * board approve*)"));
+        push_unique(deny_rules, format!("Bash({bin} --config * board approve*)"));
+        push_unique(deny_rules, format!("Bash({bin} --config=* board approve*)"));
         push_unique(deny_rules, format!("Bash({bin} report --confirm*)"));
         push_unique(deny_rules, format!("Bash({bin} report *--confirm*)"));
         push_unique(deny_rules, format!("Bash({bin} report --observed-file*)"));
@@ -1145,7 +1150,21 @@ fn collect_tau_command_names(tau_exe_override: Option<&Path>) -> Vec<String> {
                 .is_some_and(|n| n == "tau")
         }),
     };
-    if let Some(exe) = candidate {
+    // Also the `tau` the model finds on `PATH` (e.g. `/usr/local/bin/tau` next to a per-user
+    // install), so calling tau by its install path matches the same allow and deny rules as bare
+    // `tau` (card-7e12979c). Skipped with an explicit override to keep tests deterministic.
+    let on_path = if tau_exe_override.is_none() {
+        std::env::var_os("PATH")
+            .and_then(|paths| {
+                std::env::split_paths(&paths)
+                    .map(|d| d.join("tau"))
+                    .find(|p| p.is_file())
+            })
+            .filter(|p| p.is_absolute())
+    } else {
+        None
+    };
+    for exe in candidate.into_iter().chain(on_path) {
         for variant in path_with_canonical_variant(&exe) {
             let s = variant.display().to_string();
             if !s.is_empty() && s != "tau" {
@@ -1705,7 +1724,13 @@ token_env = "TG_TOKEN"
         assert!(has_deny("Bash(tau --config=* browser setup*)"));
         assert!(!has_deny("Bash(tau browser --config * setup*)"));
         assert!(!has_deny("Bash(tau browser -c * setup*)"));
-        assert!(has_deny("Bash(tau board * approve*)"));
+        assert!(has_deny("Bash(tau board --db * approve*)"));
+        assert!(has_deny("Bash(tau board --db=* approve*)"));
+        assert!(has_deny("Bash(tau -c * board approve*)"));
+        // A comment that merely mentions "approve" is not caught by a gap glob (card-7e12979c).
+        assert!(!has_deny("Bash(tau board * approve*)"));
+        assert!(has_allow("Bash(tau board comment *)"));
+        assert!(has_allow("Bash(tau board create *)"));
         assert!(has_deny("Bash(tau report *--confirm*)"));
         assert!(has_deny("Bash(tau report *--observed-file*)"));
         assert!(has_deny("Bash(tau report *--repo*)"));
