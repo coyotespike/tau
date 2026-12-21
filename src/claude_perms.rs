@@ -28,6 +28,8 @@ use crate::config::{
 /// Safe `tau board` sub-actions allowed in `mode = "orchestrator"`.
 /// Explicitly excludes owner-only `approve` (and admin `import-hermes`) so bare `tau board *`
 /// is never allowlisted and flag-first evasions like `tau board --db x approve` are rejected.
+pub const SAFE_ORCHESTRATOR_HEAL_ACTIONS: [&str; 2] = ["status", "off"];
+
 pub const SAFE_ORCHESTRATOR_BOARD_ACTIONS: [&str; 16] = [
     "create",
     "list",
@@ -697,6 +699,14 @@ fn build_claude_plan_from_sources(
                                     format!("Bash({bin} board {action} *)"),
                                 );
                             }
+                        } else if sub == "heal" {
+                            for action in SAFE_ORCHESTRATOR_HEAL_ACTIONS {
+                                push_unique(&mut allow_rules, format!("Bash({bin} heal {action})"));
+                                push_unique(
+                                    &mut allow_rules,
+                                    format!("Bash({bin} heal {action} *)"),
+                                );
+                            }
                         } else {
                             push_unique(&mut allow_rules, format!("Bash({bin} {sub})"));
                             push_unique(&mut allow_rules, format!("Bash({bin} {sub} *)"));
@@ -786,8 +796,8 @@ fn build_claude_plan_from_sources(
             if seed_tau_commands {
                 for bin in &tau_bins {
                     for sub in ORCHESTRATOR_TAU_SUBCOMMANDS {
-                        // Never auto-allow unchecked `tau board` or `tau report` in Managed mode.
-                        if matches!(sub, "board" | "report") {
+                        // Never auto-allow unchecked `tau board`, `tau report`, or `tau heal` in Managed mode.
+                        if matches!(sub, "board" | "report" | "heal") {
                             continue;
                         }
                         push_unique(&mut allow_rules, format!("Bash({bin} {sub})"));
@@ -1024,6 +1034,14 @@ fn push_owner_only_tau_denies(deny_rules: &mut Vec<String>, tau_bins: &[String])
         push_unique(deny_rules, format!("Bash({bin} report *--observed-file*)"));
         push_unique(deny_rules, format!("Bash({bin} report --repo*)"));
         push_unique(deny_rules, format!("Bash({bin} report *--repo*)"));
+        push_unique(deny_rules, format!("Bash({bin} heal on*)"));
+        push_unique(deny_rules, format!("Bash({bin} -c * heal on*)"));
+        push_unique(deny_rules, format!("Bash({bin} --config * heal on*)"));
+        push_unique(deny_rules, format!("Bash({bin} --config=* heal on*)"));
+        push_unique(deny_rules, format!("Bash({bin} heal revert*)"));
+        push_unique(deny_rules, format!("Bash({bin} -c * heal revert*)"));
+        push_unique(deny_rules, format!("Bash({bin} --config * heal revert*)"));
+        push_unique(deny_rules, format!("Bash({bin} --config=* heal revert*)"));
     }
 }
 

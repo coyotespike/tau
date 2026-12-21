@@ -458,6 +458,11 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Inspect self-heal status, toggle kill switch (`off`/`on`), or revert a merged fix commit
+    Heal {
+        #[command(subcommand)]
+        action: HealAction,
+    },
     /// Trigger manual self-review, inspect learning status, or roll back a review snapshot
     Review {
         #[command(subcommand)]
@@ -1213,6 +1218,35 @@ enum BoardAction {
         kanban_db: PathBuf,
         #[arg(long)]
         meta_db: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum HealAction {
+    /// Show effective self-heal mode, kill switch, daily budget, and pending approval cards
+    Status {
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Immediately engage self-heal kill switch (`mode = "off"` in hub_kv)
+    Off {
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Clear self-heal kill switch and resume configured `[self_heal].mode` (owner-only)
+    On {
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Revert the recorded squash/merge commit for a self-heal card (`git revert`, owner-only)
+    Revert {
+        /// Board card ID whose self-heal squash commit should be reverted
+        card_id: String,
+        /// Optional override path to the tau git repository
+        #[arg(long)]
+        repo: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         json: bool,
     },
@@ -2893,6 +2927,100 @@ async fn main() -> Result<()> {
                 std::process::exit(1);
             }
             Ok(())
+        }
+        Commands::Heal { action } => {
+            let db = Db::open(&cfg.state_db_path)?;
+            match action {
+                HealAction::Status { json: as_json } => {
+                    let report = tau::self_heal::collect_heal_status(&cfg, &db).await?;
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&report)?);
+                    } else {
+                        println!("{}", tau::self_heal::format_heal_status_text(&report));
+                    }
+                    Ok(())
+                }
+                HealAction::Off { json: as_json } => {
+                    tau::self_heal::set_kill_switch_off(&db).await?;
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "effective_mode": "off",
+                                "kill_switch": "off",
+                            }))?
+                        );
+                    } else {
+                        println!("Self-heal kill switch engaged (mode = \"off\" in hub_kv).");
+                    }
+                    Ok(())
+                }
+                HealAction::On { json: as_json } => {
+                    if let Some(reason) =
+                        tau::update::detect_agent_approval_context(&cli.config).await
+                    {
+                        bail!(
+                            "refusing `tau heal on` from non-owner agent/daemon context ({reason}); run from a local owner shell or Telegram `/heal on`"
+                        );
+                    }
+                    tau::self_heal::clear_kill_switch(&db).await?;
+                    let effective = tau::self_heal::effective_self_heal_mode(&cfg, &db).await?;
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "effective_mode": effective.as_str(),
+                                "configured_mode": cfg.raw.self_heal.mode.as_str(),
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "Self-heal kill switch cleared (effective mode: \"{}\").",
+                            effective.as_str()
+                        );
+                    }
+                    Ok(())
+                }
+                HealAction::Revert {
+                    card_id,
+                    repo,
+                    json: as_json,
+                } => {
+                    if let Some(reason) =
+                        tau::update::detect_agent_approval_context(&cli.config).await
+                    {
+                        bail!(
+                            "refusing `tau heal revert` from non-owner agent/daemon context ({reason}); run from a direct local owner shell"
+                        );
+                    }
+                    let repo_path = repo
+                        .unwrap_or_else(|| tau::self_heal::resolve_self_heal_repo_path(&cfg));
+                    let board = cfg
+                        .resolve_board_db_path()
+                        .ok()
+                        .and_then(|p| BoardStore::open(&p).ok());
+                    let outcome = tau::self_heal::revert_self_heal_card(
+                        &db,
+                        board.as_ref(),
+                        &repo_path,
+                        &card_id,
+                    )
+                    .await?;
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&outcome)?);
+                    } else {
+                        println!(
+                            "Reverted self-heal card {} (reverted {}, revert commit {}).",
+                            outcome.card_id,
+                            &outcome.reverted_commit_sha[..outcome.reverted_commit_sha.len().min(12)],
+                            &outcome.revert_commit_sha[..outcome.revert_commit_sha.len().min(12)]
+                        );
+                    }
+                    Ok(())
+                }
+            }
         }
         Commands::Review {
             action,
@@ -5291,6 +5419,20 @@ async fn run_daemon(cfg: Arc<ResolvedConfig>) -> Result<()> {
                 dispatcher.run_loop(rx).await;
             }));
         }
+    }
+
+    // Self-Healing Phase 2 deterministic auto-trigger & fix dispatcher (`mode = "fix"` or `"merge"`)
+    if cfg.raw.self_heal.mode.fix_enabled() {
+        let self_heal_dispatcher = Arc::new(tau::self_heal::SelfHealDispatcher::new(
+            Arc::clone(&cfg),
+            db.clone(),
+            Arc::clone(&runners),
+            Arc::clone(&job_manager),
+        ));
+        let rx = shutdown_rx.clone();
+        handles.push(tokio::spawn(async move {
+            self_heal_dispatcher.run_loop(rx).await;
+        }));
     }
 
     // Deferred quiet-hours notification delivery task

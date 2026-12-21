@@ -131,15 +131,17 @@ fn normalize_fixture_json(raw: &str, ws: &Path, state_dir: &Path) -> Value {
     // Strip macOS `/private` prefix around normalized placeholders so fixtures match macOS & Linux.
     s = s.replace("/private<WORKSPACE>", "<WORKSPACE>");
     s = s.replace("/private<STATE>", "<STATE>");
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            s = s.replace(&home, "<HOME>");
-        }
-    }
+    // Replace `current_exe` BEFORE `$HOME` so absolute test-binary paths under `$HOME`
+    // normalize cleanly to `<TAU_BIN>` and get stripped identically across worktrees & CI.
     if let Ok(exe) = std::env::current_exe() {
         let exe_s = exe.display().to_string();
         if !exe_s.is_empty() {
             s = s.replace(&exe_s, "<TAU_BIN>");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            s = s.replace(&home, "<HOME>");
         }
     }
     let mut val: Value = serde_json::from_str(&s).expect("valid rendered settings json");

@@ -261,6 +261,28 @@ pub struct PendingRuleProposalRow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SelfHealApprovalRow {
+    pub token: String,
+    pub card_id: String,
+    pub profile_name: String,
+    pub chat_id: i64,
+    pub branch_name: String,
+    pub worktree_path: String,
+    pub base_ref: String,
+    pub head_sha: String,
+    pub risk_tier: String,
+    pub risk_reasons_json: String,
+    pub diff_stats: String,
+    pub test_names_json: String,
+    pub reviewer_verdict: String,
+    pub status: String, // pending | approved | rejected | reverted
+    pub merge_commit_sha: Option<String>,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub resolved_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StandingIntentRow {
     pub id: String,
     pub profile_name: String,
@@ -2329,6 +2351,197 @@ impl Db {
     }
 
     // -----------------------------------------------------------------------
+    // Self-Heal Phase 2 SHA-bound Approval Cards (schema v12)
+    // -----------------------------------------------------------------------
+
+    pub async fn insert_self_heal_approval(&self, row: SelfHealApprovalRow) -> Result<()> {
+        self.exec(move |conn| {
+            conn.execute(
+                "INSERT INTO self_heal_approvals
+                 (token, card_id, profile_name, chat_id, branch_name, worktree_path, base_ref,
+                  head_sha, risk_tier, risk_reasons_json, diff_stats, test_names_json,
+                  reviewer_verdict, status, merge_commit_sha, created_at, expires_at, resolved_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                params![
+                    row.token,
+                    row.card_id,
+                    row.profile_name,
+                    row.chat_id,
+                    row.branch_name,
+                    row.worktree_path,
+                    row.base_ref,
+                    row.head_sha,
+                    row.risk_tier,
+                    row.risk_reasons_json,
+                    row.diff_stats,
+                    row.test_names_json,
+                    row.reviewer_verdict,
+                    row.status,
+                    row.merge_commit_sha,
+                    row.created_at,
+                    row.expires_at,
+                    row.resolved_at,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_self_heal_approval(
+        &self,
+        token: String,
+    ) -> Result<Option<SelfHealApprovalRow>> {
+        self.exec(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT token, card_id, profile_name, chat_id, branch_name, worktree_path,
+                            base_ref, head_sha, risk_tier, risk_reasons_json, diff_stats,
+                            test_names_json, reviewer_verdict, status, merge_commit_sha,
+                            created_at, expires_at, resolved_at
+                     FROM self_heal_approvals
+                     WHERE token = ?1",
+                    params![token],
+                    map_self_heal_approval_row,
+                )
+                .optional()?;
+            Ok(row)
+        })
+        .await
+    }
+
+    pub async fn get_latest_self_heal_approval_for_card(
+        &self,
+        card_id: String,
+    ) -> Result<Option<SelfHealApprovalRow>> {
+        self.exec(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT token, card_id, profile_name, chat_id, branch_name, worktree_path,
+                            base_ref, head_sha, risk_tier, risk_reasons_json, diff_stats,
+                            test_names_json, reviewer_verdict, status, merge_commit_sha,
+                            created_at, expires_at, resolved_at
+                     FROM self_heal_approvals
+                     WHERE card_id = ?1
+                     ORDER BY created_at DESC
+                     LIMIT 1",
+                    params![card_id],
+                    map_self_heal_approval_row,
+                )
+                .optional()?;
+            Ok(row)
+        })
+        .await
+    }
+
+    pub async fn list_self_heal_approvals(
+        &self,
+        only_pending: bool,
+    ) -> Result<Vec<SelfHealApprovalRow>> {
+        let now = unix_now();
+        self.exec(move |conn| {
+            let mut rows = Vec::new();
+            if only_pending {
+                let mut stmt = conn.prepare(
+                    "SELECT token, card_id, profile_name, chat_id, branch_name, worktree_path,
+                            base_ref, head_sha, risk_tier, risk_reasons_json, diff_stats,
+                            test_names_json, reviewer_verdict, status, merge_commit_sha,
+                            created_at, expires_at, resolved_at
+                     FROM self_heal_approvals
+                     WHERE status = 'pending' AND expires_at > ?1
+                     ORDER BY created_at DESC",
+                )?;
+                for item in stmt.query_map(params![now], map_self_heal_approval_row)? {
+                    rows.push(item?);
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT token, card_id, profile_name, chat_id, branch_name, worktree_path,
+                            base_ref, head_sha, risk_tier, risk_reasons_json, diff_stats,
+                            test_names_json, reviewer_verdict, status, merge_commit_sha,
+                            created_at, expires_at, resolved_at
+                     FROM self_heal_approvals
+                     ORDER BY created_at DESC
+                     LIMIT 50",
+                )?;
+                for item in stmt.query_map([], map_self_heal_approval_row)? {
+                    rows.push(item?);
+                }
+            }
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// Atomic compare-and-set transition for SHA-bound self-heal approval cards.
+    /// Strictly verifies `token`, exact `head_sha`, `chat_id`, `status = 'pending'`, and `expires_at > now`.
+    pub async fn resolve_self_heal_approval_cas(
+        &self,
+        token: String,
+        expected_head_sha: String,
+        chat_id: i64,
+        new_status: String,
+        now_unix: i64,
+    ) -> Result<Option<SelfHealApprovalRow>> {
+        self.exec(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let changed = tx.execute(
+                "UPDATE self_heal_approvals
+                 SET status = ?1, resolved_at = ?5
+                 WHERE token = ?2 AND head_sha = ?3 AND chat_id = ?4
+                   AND status = 'pending' AND expires_at > ?5",
+                params![new_status, token, expected_head_sha, chat_id, now_unix],
+            )?;
+            if changed != 1 {
+                tx.rollback()?;
+                return Ok(None);
+            }
+            let row = tx.query_row(
+                "SELECT token, card_id, profile_name, chat_id, branch_name, worktree_path,
+                        base_ref, head_sha, risk_tier, risk_reasons_json, diff_stats,
+                        test_names_json, reviewer_verdict, status, merge_commit_sha,
+                        created_at, expires_at, resolved_at
+                 FROM self_heal_approvals
+                 WHERE token = ?1",
+                params![token],
+                map_self_heal_approval_row,
+            )?;
+            tx.commit()?;
+            Ok(Some(row))
+        })
+        .await
+    }
+
+    pub async fn record_self_heal_merge_commit(
+        &self,
+        token: String,
+        merge_commit_sha: String,
+    ) -> Result<()> {
+        self.exec(move |conn| {
+            conn.execute(
+                "UPDATE self_heal_approvals SET merge_commit_sha = ?1 WHERE token = ?2",
+                params![merge_commit_sha, token],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn mark_self_heal_approval_reverted(&self, card_id: String) -> Result<bool> {
+        let now = unix_now();
+        self.exec(move |conn| {
+            let changed = conn.execute(
+                "UPDATE self_heal_approvals
+                 SET status = 'reverted', resolved_at = ?2
+                 WHERE card_id = ?1 AND status = 'approved'",
+                params![card_id, now],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    // -----------------------------------------------------------------------
     // Standing Intents (0-LLM FTS5 prospective memory, schema v10)
     // -----------------------------------------------------------------------
 
@@ -3280,6 +3493,40 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
             ",
         )?;
     }
+    if version < 12 {
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS self_heal_approvals (
+                token TEXT PRIMARY KEY,
+                card_id TEXT NOT NULL,
+                profile_name TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                branch_name TEXT NOT NULL,
+                worktree_path TEXT NOT NULL,
+                base_ref TEXT NOT NULL,
+                head_sha TEXT NOT NULL,
+                risk_tier TEXT NOT NULL,
+                risk_reasons_json TEXT NOT NULL,
+                diff_stats TEXT NOT NULL,
+                test_names_json TEXT NOT NULL,
+                reviewer_verdict TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                merge_commit_sha TEXT,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                resolved_at INTEGER
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_self_heal_approvals_card
+                ON self_heal_approvals (card_id, created_at DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_self_heal_approvals_status
+                ON self_heal_approvals (status, expires_at);
+
+            PRAGMA user_version = 12;
+            ",
+        )?;
+    }
     Ok(())
 }
 
@@ -3340,6 +3587,29 @@ fn map_pending_rule_proposal_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Pend
         status: r.get(7)?,
         created_at: r.get(8)?,
         expires_at: r.get(9)?,
+    })
+}
+
+fn map_self_heal_approval_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SelfHealApprovalRow> {
+    Ok(SelfHealApprovalRow {
+        token: r.get(0)?,
+        card_id: r.get(1)?,
+        profile_name: r.get(2)?,
+        chat_id: r.get(3)?,
+        branch_name: r.get(4)?,
+        worktree_path: r.get(5)?,
+        base_ref: r.get(6)?,
+        head_sha: r.get(7)?,
+        risk_tier: r.get(8)?,
+        risk_reasons_json: r.get(9)?,
+        diff_stats: r.get(10)?,
+        test_names_json: r.get(11)?,
+        reviewer_verdict: r.get(12)?,
+        status: r.get(13)?,
+        merge_commit_sha: r.get(14)?,
+        created_at: r.get(15)?,
+        expires_at: r.get(16)?,
+        resolved_at: r.get(17)?,
     })
 }
 

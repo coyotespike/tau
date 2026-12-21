@@ -923,7 +923,7 @@ fn agy_rule_allows_tau_subcommand(plan: &ManagedAgyPlan, sub: &str) -> bool {
     if denied {
         return false;
     }
-    if matches!(sub, "board" | "report" | "browser") {
+    if matches!(sub, "board" | "report" | "browser" | "heal") {
         return ORCHESTRATOR_TAU_SUBCOMMANDS.contains(&sub);
     }
     plan.allow_rules.iter().any(|a| {

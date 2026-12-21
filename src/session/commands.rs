@@ -22,6 +22,11 @@ use crate::memory::{
     format_search_telegram, format_stats_telegram, resolve_optional_board_db, SearchRequest,
     MEMORY_MD_WARN_BYTES, STATE_MD_WARN_WORDS,
 };
+use crate::self_heal::{
+    clear_kill_switch, collect_heal_status, decode_heal_callback_data, format_heal_status_text,
+    resolve_and_execute_heal_callback, resolve_self_heal_repo_path, set_kill_switch_off,
+    HealCallbackOutcome,
+};
 use crate::self_review::{
     apply_rule_proposal_to_workspace, decode_rule_callback_data, format_learning_status_telegram,
     list_workspace_skills,
@@ -1022,6 +1027,7 @@ impl ProfileRunner {
                     • `/queue [followup|steer]` — view or switch busy-chat queue mode (`followup` default | `steer`)\n\
                     • `/cancel [job_id|all]` — abort active turn, a specific job, or all\n\
                     • `/pause` / `/resume_hub` — pause or resume background dispatch\n\
+                    • `/heal [status|off|on]` — inspect or toggle self-heal kill switch\n\
                     • `/update [check|force]` — update tau from the configured source (detached restart)",
                     self.profile_name
                 );
@@ -1773,6 +1779,45 @@ impl ProfileRunner {
                 let _ = self.db.set_paused(false).await;
                 let _ = tg
                     .send_message(chat_id, "▶️ tau background dispatch resumed.", false, None)
+                    .await;
+                true
+            }
+            "/heal" => {
+                let sub = arg
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("status")
+                    .to_ascii_lowercase();
+                let is_owner = from_user_id
+                    .is_some_and(|uid| self.config.allowed_users.contains(&uid));
+                let reply = match sub.as_str() {
+                    "status" => match collect_heal_status(&self.config, &self.db).await {
+                        Ok(report) => format!("🩺 **Self-Heal**\n```\n{}\n```", format_heal_status_text(&report)),
+                        Err(err) => format!("⚠️ Failed to collect self-heal status: `{err}`"),
+                    },
+                    "off" => {
+                        if !is_owner {
+                            "⛔ `/heal off` requires an allowlisted owner.".to_string()
+                        } else if let Err(err) = set_kill_switch_off(&self.db).await {
+                            format!("⚠️ Failed setting self-heal kill switch: `{err}`")
+                        } else {
+                            "🛑 Self-heal kill switch engaged (`mode = off` in `hub_kv`). Dispatch halted immediately.".to_string()
+                        }
+                    }
+                    "on" => {
+                        if !is_owner {
+                            "⛔ `/heal on` requires an allowlisted owner.".to_string()
+                        } else if let Err(err) = clear_kill_switch(&self.db).await {
+                            format!("⚠️ Failed clearing self-heal kill switch: `{err}`")
+                        } else {
+                            let mode = self.config.raw.self_heal.mode.as_str();
+                            format!("✅ Self-heal kill switch cleared (effective mode: `{mode}`).")
+                        }
+                    }
+                    _ => "Usage: `/heal [status|off|on]`".to_string(),
+                };
+                let _ = tg
+                    .send_message_in_thread(chat_id, &reply, true, None, thread_id)
                     .await;
                 true
             }
@@ -3616,6 +3661,83 @@ impl ProfileRunner {
         if let Some(action) = decode_job_callback_data(data) {
             self.handle_job_callback_query(tg, &cb.id, chat_id, msg.message_id, action)
                 .await;
+            return;
+        }
+
+        if let Some((token, sha_prefix, action)) = decode_heal_callback_data(data) {
+            if !self.config.allowed_users.contains(&cb.from.id) {
+                warn!(
+                    from_id = cb.from.id,
+                    "rejecting non-owner self-heal approval callback"
+                );
+                tg.answer_callback_query(&cb.id, Some("Owner-only action")).await;
+                return;
+            }
+            let toast = if action == "merge" {
+                "Verifying SHA & squash-merging…"
+            } else {
+                "Rejecting self-heal fix…"
+            };
+            tg.answer_callback_query(&cb.id, Some(toast)).await;
+
+            let board_opt = BoardStore::open(&self.resolve_board_db_path()).ok();
+            let repo_path = resolve_self_heal_repo_path(&self.config);
+            let now = unix_now();
+            match resolve_and_execute_heal_callback(
+                &self.db,
+                board_opt.as_ref(),
+                &repo_path,
+                token,
+                sha_prefix,
+                action,
+                chat_id,
+                now,
+            )
+            .await
+            {
+                Ok(HealCallbackOutcome::Merged {
+                    card_id,
+                    head_sha,
+                    merge_commit_sha,
+                }) => {
+                    let html = format!(
+                        "✅ <b>Self-Heal Fix Squash-Merged to</b> <code>main</code>\n\
+                         <b>Card:</b> <code>{}</code>\n\
+                         <b>Approved Branch Head:</b> <code>{}</code>\n\
+                         <b>Merge Commit:</b> <code>{}</code>\n\
+                         <i>Merged only — not tagged, pushed, updated, or restarted. Revert anytime with</i> <code>tau heal revert {}</code>.",
+                        escape_html(&card_id),
+                        escape_html(&head_sha[..head_sha.len().min(12)]),
+                        escape_html(&merge_commit_sha[..merge_commit_sha.len().min(12)]),
+                        escape_html(&card_id),
+                    );
+                    let _ = tg.edit_raw_html(chat_id, msg.message_id, &html, true).await;
+                }
+                Ok(HealCallbackOutcome::Rejected { card_id, head_sha }) => {
+                    let html = format!(
+                        "🚫 <b>Self-Heal Fix Rejected</b>\n\
+                         <b>Card:</b> <code>{}</code> · <b>SHA:</b> <code>{}</code>",
+                        escape_html(&card_id),
+                        escape_html(&head_sha[..head_sha.len().min(12)]),
+                    );
+                    let _ = tg.edit_raw_html(chat_id, msg.message_id, &html, true).await;
+                }
+                Ok(HealCallbackOutcome::InvalidOrExpired(reason)) => {
+                    let html = format!(
+                        "⏱ <b>Self-Heal Approval Rejected:</b> {}",
+                        escape_html(&reason)
+                    );
+                    let _ = tg.edit_raw_html(chat_id, msg.message_id, &html, true).await;
+                }
+                Err(err) => {
+                    warn!(token, error = %err, "failed executing self-heal approval callback");
+                    let html = format!(
+                        "⚠️ <b>Self-Heal Merge Failed:</b> <code>{}</code>",
+                        escape_html(&err.to_string())
+                    );
+                    let _ = tg.edit_raw_html(chat_id, msg.message_id, &html, true).await;
+                }
+            }
             return;
         }
 

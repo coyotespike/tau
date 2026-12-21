@@ -28,6 +28,7 @@ pub mod peer;
 pub mod report;
 pub mod retry;
 pub mod schedules;
+pub mod self_heal;
 pub mod self_review;
 pub mod selfcheck;
 pub mod session;

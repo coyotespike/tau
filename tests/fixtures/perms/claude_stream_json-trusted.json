@@ -13,7 +13,15 @@
       "Bash(tau report --observed-file*)",
       "Bash(tau report *--observed-file*)",
       "Bash(tau report --repo*)",
-      "Bash(tau report *--repo*)"
+      "Bash(tau report *--repo*)",
+      "Bash(tau heal on*)",
+      "Bash(tau -c * heal on*)",
+      "Bash(tau --config * heal on*)",
+      "Bash(tau --config=* heal on*)",
+      "Bash(tau heal revert*)",
+      "Bash(tau -c * heal revert*)",
+      "Bash(tau --config * heal revert*)",
+      "Bash(tau --config=* heal revert*)"
     ]
   }
 }

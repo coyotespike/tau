@@ -46,8 +46,26 @@ impl SelfHealMode {
         }
     }
 
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "detect" => Some(Self::Detect),
+            "fix" => Some(Self::Fix),
+            "merge" => Some(Self::Merge),
+            _ => None,
+        }
+    }
+
     pub fn detect_enabled(&self) -> bool {
         !matches!(self, Self::Off)
+    }
+
+    pub fn fix_enabled(&self) -> bool {
+        matches!(self, Self::Fix | Self::Merge)
+    }
+
+    pub fn merge_enabled(&self) -> bool {
+        matches!(self, Self::Merge)
     }
 }
 
@@ -64,6 +82,11 @@ pub struct SelfHealConfig {
     pub convergence_reviewer_backend: Option<String>,
     pub quota_floor_pct: u8,
     pub canary_enabled: bool,
+    pub repo_path: Option<String>,
+    pub worktree_root: Option<String>,
+    pub base_ref: Option<String>,
+    pub profile: Option<String>,
+    pub poll_interval_secs: u64,
 }
 
 impl Default for SelfHealConfig {
@@ -79,6 +102,11 @@ impl Default for SelfHealConfig {
             convergence_reviewer_backend: None,
             quota_floor_pct: 30,
             canary_enabled: false,
+            repo_path: None,
+            worktree_root: None,
+            base_ref: None,
+            profile: None,
+            poll_interval_secs: 30,
         }
     }
 }
