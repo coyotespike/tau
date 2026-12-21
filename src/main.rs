@@ -60,7 +60,7 @@ use tau::browser_local::{
 use tau::telegram::TelegramClient;
 use tau::update::{
     auto_update_target_minute_of_day, format_minute_of_day, migrate_legacy_profile_keys,
-    run_auto_update_loop, run_update, UpdateOptions, UpdateStatus,
+    run_auto_update_loop, run_rollback, run_update, RollbackOptions, UpdateOptions, UpdateStatus,
     AUTO_UPDATE_KV_LAST_CHECKED_DATE, AUTO_UPDATE_KV_LAST_FAILED_TAG,
 };
 use tau::usage::{collect_usage_report, format_usage_telegram};
@@ -622,6 +622,9 @@ struct UpdateArgs {
     /// Skip running `<new-binary> --config <path> check-config` before swapping
     #[arg(long, default_value_t = false)]
     skip_config_check: bool,
+    /// Roll back to the previous `.tau.prev` binary alongside the installed binary (zero DB dependency)
+    #[arg(long, default_value_t = false)]
+    rollback: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1708,7 +1711,45 @@ async fn main() -> Result<()> {
             service,
             codesign_identity,
             skip_config_check,
+            rollback,
         } = *args;
+        if rollback {
+            if repo.is_some()
+                || version.is_some()
+                || from_source.is_some()
+                || from_binary.is_some()
+                || sha256.is_some()
+                || target.is_some()
+                || check
+                || force
+            {
+                bail!(
+                    "--rollback cannot be combined with --repo, --version, --from-source, --from-binary, --sha256, --target, --check, or --force"
+                );
+            }
+            let outcome = run_rollback(&RollbackOptions {
+                config_path: cli.config,
+                install_path,
+                no_restart,
+                detach_restart,
+                no_auto_detach,
+                service,
+            })
+            .await?;
+            println!(
+                "Rolled back tau: {} -> {}",
+                outcome.current_version, outcome.restored_version
+            );
+            println!("  installed: {}", outcome.install_path.display());
+            println!("  from:      {}", outcome.backup_path.display());
+            if let Some(ref digest) = outcome.restored_sha256 {
+                println!("  sha256:    {digest}");
+            }
+            if let Some(ref svc) = outcome.service_action {
+                println!("  service:   {svc}");
+            }
+            return Ok(());
+        }
         let opts = UpdateOptions {
             config_path: cli.config,
             repo,
@@ -5988,11 +6029,34 @@ token_env = "TG_TOKEN"
                     no_restart,
                     detach_restart,
                     no_auto_detach,
+                    rollback,
                     ..
                 } = *args;
                 assert!(!no_restart);
                 assert!(!detach_restart);
                 assert!(!no_auto_detach);
+                assert!(!rollback);
+            }
+            other => panic!("expected Update subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_update_rollback_flag() {
+        let cli = Cli::try_parse_from([
+            "tau",
+            "update",
+            "--rollback",
+            "--install-path",
+            "/tmp/tau-bin",
+            "--no-restart",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Update(args) => {
+                assert!(args.rollback);
+                assert_eq!(args.install_path, Some(PathBuf::from("/tmp/tau-bin")));
+                assert!(args.no_restart);
             }
             other => panic!("expected Update subcommand, got {other:?}"),
         }

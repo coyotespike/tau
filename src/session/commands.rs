@@ -11,7 +11,10 @@ use crate::agy_perms::resolve_managed_plan;
 use crate::approval::{decode_callback_data, escape_html, record_audit};
 use crate::backend::{PermissionDecision, PromptInput, RequestId};
 use crate::board::{format_board_telegram, BoardStore};
-use crate::chat_update::collect_known_secrets;
+use crate::chat_update::{
+    collect_known_secrets, display_version, marker_path, remove_marker, scrub_secrets, short_sha,
+    unix_now as chat_update_unix_now, write_marker, RestartMarker, BUSY_MSG, CHAT_UPDATE_LOCK,
+};
 use crate::config::{AgyPermissionMode, ApprovalPolicy, BackendConfig, BackendKind};
 use crate::db::{unix_now, SessionRow, VendorSessionRow};
 use crate::jobs::{
@@ -1028,7 +1031,7 @@ impl ProfileRunner {
                     • `/cancel [job_id|all]` — abort active turn, a specific job, or all\n\
                     • `/pause` / `/resume_hub` — pause or resume background dispatch\n\
                     • `/heal [status|off|on]` — inspect or toggle self-heal kill switch\n\
-                    • `/update [check|force]` — update tau from the configured source (detached restart)",
+                    • `/update [check|force|rollback]` — update tau or restore `.tau.prev` (owner-only rollback; detached restart)",
                     self.profile_name
                 );
                 let _ = tg
@@ -1822,6 +1825,169 @@ impl ProfileRunner {
                 true
             }
             "/update" => {
+                // Native owner-only `/update rollback`: ZERO `background_jobs` SQLite queries and
+                // ZERO `tau delegate` dependency so emergency recovery works even if the DB schema
+                // or job engine is degraded.
+                if let Some(rollback_parse) = parse_update_rollback_command(arg) {
+                    if let Err(usage) = rollback_parse {
+                        let _ = tg
+                            .send_message_in_thread(chat_id, usage, true, None, thread_id)
+                            .await;
+                        return true;
+                    }
+                    if !is_owner_authorized(from_user_id, &self.config.allowed_users) {
+                        let _ = tg
+                            .send_message_in_thread(
+                                chat_id,
+                                "⛔ `/update rollback` requires an allowlisted owner.",
+                                true,
+                                None,
+                                thread_id,
+                            )
+                            .await;
+                        return true;
+                    }
+                    let Some(guard) = CHAT_UPDATE_LOCK.try_acquire() else {
+                        let _ = tg
+                            .send_message_in_thread(chat_id, BUSY_MSG, true, None, thread_id)
+                            .await;
+                        return true;
+                    };
+
+                    let tg_bg = Arc::clone(tg);
+                    let cfg_bg = Arc::clone(&self.config);
+                    let profile_bg = self.profile_name.clone();
+                    tokio::spawn(async move {
+                        let _guard = guard;
+                        let secrets = collect_known_secrets(&cfg_bg);
+                        let install_path = match std::env::current_exe() {
+                            Ok(p) => p,
+                            Err(err) => {
+                                let detail = scrub_secrets(&format!("{err:#}"), &secrets);
+                                let _ = tg_bg
+                                    .send_message_in_thread(
+                                        chat_id,
+                                        &format!(
+                                            "❌ Rollback failed — could not resolve current binary path: `{detail}`"
+                                        ),
+                                        true,
+                                        None,
+                                        thread_id,
+                                    )
+                                    .await;
+                                return;
+                            }
+                        };
+
+                        let restored = match crate::update::restore_from_prev_binary(&install_path)
+                            .await
+                        {
+                            Ok(r) => r,
+                            Err(err) => {
+                                let detail = scrub_secrets(&format!("{err:#}"), &secrets);
+                                let _ = tg_bg
+                                    .send_message_in_thread(
+                                        chat_id,
+                                        &format!(
+                                            "❌ Rollback failed — running binary was not changed: `{detail}`"
+                                        ),
+                                        true,
+                                        None,
+                                        thread_id,
+                                    )
+                                    .await;
+                                return;
+                            }
+                        };
+
+                        let restored_ver = display_version(&restored.restored_version);
+                        let sha_note = restored
+                            .restored_sha256
+                            .as_deref()
+                            .map(|s| format!(" (`{}`)", short_sha(s)))
+                            .unwrap_or_default();
+                        let current_ver = display_version(env!("CARGO_PKG_VERSION"));
+
+                        let service = crate::update::OsServiceManager::resolve(
+                            None,
+                            cfg_bg.raw.hub.service_name.as_deref(),
+                        );
+                        let active = service.is_active().await.unwrap_or(false);
+                        if !active {
+                            let _ = tg_bg
+                                .send_message_in_thread(
+                                    chat_id,
+                                    &format!(
+                                        "⏪ **tau rolled back**: {current_ver} → {restored_ver}{sha_note}\nℹ️ Service `{}` is not active — restart it manually to load the restored binary.",
+                                        service.describe()
+                                    ),
+                                    true,
+                                    None,
+                                    thread_id,
+                                )
+                                .await;
+                            return;
+                        }
+
+                        let mpath = marker_path(&cfg_bg.state_db_path);
+                        let marker = RestartMarker {
+                            profile: profile_bg,
+                            chat_id,
+                            thread_id,
+                            old_version: current_ver.clone(),
+                            new_version: Some(restored_ver.clone()),
+                            sha256: restored.restored_sha256.clone(),
+                            created_at: chat_update_unix_now(),
+                        };
+                        let marker_note = match write_marker(&mpath, &marker) {
+                            Ok(()) => String::new(),
+                            Err(err) => {
+                                warn!(error = %err, "failed to write rollback restart marker");
+                                "\n(couldn't write restart marker, so there will be no back-online ping)"
+                                    .to_string()
+                            }
+                        };
+
+                        let _ = tg_bg
+                            .send_message_in_thread(
+                                chat_id,
+                                &format!(
+                                    "⏪ **tau rolled back**: {current_ver} → {restored_ver}{sha_note}\n🔄 Restarting `{}` in ~2s…{marker_note}",
+                                    service.describe()
+                                ),
+                                true,
+                                None,
+                                thread_id,
+                            )
+                            .await;
+
+                        use crate::update::ServiceManager;
+                        match service.restart(true).await {
+                            Ok(()) => {
+                                // Keep the update lock held while the detached restart takes effect.
+                                tokio::time::sleep(Duration::from_secs(60)).await;
+                            }
+                            Err(err) => {
+                                remove_marker(&mpath);
+                                let detail = scrub_secrets(&format!("{err:#}"), &secrets);
+                                let _ = tg_bg
+                                    .send_message_in_thread(
+                                        chat_id,
+                                        &format!(
+                                            "⚠️ Binary restored to {restored_ver}, but scheduling the restart failed: `{detail}`. Restart `{}` manually.",
+                                            service.describe()
+                                        ),
+                                        true,
+                                        None,
+                                        thread_id,
+                                    )
+                                    .await;
+                            }
+                        }
+                    });
+                    return true;
+                }
+
                 // Non-blocking: replies immediately, runs the update in a spawned task.
                 crate::chat_update::handle_update_command(
                     Arc::clone(tg),
@@ -4051,9 +4217,60 @@ fn parse_browser_command_args(arg: &str) -> std::result::Result<(Option<&str>, &
     Ok((None, trimmed))
 }
 
+fn parse_update_rollback_command(arg: &str) -> Option<std::result::Result<(), &'static str>> {
+    let mut tokens = arg.split_whitespace();
+    let first = tokens.next()?;
+    if !first
+        .trim_start_matches("--")
+        .eq_ignore_ascii_case("rollback")
+    {
+        return None;
+    }
+    if tokens.next().is_some() {
+        return Some(Err("⚠️ Usage: `/update rollback` (takes no extra arguments)."));
+    }
+    Some(Ok(()))
+}
+
+fn is_owner_authorized(from_user_id: Option<i64>, allowed_users: &HashSet<i64>) -> bool {
+    from_user_id.is_some_and(|uid| allowed_users.contains(&uid))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_browser_command_args;
+    use super::{is_owner_authorized, parse_browser_command_args, parse_update_rollback_command};
+    use std::collections::HashSet;
+
+    #[test]
+    fn parse_update_rollback_command_accepts_only_rollback_keyword() {
+        assert_eq!(parse_update_rollback_command("rollback"), Some(Ok(())));
+        assert_eq!(parse_update_rollback_command("  ROLLBACK  "), Some(Ok(())));
+        assert_eq!(parse_update_rollback_command("--rollback"), Some(Ok(())));
+        // Extra arguments must be rejected (no arbitrary paths/options).
+        assert!(matches!(
+            parse_update_rollback_command("rollback /tmp/evil"),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_update_rollback_command("--rollback force"),
+            Some(Err(_))
+        ));
+        // Non-rollback /update arguments pass through to the normal /update handler.
+        assert_eq!(parse_update_rollback_command(""), None);
+        assert_eq!(parse_update_rollback_command("check"), None);
+        assert_eq!(parse_update_rollback_command("force"), None);
+        assert_eq!(parse_update_rollback_command("--no-wait-jobs"), None);
+    }
+
+    #[test]
+    fn update_rollback_owner_gate_requires_allowlisted_user_id() {
+        let mut allowed = HashSet::new();
+        allowed.insert(1001);
+        assert!(is_owner_authorized(Some(1001), &allowed));
+        assert!(!is_owner_authorized(Some(9999), &allowed));
+        assert!(!is_owner_authorized(None, &allowed));
+        assert!(!is_owner_authorized(Some(1001), &HashSet::new()));
+    }
 
     #[test]
     fn parse_browser_command_args_handles_optional_backend_flag() {

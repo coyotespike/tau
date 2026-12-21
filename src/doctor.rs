@@ -1727,10 +1727,12 @@ fn check_sqlite_health(cfg: &ResolvedConfig) -> DoctorCheck {
             ok_notes.push(format!("{label}: not initialized yet"));
             continue;
         }
-        match audit_single_sqlite(&path) {
-            Ok((quick_ok, journal_mode)) => {
+        match audit_single_sqlite(label, &path) {
+            Ok((quick_ok, journal_mode, schema_err)) => {
                 if !quick_ok {
                     fails.push(format!("{label}: PRAGMA quick_check FAILED ({})", path.display()));
+                } else if let Some(err) = schema_err {
+                    fails.push(format!("{label}: schema probe FAILED ({err})"));
                 } else if !journal_mode.eq_ignore_ascii_case("wal") {
                     warns.push(format!(
                         "{label}: quick_check ok but journal_mode='{journal_mode}' (expected wal)"
@@ -1766,7 +1768,7 @@ fn check_sqlite_health(cfg: &ResolvedConfig) -> DoctorCheck {
     }
 }
 
-fn audit_single_sqlite(path: &Path) -> Result<(bool, String)> {
+fn audit_single_sqlite(label: &str, path: &Path) -> Result<(bool, String, Option<String>)> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -1774,7 +1776,16 @@ fn audit_single_sqlite(path: &Path) -> Result<(bool, String)> {
     let _ = conn.pragma_update(None, "busy_timeout", 2000);
     let quick: String = conn.pragma_query_value(None, "quick_check", |r| r.get(0))?;
     let journal: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
-    Ok((quick.eq_ignore_ascii_case("ok"), journal))
+    let schema_err = match label {
+        "tau.sqlite" => crate::db::probe_tau_sqlite_schema(&conn)
+            .err()
+            .map(|e| format!("{e:#}")),
+        "board.sqlite" => crate::board::probe_board_sqlite_schema(&conn)
+            .err()
+            .map(|e| format!("{e:#}")),
+        _ => None,
+    };
+    Ok((quick.eq_ignore_ascii_case("ok"), journal, schema_err))
 }
 
 fn check_orchestrator_selfcheck(cfg: &ResolvedConfig) -> DoctorCheck {
@@ -2471,6 +2482,71 @@ sync_builtin_skills = false
             .checks
             .iter()
             .any(|c| c.name == "sqlite_health" && c.status == CheckStatus::Fail));
+    }
+
+    #[tokio::test]
+    async fn doctor_sqlite_health_fails_on_missing_schema_column() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let state_db = dir.path().join("tau.sqlite");
+        // Create a valid WAL sqlite file that passes PRAGMA quick_check, but lacks
+        // `background_jobs.model` (simulating a broken v0.6.8 -> v0.7.1 upgrade).
+        {
+            let conn = Connection::open(&state_db).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE sessions (profile_name TEXT, chat_id INTEGER, turn_count INTEGER);
+                CREATE TABLE hub_kv (key TEXT PRIMARY KEY, value TEXT);
+                CREATE TABLE outbound_deliveries (id TEXT PRIMARY KEY, status TEXT, deliver_after INTEGER);
+                CREATE TABLE background_jobs (job_id TEXT PRIMARY KEY, profile_name TEXT);
+                ",
+            )
+            .unwrap();
+        }
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+[hub]
+name = "schema-probe-test"
+state_db = "{state_db}"
+
+[security]
+allowed_telegram_user_ids = [1001]
+
+[memory]
+enabled = false
+
+[backends.fake]
+kind = "headless_cli"
+command = "/bin/sh"
+args = ["-c", "echo ok"]
+
+[profiles.main]
+primary_backend = "fake"
+workspace = "{ws}"
+"#,
+                state_db = state_db.display(),
+                ws = ws.display(),
+            ),
+        )
+        .unwrap();
+
+        let report = run_doctor(&cfg_path).await;
+        let sqlite_check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "sqlite_health")
+            .expect("sqlite_health check present");
+        assert_eq!(sqlite_check.status, CheckStatus::Fail);
+        assert!(
+            sqlite_check.detail.contains("schema probe FAILED"),
+            "expected schema probe failure detail, got: {}",
+            sqlite_check.detail
+        );
     }
 
     #[tokio::test]

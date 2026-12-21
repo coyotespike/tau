@@ -48,7 +48,7 @@ const SOURCE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const SHORT_SHA_LEN: usize = 12;
 const MAX_ERROR_CHARS: usize = 3000;
 
-pub const USAGE: &str = "Usage: `/update` (install) · `/update check` (check only) · `/update force` (reinstall even if up to date)";
+pub const USAGE: &str = "Usage: `/update` (install) · `/update check` (check only) · `/update force` (reinstall even if up to date) · `/update rollback` (owner-only restore `.tau.prev`)";
 pub const BUSY_MSG: &str =
     "⏳ A tau update is already in progress — I'll report back here when it finishes.";
 pub const NO_SOURCE_MSG: &str = "no update source configured: set `hub.update_source = \"/path/to/tau\"` (build from a local checkout) or `hub.update_repo = \"owner/repo\"` / `TAU_UPDATE_REPO` (GitHub Releases) in config.toml";

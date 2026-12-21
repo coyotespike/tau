@@ -850,6 +850,9 @@ pub struct SelftestReport {
     pub results: Vec<SelftestBackendResult>,
     /// Per-profile recommended fallback substitution when the primary backend failed selftest.
     pub substitutions: BTreeMap<String, String>,
+    /// Read-only SQLite core-table schema probe findings (populated on failure).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schema_checks: Vec<SelftestFindingRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1171,6 +1174,55 @@ pub fn check_instruction_delivery_for_backend(
     }
 }
 
+/// Lightweight read-only core-table schema probe for `tau.sqlite` and `board.sqlite` so
+/// `tau selftest` catches missing columns/tables (like `background_jobs.model`) immediately.
+fn check_sqlite_schemas_readonly(cfg: &ResolvedConfig) -> Vec<SelftestFindingRecord> {
+    let mut findings = Vec::new();
+
+    if cfg.state_db_path.is_file() {
+        let probe = rusqlite::Connection::open_with_flags(
+            &cfg.state_db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(anyhow::Error::from)
+        .and_then(|conn| {
+            let _ = conn.pragma_update(None, "busy_timeout", 2000);
+            crate::db::probe_tau_sqlite_schema(&conn)
+        });
+        if let Err(err) = probe {
+            findings.push(SelftestFindingRecord {
+                severity: "fail".to_string(),
+                check: "sqlite_schema".to_string(),
+                detail: format!("tau.sqlite: {err:#}"),
+            });
+        }
+    }
+
+    if let Some(board_path) = crate::memory::resolve_optional_board_db(cfg) {
+        if board_path.is_file() {
+            let probe = rusqlite::Connection::open_with_flags(
+                &board_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(anyhow::Error::from)
+            .and_then(|conn| {
+                let _ = conn.pragma_update(None, "busy_timeout", 2000);
+                crate::board::probe_board_sqlite_schema(&conn)
+            });
+            if let Err(err) = probe {
+                findings.push(SelftestFindingRecord {
+                    severity: "fail".to_string(),
+                    check: "sqlite_schema".to_string(),
+                    detail: format!("board.sqlite: {err:#}"),
+                });
+            }
+        }
+    }
+
+    findings
+}
+
 /// Zero-quota, in-process `tau selftest` across every enabled profile (or `profile_filter`) x
 /// every configured backend it can run on. Builds real permission plans in a temporary directory
 /// without modifying live settings files.
@@ -1385,6 +1437,8 @@ pub fn run_full_selftest(
 
     let _ = std::fs::remove_dir_all(&temp_root);
 
+    let schema_checks = check_sqlite_schemas_readonly(cfg);
+    let schema_failed = schema_checks.iter().any(|f| f.severity == "fail");
     let failed_pairs = results.iter().filter(|r| !r.passed).count();
     let warn_count = results
         .iter()
@@ -1393,13 +1447,14 @@ pub fn run_full_selftest(
         .count();
 
     SelftestReport {
-        ok: failed_pairs == 0,
+        ok: failed_pairs == 0 && !schema_failed,
         tau_version: env!("CARGO_PKG_VERSION").to_string(),
         checked_pairs: results.len(),
         failed_pairs,
         warn_count,
         results,
         substitutions,
+        schema_checks,
     }
 }
 
@@ -1408,6 +1463,14 @@ pub fn format_selftest_report(report: &SelftestReport) -> String {
         "tau selftest v{} ({} pair(s), {} failed, {} warn)\n",
         report.tau_version, report.checked_pairs, report.failed_pairs, report.warn_count
     );
+    for s in &report.schema_checks {
+        out.push_str(&format!(
+            "[{}] {}: {}\n",
+            s.severity.to_ascii_uppercase(),
+            s.check,
+            s.detail
+        ));
+    }
     for r in &report.results {
         let tag = if r.passed { "PASS" } else { "FAIL" };
         let hash = if r.perms_hash.is_empty() {
@@ -1471,6 +1534,7 @@ pub async fn apply_startup_selftest(
                 warn_count: 1,
                 results: Vec::new(),
                 substitutions: BTreeMap::new(),
+                schema_checks: Vec::new(),
             }
         }
         Err(_) => {
@@ -1483,9 +1547,15 @@ pub async fn apply_startup_selftest(
                 warn_count: 1,
                 results: Vec::new(),
                 substitutions: BTreeMap::new(),
+                schema_checks: Vec::new(),
             }
         }
     };
+    for sc in &report.schema_checks {
+        if sc.severity == "fail" {
+            tracing::error!(check = %sc.check, detail = %sc.detail, "startup selftest SQLite schema probe FAILED");
+        }
+    }
     let now = unix_now();
     let mut degraded_by_profile: BTreeMap<String, HashSet<String>> = BTreeMap::new();
 
@@ -1855,5 +1925,65 @@ mod tests {
             "hung CLI must time out promptly, elapsed={:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn selftest_fails_immediately_when_sqlite_schema_misses_model_column() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let state_db = tmp.path().join("tau.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&state_db).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE sessions (profile_name TEXT, chat_id INTEGER, turn_count INTEGER);
+                CREATE TABLE hub_kv (key TEXT PRIMARY KEY, value TEXT);
+                CREATE TABLE outbound_deliveries (id TEXT PRIMARY KEY, status TEXT, deliver_after INTEGER);
+                CREATE TABLE background_jobs (job_id TEXT PRIMARY KEY, profile_name TEXT);
+                ",
+            )
+            .unwrap();
+        }
+        let cfg_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+[hub]
+name = "selftest-schema-probe"
+state_db = "{state_db}"
+
+[security]
+allowed_telegram_user_ids = [1001]
+
+[backends.fake]
+kind = "headless_cli"
+command = "/bin/sh"
+args = ["-c", "echo ok"]
+
+[profiles.main]
+primary_backend = "fake"
+workspace = "{ws}"
+"#,
+                state_db = state_db.display(),
+                ws = ws.display(),
+            ),
+        )
+        .unwrap();
+        let cfg = ResolvedConfig::load(&cfg_path).unwrap();
+        let report = run_full_selftest(&cfg, None);
+        assert!(!report.ok, "selftest must fail on missing schema columns");
+        assert!(
+            report
+                .schema_checks
+                .iter()
+                .any(|c| c.check == "sqlite_schema" && c.severity == "fail"),
+            "expected sqlite_schema failure, got: {:?}",
+            report.schema_checks
+        );
+        let formatted = format_selftest_report(&report);
+        assert!(formatted.contains("sqlite_schema"), "{formatted}");
     }
 }

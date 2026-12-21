@@ -3079,6 +3079,249 @@ impl Db {
     }
 }
 
+const BACKGROUND_JOBS_REQUIRED_COLUMNS: &[(&str, &str)] = &[
+    ("thread_id", "ALTER TABLE background_jobs ADD COLUMN thread_id INTEGER"),
+    (
+        "notify",
+        "ALTER TABLE background_jobs ADD COLUMN notify INTEGER NOT NULL DEFAULT 1",
+    ),
+    (
+        "parent_job_id",
+        "ALTER TABLE background_jobs ADD COLUMN parent_job_id TEXT",
+    ),
+    (
+        "attempt",
+        "ALTER TABLE background_jobs ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1",
+    ),
+    ("cohort_id", "ALTER TABLE background_jobs ADD COLUMN cohort_id TEXT"),
+    ("remote_peer", "ALTER TABLE background_jobs ADD COLUMN remote_peer TEXT"),
+    ("remote_job_id", "ALTER TABLE background_jobs ADD COLUMN remote_job_id TEXT"),
+    (
+        "vendor_session_id",
+        "ALTER TABLE background_jobs ADD COLUMN vendor_session_id TEXT",
+    ),
+    (
+        "tool_calls_count",
+        "ALTER TABLE background_jobs ADD COLUMN tool_calls_count INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "auto_resume_attempts",
+        "ALTER TABLE background_jobs ADD COLUMN auto_resume_attempts INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "resume_deadline",
+        "ALTER TABLE background_jobs ADD COLUMN resume_deadline INTEGER",
+    ),
+    ("last_tool", "ALTER TABLE background_jobs ADD COLUMN last_tool TEXT"),
+    ("card_id", "ALTER TABLE background_jobs ADD COLUMN card_id TEXT"),
+    ("prompt_full", "ALTER TABLE background_jobs ADD COLUMN prompt_full TEXT"),
+    ("model", "ALTER TABLE background_jobs ADD COLUMN model TEXT"),
+];
+
+fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
+    let exists = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![table],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    Ok(exists)
+}
+
+fn table_columns(conn: &Connection, table: &str) -> Result<std::collections::HashSet<String>> {
+    let pragma = format!("PRAGMA table_info({table})");
+    let cols: std::collections::HashSet<String> = conn
+        .prepare(&pragma)?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .collect();
+    Ok(cols)
+}
+
+fn ensure_required_schema_columns_tx(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    if table_exists(tx, "sessions")? {
+        let cols = table_columns(tx, "sessions")?;
+        if !cols.contains("turn_count") {
+            tx.execute(
+                "ALTER TABLE sessions ADD COLUMN turn_count INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+    }
+
+    if table_exists(tx, "background_jobs")? {
+        let cols = table_columns(tx, "background_jobs")?;
+        let mut repaired = false;
+        for (col, ddl) in BACKGROUND_JOBS_REQUIRED_COLUMNS {
+            if !cols.contains(*col) {
+                tx.execute(ddl, [])?;
+                repaired = true;
+            }
+        }
+        if repaired {
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_background_jobs_cohort
+                    ON background_jobs (cohort_id)
+                    WHERE cohort_id IS NOT NULL;",
+            )?;
+        }
+    }
+
+    if !table_exists(tx, "bug_signals")? {
+        tx.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS bug_signals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                profile TEXT NOT NULL,
+                backend TEXT NOT NULL,
+                driver TEXT NOT NULL,
+                perms_hash TEXT NOT NULL DEFAULT '',
+                cli_version TEXT NOT NULL DEFAULT '',
+                tau_version TEXT NOT NULL DEFAULT '',
+                fingerprint TEXT NOT NULL,
+                evidence_ref TEXT NOT NULL DEFAULT '',
+                excerpt TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_bug_signals_fp_ts
+                ON bug_signals (fingerprint, ts DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_bug_signals_ts
+                ON bug_signals (ts DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_bug_signals_backend_ts
+                ON bug_signals (backend, ts DESC);
+            ",
+        )?;
+    }
+
+    if !table_exists(tx, "self_heal_approvals")? {
+        tx.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS self_heal_approvals (
+                token TEXT PRIMARY KEY,
+                card_id TEXT NOT NULL,
+                profile_name TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                branch_name TEXT NOT NULL,
+                worktree_path TEXT NOT NULL,
+                base_ref TEXT NOT NULL,
+                head_sha TEXT NOT NULL,
+                risk_tier TEXT NOT NULL,
+                risk_reasons_json TEXT NOT NULL,
+                diff_stats TEXT NOT NULL,
+                test_names_json TEXT NOT NULL,
+                reviewer_verdict TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                merge_commit_sha TEXT,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                resolved_at INTEGER
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_self_heal_approvals_card
+                ON self_heal_approvals (card_id, created_at DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_self_heal_approvals_status
+                ON self_heal_approvals (status, expires_at);
+            ",
+        )?;
+    }
+
+    Ok(())
+}
+
+fn schema_needs_repair(conn: &Connection) -> Result<bool> {
+    if table_exists(conn, "sessions")?
+        && !table_columns(conn, "sessions")?.contains("turn_count")
+    {
+        return Ok(true);
+    }
+    if table_exists(conn, "background_jobs")? {
+        let cols = table_columns(conn, "background_jobs")?;
+        if BACKGROUND_JOBS_REQUIRED_COLUMNS
+            .iter()
+            .any(|(col, _)| !cols.contains(*col))
+        {
+            return Ok(true);
+        }
+    }
+    if !table_exists(conn, "bug_signals")? || !table_exists(conn, "self_heal_approvals")? {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Idempotently add any missing columns/tables on existing databases (including databases that
+/// upgraded from v0.6.8 -> v0.7.1 when `background_jobs.model` was mistakenly placed inside
+/// `version < 9`, or where a column was already manually added via `ALTER TABLE`).
+///
+/// Performs only read-only `PRAGMA table_info` / `sqlite_master` checks when already healthy,
+/// and serializes any actual DDL repair inside a `BEGIN IMMEDIATE` transaction so concurrent
+/// `Db::open` calls can never race on `duplicate column name`.
+fn ensure_required_schema_columns(conn: &mut Connection) -> Result<()> {
+    if !schema_needs_repair(conn)? {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    ensure_required_schema_columns_tx(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Lightweight read-only schema probe for `tau.sqlite` used by `tau doctor` and `tau selftest`
+/// so missing core tables or columns fail health checks immediately instead of passing as `ok/wal`.
+pub fn probe_tau_sqlite_schema(conn: &Connection) -> Result<()> {
+    const PROBES: &[(&str, &str)] = &[
+        (
+            "sessions",
+            "SELECT profile_name, chat_id, turn_count FROM sessions LIMIT 1",
+        ),
+        (
+            "hub_kv",
+            "SELECT key, value FROM hub_kv LIMIT 1",
+        ),
+        (
+            "outbound_deliveries",
+            "SELECT id, status, deliver_after FROM outbound_deliveries LIMIT 1",
+        ),
+        (
+            "background_jobs",
+            "SELECT job_id, thread_id, notify, parent_job_id, attempt, cohort_id, \
+             remote_peer, remote_job_id, vendor_session_id, tool_calls_count, \
+             auto_resume_attempts, resume_deadline, last_tool, card_id, prompt_full, model \
+             FROM background_jobs LIMIT 1",
+        ),
+        (
+            "standing_intents",
+            "SELECT id, profile_name, trigger_terms FROM standing_intents LIMIT 1",
+        ),
+        (
+            "schedules",
+            "SELECT id, profile_name, cron_expr FROM schedules LIMIT 1",
+        ),
+        (
+            "bug_signals",
+            "SELECT id, ts, kind, profile, backend, driver, fingerprint FROM bug_signals LIMIT 1",
+        ),
+        (
+            "self_heal_approvals",
+            "SELECT token, card_id, head_sha, status FROM self_heal_approvals LIMIT 1",
+        ),
+    ];
+
+    for (table, sql) in PROBES {
+        conn.query_row(sql, [], |_| Ok(()))
+            .optional()
+            .with_context(|| format!("schema probe failed on `{table}`"))?;
+    }
+    Ok(())
+}
+
 fn init_schema(conn: &mut Connection) -> Result<()> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
@@ -3586,6 +3829,22 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
             ",
         )?;
     }
+    if version < 13 {
+        // v0.7.0/v0.7.1 mistakenly added `background_jobs.model` inside `version < 9`, so
+        // databases upgraded from v0.6.8 (already at user_version = 10) skipped it.
+        // Serialize the v13 repair and version bump inside BEGIN IMMEDIATE so concurrent
+        // opens never race on duplicate column names.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx_version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if tx_version < 13 {
+            ensure_required_schema_columns_tx(&tx)?;
+            tx.pragma_update(None, "user_version", 13)?;
+        }
+        tx.commit()?;
+    }
+    // Always run the lightweight read-first self-healing check so any partially-migrated or
+    // manually-altered database repairs missing columns/tables cleanly with zero errors.
+    ensure_required_schema_columns(conn)?;
     Ok(())
 }
 
@@ -3862,5 +4121,414 @@ mod tests {
             .await
             .unwrap();
         assert!(taken_again.is_empty());
+    }
+
+    fn create_v0_6_8_schema_db(path: &Path) {
+        let conn = Connection::open(path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE telegram_offsets (
+                profile_name TEXT PRIMARY KEY,
+                next_update_id INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE sessions (
+                profile_name TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                active_backend_id TEXT NOT NULL,
+                workspace TEXT,
+                model_override TEXT,
+                effort_override TEXT,
+                approval_policy_override TEXT,
+                last_activity_at INTEGER NOT NULL,
+                turn_count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (profile_name, chat_id)
+            );
+            CREATE TABLE vendor_sessions (
+                profile_name TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                backend_id TEXT NOT NULL,
+                vendor_session_id TEXT NOT NULL,
+                cwd TEXT NOT NULL,
+                load_may_fail INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                last_used_at INTEGER NOT NULL,
+                PRIMARY KEY (profile_name, chat_id, backend_id)
+            );
+            CREATE TABLE pending_permissions (
+                token TEXT PRIMARY KEY,
+                bot_id TEXT NOT NULL,
+                profile_name TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                turn_id INTEGER NOT NULL,
+                process_epoch INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                vendor_request_id TEXT NOT NULL,
+                options_json TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                resolved_at INTEGER,
+                decision TEXT
+            );
+            CREATE TABLE permission_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                token TEXT NOT NULL,
+                profile_name TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                tool_name TEXT NOT NULL,
+                tool_kind TEXT NOT NULL,
+                raw_input_hash TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                decided_by TEXT NOT NULL,
+                decided_at INTEGER NOT NULL
+            );
+            CREATE TABLE backend_cooldowns (
+                backend_id TEXT PRIMARY KEY,
+                reason TEXT NOT NULL,
+                cooldown_until INTEGER NOT NULL
+            );
+            CREATE TABLE trigger_audit (
+                idempotency_key TEXT PRIMARY KEY,
+                profile_name TEXT NOT NULL,
+                source TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE deferred_notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                profile_name TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                deliver_after INTEGER NOT NULL,
+                delivered_at INTEGER
+            );
+            CREATE TABLE hub_kv (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE gate_states (
+                gate_name TEXT PRIMARY KEY,
+                last_value TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE turn_metrics (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts INTEGER NOT NULL,
+                profile TEXT NOT NULL,
+                backend TEXT NOT NULL,
+                origin TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                outcome TEXT NOT NULL,
+                cooldown_hit INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE review_counters (
+                profile_name TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                turns_since_memory INTEGER NOT NULL DEFAULT 0,
+                tools_since_skill INTEGER NOT NULL DEFAULT 0,
+                last_reviewed_turn_id INTEGER NOT NULL DEFAULT 0,
+                last_review_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (profile_name, chat_id)
+            );
+            CREATE TABLE self_review_ledger (
+                id TEXT PRIMARY KEY,
+                profile_name TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                trigger_kind TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                changed_files_json TEXT NOT NULL,
+                snapshot_dir TEXT,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE pending_rule_proposals (
+                token TEXT PRIMARY KEY,
+                profile_name TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                target_file TEXT NOT NULL,
+                proposal_path TEXT NOT NULL,
+                rationale TEXT NOT NULL,
+                diff_preview TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
+            CREATE TABLE outbound_deliveries (
+                id TEXT PRIMARY KEY,
+                profile_name TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                thread_id INTEGER,
+                reply_to INTEGER,
+                edit_message_id INTEGER,
+                kind TEXT NOT NULL,
+                text TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                max_attempts INTEGER NOT NULL DEFAULT 5,
+                deliver_after INTEGER NOT NULL,
+                next_retry_at INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                delivered_at INTEGER,
+                last_error TEXT
+            );
+            -- Exact v0.6.8 background_jobs schema (user_version = 10, NO `model` column!)
+            CREATE TABLE background_jobs (
+                job_id TEXT PRIMARY KEY,
+                profile_name TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                backend_id TEXT NOT NULL,
+                workspace TEXT NOT NULL,
+                prompt_preview TEXT NOT NULL,
+                status TEXT NOT NULL,
+                result_path TEXT,
+                result_preview TEXT,
+                delivered_to_chat INTEGER NOT NULL DEFAULT 0,
+                injected_to_context INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                started_at INTEGER,
+                finished_at INTEGER,
+                thread_id INTEGER,
+                notify INTEGER NOT NULL DEFAULT 1,
+                parent_job_id TEXT,
+                attempt INTEGER NOT NULL DEFAULT 1,
+                cohort_id TEXT,
+                remote_peer TEXT,
+                remote_job_id TEXT,
+                vendor_session_id TEXT,
+                tool_calls_count INTEGER NOT NULL DEFAULT 0,
+                auto_resume_attempts INTEGER NOT NULL DEFAULT 0,
+                resume_deadline INTEGER,
+                last_tool TEXT,
+                card_id TEXT,
+                prompt_full TEXT
+            );
+            CREATE TABLE standing_intents (
+                id TEXT PRIMARY KEY,
+                profile_name TEXT NOT NULL DEFAULT '*',
+                trigger_terms TEXT NOT NULL,
+                action_note TEXT NOT NULL,
+                max_fires INTEGER NOT NULL DEFAULT 3,
+                fire_count INTEGER NOT NULL DEFAULT 0,
+                cooldown_secs INTEGER NOT NULL DEFAULT 86400,
+                last_fired_at INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE schedules (
+                id TEXT PRIMARY KEY,
+                profile_name TEXT NOT NULL,
+                target TEXT NOT NULL DEFAULT 'isolated',
+                cron_expr TEXT NOT NULL,
+                timezone TEXT NOT NULL DEFAULT '',
+                prompt TEXT NOT NULL,
+                next_run_at INTEGER NOT NULL,
+                last_run_at INTEGER NOT NULL DEFAULT 0,
+                missed_count INTEGER NOT NULL DEFAULT 0,
+                quota_hold_until INTEGER NOT NULL DEFAULT 0,
+                consecutive_errors INTEGER NOT NULL DEFAULT 0,
+                last_error_sig TEXT,
+                incident_acked_until INTEGER NOT NULL DEFAULT 0,
+                session_bound INTEGER NOT NULL DEFAULT 0,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            INSERT INTO background_jobs (
+                job_id, profile_name, chat_id, backend_id, workspace, prompt_preview,
+                status, delivered_to_chat, injected_to_context, created_at
+            ) VALUES (
+                'job-legacy-068', 'default', 42, 'agy_default', '/tmp/ws', 'Legacy v0.6.8 job',
+                'completed', 1, 1, 1700000000
+            );
+            PRAGMA user_version = 10;
+            ",
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn v0_6_8_upgrade_migrates_model_and_self_heal_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("tau.sqlite");
+        create_v0_6_8_schema_db(&db_path);
+
+        // Before migration, read-only schema probe must catch the missing `model` column.
+        {
+            let ro = Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let err = probe_tau_sqlite_schema(&ro).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("model"),
+                "expected missing model error, got: {err:#}"
+            );
+        }
+
+        let db = Db::open(&db_path).unwrap();
+        let now = unix_now();
+
+        // Insert a new job with `model` set and list both legacy + new rows.
+        db.insert_background_job(BackgroundJobRow {
+            job_id: "job-upgraded-072".into(),
+            profile_name: "default".into(),
+            chat_id: 42,
+            backend_id: "agy_default".into(),
+            workspace: "/tmp/ws".into(),
+            prompt_preview: "Post-upgrade job".into(),
+            status: "queued".into(),
+            created_at: now,
+            model: Some("gemini-pro".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let jobs = db
+            .list_background_jobs(Some("default".into()), Some(42), 10)
+            .await
+            .unwrap();
+        assert_eq!(jobs.len(), 2);
+        let new_job = jobs.iter().find(|j| j.job_id == "job-upgraded-072").unwrap();
+        assert_eq!(new_job.model.as_deref(), Some("gemini-pro"));
+        let legacy_job = jobs.iter().find(|j| j.job_id == "job-legacy-068").unwrap();
+        assert_eq!(legacy_job.model, None);
+
+        // bug_signals works cleanly
+        let sig_id = db
+            .record_bug_signal(BugSignalRow {
+                id: 0,
+                ts: now,
+                kind: "selftest".into(),
+                profile: "default".into(),
+                backend: "agy_default".into(),
+                driver: "acp".into(),
+                perms_hash: "abcd1234".into(),
+                cli_version: "1.0.0".into(),
+                tau_version: "0.7.2".into(),
+                fingerprint: "fp-upgrade-test".into(),
+                evidence_ref: "selftest:default:agy_default".into(),
+                excerpt: "probe".into(),
+            })
+            .await
+            .unwrap();
+        assert!(sig_id > 0);
+        let sigs = db.query_bug_signals_since(now - 10).await.unwrap();
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(sigs[0].fingerprint, "fp-upgrade-test");
+
+        // self_heal_approvals works cleanly
+        db.insert_self_heal_approval(SelfHealApprovalRow {
+            token: "tok-upgrade-test".into(),
+            card_id: "card-12345678".into(),
+            profile_name: "default".into(),
+            chat_id: 42,
+            branch_name: "heal/test".into(),
+            worktree_path: "/tmp/wt".into(),
+            base_ref: "main".into(),
+            head_sha: "deadbeef".into(),
+            risk_tier: "low".into(),
+            risk_reasons_json: "[]".into(),
+            diff_stats: "1 file changed".into(),
+            test_names_json: "[\"test_a\"]".into(),
+            reviewer_verdict: "approve".into(),
+            status: "pending".into(),
+            merge_commit_sha: None,
+            created_at: now,
+            expires_at: now + 3600,
+            resolved_at: None,
+        })
+        .await
+        .unwrap();
+        let fetched = db
+            .get_self_heal_approval("tok-upgrade-test".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fetched.card_id, "card-12345678");
+
+        drop(db);
+
+        // After migration, user_version == 13 and read-only schema probe passes.
+        let ro = Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let uv: i64 = ro
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(uv, 13);
+        probe_tau_sqlite_schema(&ro).unwrap();
+    }
+
+    #[tokio::test]
+    async fn v0_7_1_broken_v12_and_manually_altered_dbs_migrate_cleanly() {
+        // Case A: Broken v0.7.1 DB already bumped to user_version=12 (with bug_signals &
+        // self_heal_approvals) OR even user_version=13, still missing `background_jobs.model`.
+        for stuck_version in [12i64, 13i64] {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("tau.sqlite");
+            create_v0_6_8_schema_db(&db_path);
+            {
+                let conn = Connection::open(&db_path).unwrap();
+                conn.pragma_update(None, "user_version", stuck_version)
+                    .unwrap();
+            }
+            let db = Db::open(&db_path).unwrap();
+            db.insert_background_job(BackgroundJobRow {
+                job_id: format!("job-healed-{stuck_version}"),
+                profile_name: "default".into(),
+                chat_id: 7,
+                backend_id: "agy_default".into(),
+                workspace: "/tmp/ws".into(),
+                prompt_preview: "Self-healed".into(),
+                status: "queued".into(),
+                created_at: unix_now(),
+                model: Some("opus".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let listed = db.list_background_jobs(None, None, 10).await.unwrap();
+            assert!(listed
+                .iter()
+                .any(|j| j.job_id == format!("job-healed-{stuck_version}")
+                    && j.model.as_deref() == Some("opus")));
+            drop(db);
+            let ro = Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            probe_tau_sqlite_schema(&ro).unwrap();
+        }
+
+        // Case B: v0.7.1 DB at user_version=12 where operator ALREADY manually ran
+        // `ALTER TABLE background_jobs ADD COLUMN model TEXT;` -> must migrate cleanly with zero errors!
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("tau.sqlite");
+        create_v0_6_8_schema_db(&db_path);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute("ALTER TABLE background_jobs ADD COLUMN model TEXT", [])
+                .unwrap();
+            conn.pragma_update(None, "user_version", 12).unwrap();
+        }
+        let db = Db::open(&db_path).unwrap();
+        let listed = db.list_background_jobs(None, None, 10).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        drop(db);
+        let ro = Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let uv: i64 = ro
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(uv, 13);
+        probe_tau_sqlite_schema(&ro).unwrap();
     }
 }

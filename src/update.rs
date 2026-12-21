@@ -2644,6 +2644,238 @@ pub fn migrate_legacy_profile_keys(config_path: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Options for `tau update --rollback` / programmatic binary rollback from `.tau.prev`.
+#[derive(Debug, Clone)]
+pub struct RollbackOptions {
+    pub config_path: PathBuf,
+    pub install_path: Option<PathBuf>,
+    pub no_restart: bool,
+    pub detach_restart: bool,
+    pub no_auto_detach: bool,
+    pub service: Option<String>,
+}
+
+/// Result of restoring `.tau.prev` onto the installed `tau` binary path.
+#[derive(Debug, Clone)]
+pub struct RollbackOutcome {
+    pub current_version: String,
+    pub restored_version: String,
+    pub install_path: PathBuf,
+    pub backup_path: PathBuf,
+    pub restored_sha256: Option<String>,
+    pub service_action: Option<String>,
+}
+
+/// Result of validating and atomically restoring `.tau.prev` onto `install_path` (before restart).
+#[derive(Debug, Clone)]
+pub struct RestoredPrevBinary {
+    pub install_path: PathBuf,
+    pub backup_path: PathBuf,
+    pub restored_version: String,
+    pub restored_sha256: Option<String>,
+}
+
+/// Probe a candidate `tau` binary's `--version` output (fail-closed: must be a regular non-symlink
+/// file whose `--version` exits 0 and starts with `tau `).
+pub async fn probe_binary_version(path: &Path) -> Result<String> {
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("previous binary backup not found at {}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!(
+            "refusing to restore symlinked backup at {}",
+            path.display()
+        );
+    }
+    if !meta.is_file() {
+        bail!("backup path is not a regular file: {}", path.display());
+    }
+    let out = run_staged_command_output(path, &[std::ffi::OsStr::new("--version")])
+        .await
+        .map_err(|e| map_staged_exec_error(path, "--version", e))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "backup binary {} --version failed (status {}): {}",
+            path.display(),
+            out.status,
+            stderr.trim()
+        );
+    }
+    let version_line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !version_line.starts_with("tau ") {
+        bail!(
+            "backup binary {} --version returned unexpected output (expected 'tau ...', got '{version_line}')",
+            path.display()
+        );
+    }
+    Ok(version_line)
+}
+
+/// Validate `.tau.prev` alongside `install_path` (reject symlinks, verify `--version`), acquire
+/// the cross-process install-dir lock, and atomically restore `.tau.prev` onto `install_path`.
+///
+/// Acquires the lock FIRST, copies `.tau.prev` into a staging temp file, probes `--version` on
+/// that staged copy (eliminating TOCTOU races), and atomically renames it onto `install_path`.
+/// Performs ZERO SQLite queries and ZERO network requests so emergency rollback works even when
+/// `tau.sqlite` or `background_jobs` is degraded.
+pub async fn restore_from_prev_binary(install_path: &Path) -> Result<RestoredPrevBinary> {
+    let install_dir = install_path
+        .parent()
+        .context("install_path has no parent directory")?;
+    let backup_path = install_dir.join(".tau.prev");
+
+    let _lock = match ProcessUpdateLock::try_acquire(install_dir)? {
+        Some(lock) => lock,
+        None => {
+            bail!(
+                "another tau update or rollback is already in progress (lock held on {})",
+                install_dir.join(UPDATE_LOCK_FILENAME).display()
+            );
+        }
+    };
+
+    // Validate symlink_metadata under lock before copying.
+    let meta = fs::symlink_metadata(&backup_path)
+        .with_context(|| format!("previous binary backup not found at {}", backup_path.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!(
+            "refusing to restore symlinked backup at {}",
+            backup_path.display()
+        );
+    }
+    if !meta.is_file() {
+        bail!(
+            "backup path is not a regular file: {}",
+            backup_path.display()
+        );
+    }
+
+    // Copy to a same-directory temp file, verify `--version` on the exact staged bytes, then
+    // atomically rename into place so `.tau.prev` cannot change between probe and swap.
+    let tmp_restore = install_dir.join(format!(".tau.rollback.{}.tmp", std::process::id()));
+    let mut guard = StagingGuard::new(tmp_restore.clone());
+    copy_executable_synced(&backup_path, &tmp_restore)?;
+
+    let restored_version = probe_binary_version(&tmp_restore).await?;
+    let restored_sha256 = sha256_file(&tmp_restore).ok();
+
+    fs::rename(&tmp_restore, install_path).with_context(|| {
+        format!(
+            "failed to atomically restore {} over {}",
+            backup_path.display(),
+            install_path.display()
+        )
+    })?;
+    guard.disarm();
+
+    Ok(RestoredPrevBinary {
+        install_path: install_path.to_path_buf(),
+        backup_path,
+        restored_version,
+        restored_sha256,
+    })
+}
+
+/// Execute `tau update --rollback` using the real OS service manager (auto-detaching restart
+/// when invoked from inside the running tau service). Performs zero SQLite queries.
+pub async fn run_rollback(opts: &RollbackOptions) -> Result<RollbackOutcome> {
+    let partial = load_partial_config(&opts.config_path);
+    let svc_name = partial
+        .hub
+        .as_ref()
+        .and_then(|h| h.service_name.as_deref());
+    let service = OsServiceManager::resolve(opts.service.as_deref(), svc_name);
+
+    let mut effective = opts.clone();
+    if !effective.no_restart
+        && !effective.detach_restart
+        && !effective.no_auto_detach
+        && running_inside_service(&service).await
+    {
+        info!(
+            service = %service.describe(),
+            "auto-detaching rollback restart: invoked from inside service"
+        );
+        eprintln!(
+            "note: detected invocation from inside {}; using detached restart (pass --no-auto-detach to force a synchronous restart)",
+            service.describe()
+        );
+        effective.detach_restart = true;
+    }
+
+    run_rollback_with_service(&effective, env!("CARGO_PKG_VERSION"), &service).await
+}
+
+/// Core rollback runner with injectable `ServiceManager` for hermetic testing.
+/// Performs zero SQLite / `background_jobs` queries.
+pub async fn run_rollback_with_service(
+    opts: &RollbackOptions,
+    current_version: &str,
+    service: &dyn ServiceManager,
+) -> Result<RollbackOutcome> {
+    let install_path = match opts.install_path {
+        Some(ref p) => expand_tilde(p)?,
+        None => std::env::current_exe().context("failed to resolve current executable path")?,
+    };
+    let restored = restore_from_prev_binary(&install_path).await?;
+
+    let service_action = if opts.no_restart {
+        Some("skipped (--no-restart)".to_string())
+    } else {
+        let active = service.is_active().await.with_context(|| {
+            format!(
+                "restored {} at {} from {}, but querying service {} failed",
+                restored.restored_version,
+                restored.install_path.display(),
+                restored.backup_path.display(),
+                service.describe()
+            )
+        })?;
+        if active {
+            if opts.detach_restart {
+                service.restart(true).await.with_context(|| {
+                    format!(
+                        "restored {} at {} from {}, but scheduling detached restart for {} failed",
+                        restored.restored_version,
+                        restored.install_path.display(),
+                        restored.backup_path.display(),
+                        service.describe()
+                    )
+                })?;
+                Some(format!(
+                    "scheduled detached restart for {} (2s delay)",
+                    service.describe()
+                ))
+            } else {
+                service.restart(false).await.with_context(|| {
+                    format!(
+                        "restored {} at {} from {}, but restarting {} failed",
+                        restored.restored_version,
+                        restored.install_path.display(),
+                        restored.backup_path.display(),
+                        service.describe()
+                    )
+                })?;
+                Some(format!("restarted {}", service.describe()))
+            }
+        } else {
+            Some(format!(
+                "service {} not active; skipped restart",
+                service.describe()
+            ))
+        }
+    };
+
+    Ok(RollbackOutcome {
+        current_version: current_version.to_string(),
+        restored_version: restored.restored_version,
+        install_path: restored.install_path,
+        backup_path: restored.backup_path,
+        restored_sha256: restored.restored_sha256,
+        service_action,
+    })
+}
+
 /// Run `tau update` using the real OS service manager and production GitHub API base URL.
 pub async fn run_update(opts: &UpdateOptions) -> Result<UpdateOutcome> {
     let partial = load_partial_config(&opts.config_path);
@@ -5097,5 +5329,89 @@ solveit_backend = \"claude_pro\"
         assert!(!is_downgrade_version("0.6.6", "tau 0.6.7"));
         assert!(!is_downgrade_version("0.6.6", "tau 0.6.6"));
         assert!(!is_downgrade_version("0.6.6", "tau unknown"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restore_from_prev_binary_and_rollback_service_work_hermetically() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct FakeSvc {
+            active: bool,
+            restarts: std::sync::Mutex<Vec<bool>>,
+        }
+        #[async_trait]
+        impl ServiceManager for FakeSvc {
+            fn describe(&self) -> String {
+                "fake:tau".to_string()
+            }
+            async fn is_active(&self) -> Result<bool> {
+                Ok(self.active)
+            }
+            async fn restart(&self, detach: bool) -> Result<()> {
+                self.restarts.lock().unwrap().push(detach);
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let install_path = tmp.path().join("tau");
+        let prev_path = tmp.path().join(".tau.prev");
+
+        let write_exec = |p: &Path, body: &str| {
+            fs::write(p, body).unwrap();
+            fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        write_exec(&install_path, "#!/bin/sh\necho 'tau 0.7.2'\n");
+
+        // 1. Missing .tau.prev -> error, live binary untouched.
+        let err = restore_from_prev_binary(&install_path).await.unwrap_err();
+        assert!(format!("{err:#}").contains("not found"), "{err:#}");
+        assert!(fs::read_to_string(&install_path).unwrap().contains("0.7.2"));
+
+        // 2. Broken / non-tau .tau.prev -> rejected before touching live binary.
+        write_exec(&prev_path, "#!/bin/sh\necho 'not-tau 1.0'\n");
+        let err = restore_from_prev_binary(&install_path).await.unwrap_err();
+        assert!(format!("{err:#}").contains("unexpected output"), "{err:#}");
+        assert!(fs::read_to_string(&install_path).unwrap().contains("0.7.2"));
+
+        // 3. Symlink .tau.prev -> rejected before touching live binary.
+        let outside = tmp.path().join("outside-bin");
+        write_exec(&outside, "#!/bin/sh\necho 'tau 0.6.8'\n");
+        fs::remove_file(&prev_path).unwrap();
+        std::os::unix::fs::symlink(&outside, &prev_path).unwrap();
+        let err = restore_from_prev_binary(&install_path).await.unwrap_err();
+        assert!(format!("{err:#}").contains("symlinked"), "{err:#}");
+        assert!(fs::read_to_string(&install_path).unwrap().contains("0.7.2"));
+
+        // 4. Valid regular .tau.prev -> probes version, restores atomically, schedules detached restart.
+        fs::remove_file(&prev_path).unwrap();
+        write_exec(&prev_path, "#!/bin/sh\necho 'tau 0.6.8'\n");
+
+        let svc = FakeSvc {
+            active: true,
+            restarts: std::sync::Mutex::new(Vec::new()),
+        };
+        let opts = RollbackOptions {
+            config_path: tmp.path().join("missing-config.toml"),
+            install_path: Some(install_path.clone()),
+            no_restart: false,
+            detach_restart: true,
+            no_auto_detach: true,
+            service: None,
+        };
+        let outcome = run_rollback_with_service(&opts, "0.7.2", &svc)
+            .await
+            .unwrap();
+        assert_eq!(outcome.restored_version, "tau 0.6.8");
+        assert!(outcome.restored_sha256.is_some());
+        assert_eq!(*svc.restarts.lock().unwrap(), vec![true]);
+        assert!(
+            fs::read_to_string(&install_path)
+                .unwrap()
+                .contains("0.6.8"),
+            "live binary must now contain restored .tau.prev"
+        );
     }
 }

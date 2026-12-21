@@ -1953,6 +1953,64 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
         }
         tx.commit()?;
     }
+    // Idempotent read-first self-healing check for any missing `tasks` columns on upgraded DBs.
+    // Only enters a BEGIN IMMEDIATE write transaction if a column is actually missing, preventing
+    // concurrent `BoardStore::open` races on `duplicate column name`.
+    const BOARD_REQUIRED_COLS: &[(&str, &str)] = &[
+        ("verify_cmd", "ALTER TABLE tasks ADD COLUMN verify_cmd TEXT"),
+        ("approved_at", "ALTER TABLE tasks ADD COLUMN approved_at INTEGER"),
+        ("approved_by", "ALTER TABLE tasks ADD COLUMN approved_by TEXT"),
+        (
+            "created_by_actor",
+            "ALTER TABLE tasks ADD COLUMN created_by_actor TEXT",
+        ),
+    ];
+    let existing_cols: HashSet<String> = conn
+        .prepare("PRAGMA table_info(tasks)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .collect();
+    if BOARD_REQUIRED_COLS
+        .iter()
+        .any(|(col, _)| !existing_cols.contains(*col))
+    {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx_cols: HashSet<String> = tx
+            .prepare("PRAGMA table_info(tasks)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .collect();
+        for (col, ddl) in BOARD_REQUIRED_COLS {
+            if !tx_cols.contains(*col) {
+                tx.execute(ddl, [])?;
+            }
+        }
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+/// Lightweight read-only schema probe for `board.sqlite` used by `tau doctor` and `tau selftest`.
+pub fn probe_board_sqlite_schema(conn: &Connection) -> Result<()> {
+    const PROBES: &[(&str, &str)] = &[
+        (
+            "tasks",
+            "SELECT id, title, status, verify_cmd, approved_at, approved_by, created_by_actor FROM tasks LIMIT 1",
+        ),
+        (
+            "task_subscriptions",
+            "SELECT id, task_id, profile_name FROM task_subscriptions LIMIT 1",
+        ),
+        (
+            "board_meta",
+            "SELECT key, value FROM board_meta LIMIT 1",
+        ),
+    ];
+    for (table, sql) in PROBES {
+        conn.query_row(sql, [], |_| Ok(()))
+            .optional()
+            .with_context(|| format!("board schema probe failed on `{table}`"))?;
+    }
     Ok(())
 }
 
@@ -3408,5 +3466,119 @@ mod tests {
             .unwrap();
         }
         assert!(!store.verify_claim_lease(&card.id, "worker-a").unwrap());
+    }
+
+    #[test]
+    fn v0_6_8_board_upgrade_migrates_created_by_actor_and_passes_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("board.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE tasks (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    notes TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'todo',
+                    assignee TEXT NOT NULL DEFAULT '',
+                    priority TEXT NOT NULL DEFAULT 'normal',
+                    origin TEXT,
+                    idempotency_key TEXT UNIQUE,
+                    scheduled_at INTEGER,
+                    deadline_at INTEGER,
+                    claim_worker TEXT,
+                    claim_expires_at INTEGER,
+                    block_kind TEXT,
+                    block_recurrences INTEGER NOT NULL DEFAULT 0,
+                    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                    max_retries INTEGER NOT NULL DEFAULT 2,
+                    created_by_card_id TEXT,
+                    summary TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    completed_at INTEGER,
+                    verify_cmd TEXT,
+                    approved_at INTEGER,
+                    approved_by TEXT
+                );
+                CREATE TABLE task_labels (
+                    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                    label TEXT NOT NULL,
+                    PRIMARY KEY (task_id, label)
+                );
+                CREATE TABLE task_comments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                    author TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE task_links (
+                    parent_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                    child_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                    PRIMARY KEY (parent_id, child_id)
+                );
+                CREATE TABLE task_proofs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE task_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                    event_type TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE task_subscriptions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                    profile_name TEXT NOT NULL,
+                    chat_id INTEGER NOT NULL,
+                    thread_id INTEGER,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE board_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                PRAGMA user_version = 3;
+                ",
+            )
+            .unwrap();
+        }
+
+        // Before migration, probe catches missing `created_by_actor`.
+        {
+            let ro = rusqlite::Connection::open_with_flags(
+                &db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            assert!(probe_board_sqlite_schema(&ro).is_err());
+        }
+
+        let store = BoardStore::open(&db_path).unwrap();
+        let card = store
+            .create(CreateTaskInput {
+                title: "Post-upgrade board card".into(),
+                actor: Some("owner".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(card.created_by.as_deref(), Some("owner"));
+        drop(store);
+
+        let ro = rusqlite::Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        probe_board_sqlite_schema(&ro).unwrap();
     }
 }
