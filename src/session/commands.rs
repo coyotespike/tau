@@ -9,6 +9,10 @@ use tracing::{error, warn};
 
 use crate::agy_perms::resolve_managed_plan;
 use crate::approval::{decode_callback_data, escape_html, record_audit};
+use crate::approvals::{
+    decode_action_approval_cb, execute_claimed_approval, render_action_approval_cancelled_html,
+    render_action_approval_running_html,
+};
 use crate::backend::{PermissionDecision, PromptInput, RequestId};
 use crate::board::{format_board_telegram, BoardStore};
 use crate::chat_update::{
@@ -35,8 +39,8 @@ use crate::self_review::{
     list_workspace_skills,
 };
 use crate::telegram::{
-    is_authorized_callback_with_groups, normalize_thread_id, InlineButton, TgCallbackQuery,
-    TELEGRAM_MAX_CALLBACK_DATA_BYTES,
+    is_authorized_callback, is_authorized_callback_with_groups, normalize_thread_id, InlineButton,
+    TgCallbackQuery, TELEGRAM_MAX_CALLBACK_DATA_BYTES,
 };
 
 use super::*;
@@ -3827,6 +3831,128 @@ impl ProfileRunner {
         if let Some(action) = decode_job_callback_data(data) {
             self.handle_job_callback_query(tg, &cb.id, chat_id, msg.message_id, action)
                 .await;
+            return;
+        }
+
+        if let Some((token, action)) = decode_action_approval_cb(data) {
+            if !is_authorized_callback(&cb, &self.config.allowed_users) || chat_id <= 0 {
+                warn!(
+                    from_id = cb.from.id,
+                    chat_id,
+                    "rejecting non-owner or non-private action approval callback"
+                );
+                tg.answer_callback_query(&cb.id, Some("Owner-only private action"))
+                    .await;
+                return;
+            }
+            let now = unix_now();
+            if action == "cancel" {
+                tg.answer_callback_query(&cb.id, Some("Cancelling…")).await;
+                match self
+                    .db
+                    .cancel_action_approval_by_token(
+                        token.to_string(),
+                        chat_id,
+                        cb.from.id,
+                        now,
+                    )
+                    .await
+                {
+                    Ok(Some(row)) => {
+                        let html = render_action_approval_cancelled_html(
+                            &row.title,
+                            "Cancelled by owner.",
+                        );
+                        let _ = tg.edit_raw_html(chat_id, msg.message_id, &html, true).await;
+                    }
+                    Ok(None) => {
+                        let _ = tg
+                            .edit_message(
+                                chat_id,
+                                msg.message_id,
+                                "⏱ Action approval already handled or expired.",
+                                false,
+                                true,
+                            )
+                            .await;
+                    }
+                    Err(err) => {
+                        warn!(token, error = %err, "failed cancelling action approval");
+                        let _ = tg
+                            .edit_message(
+                                chat_id,
+                                msg.message_id,
+                                &format!("⚠️ Failed cancelling action approval: {err}"),
+                                false,
+                                true,
+                            )
+                            .await;
+                    }
+                }
+                return;
+            }
+
+            tg.answer_callback_query(&cb.id, Some("Running…")).await;
+            let claimed = match self
+                .db
+                .try_claim_action_approval(
+                    token.to_string(),
+                    chat_id,
+                    cb.from.id,
+                    action.to_string(),
+                    now,
+                )
+                .await
+            {
+                Ok(Some(mut row)) => {
+                    if row.message_id.is_none() {
+                        row.message_id = Some(msg.message_id);
+                    }
+                    row
+                }
+                Ok(None) => {
+                    let _ = tg
+                        .edit_message(
+                            chat_id,
+                            msg.message_id,
+                            "⏱ Action approval already handled, invalid, or expired.",
+                            false,
+                            true,
+                        )
+                        .await;
+                    return;
+                }
+                Err(err) => {
+                    warn!(token, error = %err, "failed claiming action approval CAS");
+                    let _ = tg
+                        .edit_message(
+                            chat_id,
+                            msg.message_id,
+                            &format!("⚠️ Failed claiming action approval: {err}"),
+                            false,
+                            true,
+                        )
+                        .await;
+                    return;
+                }
+            };
+
+            let running_html = render_action_approval_running_html(&claimed.title, action);
+            let _ = tg
+                .edit_raw_html(chat_id, msg.message_id, &running_html, true)
+                .await;
+
+            let cfg_clone = Arc::clone(&self.config);
+            let db_clone = self.db.clone();
+            let tg_clone = Arc::clone(tg);
+            tokio::spawn(async move {
+                if let Err(err) =
+                    execute_claimed_approval(&cfg_clone, &db_clone, Some(tg_clone.as_ref()), claimed)
+                        .await
+                {
+                    warn!(error = %err, "background action approval execution returned error");
+                }
+            });
             return;
         }
 

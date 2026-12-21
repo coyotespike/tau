@@ -24,7 +24,7 @@ use crate::config::{
 /// single read-only second-opinion turn run by the hub, not a worker).
 /// Also used as the single source of truth for `TAU_SEED_SUBCOMMANDS` and the generated managed
 /// workspace doc block so the three can never drift apart.
-pub const ORCHESTRATOR_TAU_SUBCOMMANDS: [&str; 24] = [
+pub const ORCHESTRATOR_TAU_SUBCOMMANDS: [&str; 25] = [
     "delegate",
     "job",
     "status",
@@ -49,6 +49,7 @@ pub const ORCHESTRATOR_TAU_SUBCOMMANDS: [&str; 24] = [
     "schedule",
     "consult",
     "models",
+    "approval",
 ];
 
 const TAU_SEED_SUBCOMMANDS: &[&str] = &ORCHESTRATOR_TAU_SUBCOMMANDS;

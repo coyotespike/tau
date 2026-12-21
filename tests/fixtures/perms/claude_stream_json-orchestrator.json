@@ -94,7 +94,9 @@
       "Bash(tau consult)",
       "Bash(tau consult *)",
       "Bash(tau models)",
-      "Bash(tau models *)"
+      "Bash(tau models *)",
+      "Bash(tau approval)",
+      "Bash(tau approval *)"
     ],
     "deny": [
       "Bash(tau board approve*)",

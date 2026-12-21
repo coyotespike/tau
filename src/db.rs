@@ -283,6 +283,28 @@ pub struct SelfHealApprovalRow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActionApprovalRow {
+    pub approval_id: String,
+    pub token: String,
+    pub profile_name: String,
+    pub chat_id: i64,
+    pub handler_name: String,
+    pub title: String,
+    pub summary: String,
+    pub payload_json: String,
+    pub payload_sha256: String,
+    pub buttons_json: String,
+    pub status: String, // pending | executing | executed | failed | cancelled
+    pub selected_mode: Option<String>,
+    pub approved_by_user_id: Option<i64>,
+    pub approved_at: Option<i64>,
+    pub expires_at: i64,
+    pub created_at: i64,
+    pub result_summary: Option<String>,
+    pub message_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StandingIntentRow {
     pub id: String,
     pub profile_name: String,
@@ -2586,6 +2608,337 @@ impl Db {
         .await
     }
 
+    // ── Generic 1-Tap Action Approvals (`action_approvals`) ────────────────────
+
+    pub async fn insert_action_approval(&self, row: ActionApprovalRow) -> Result<()> {
+        self.exec(move |conn| {
+            conn.execute(
+                "INSERT INTO action_approvals (
+                    approval_id, token, profile_name, chat_id, handler_name, title, summary,
+                    payload_json, payload_sha256, buttons_json, status, selected_mode,
+                    approved_by_user_id, approved_at, expires_at, created_at, result_summary,
+                    message_id
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                    ?8, ?9, ?10, ?11, ?12,
+                    ?13, ?14, ?15, ?16, ?17,
+                    ?18
+                 )",
+                params![
+                    row.approval_id,
+                    row.token,
+                    row.profile_name,
+                    row.chat_id,
+                    row.handler_name,
+                    row.title,
+                    row.summary,
+                    row.payload_json,
+                    row.payload_sha256,
+                    row.buttons_json,
+                    row.status,
+                    row.selected_mode,
+                    row.approved_by_user_id,
+                    row.approved_at,
+                    row.expires_at,
+                    row.created_at,
+                    row.result_summary,
+                    row.message_id,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn set_action_approval_message_id(
+        &self,
+        approval_id: String,
+        message_id: i64,
+    ) -> Result<()> {
+        self.exec(move |conn| {
+            conn.execute(
+                "UPDATE action_approvals SET message_id = ?1 WHERE approval_id = ?2",
+                params![message_id, approval_id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_action_approval(
+        &self,
+        approval_id: String,
+    ) -> Result<Option<ActionApprovalRow>> {
+        self.exec(move |conn| {
+            conn.query_row(
+                "SELECT approval_id, token, profile_name, chat_id, handler_name, title, summary,
+                        payload_json, payload_sha256, buttons_json, status, selected_mode,
+                        approved_by_user_id, approved_at, expires_at, created_at, result_summary,
+                        message_id
+                 FROM action_approvals
+                 WHERE approval_id = ?1",
+                params![approval_id],
+                map_action_approval_row,
+            )
+            .optional()
+            .map_err(anyhow::Error::from)
+        })
+        .await
+    }
+
+    pub async fn get_action_approval_by_token(
+        &self,
+        token: String,
+    ) -> Result<Option<ActionApprovalRow>> {
+        self.exec(move |conn| {
+            conn.query_row(
+                "SELECT approval_id, token, profile_name, chat_id, handler_name, title, summary,
+                        payload_json, payload_sha256, buttons_json, status, selected_mode,
+                        approved_by_user_id, approved_at, expires_at, created_at, result_summary,
+                        message_id
+                 FROM action_approvals
+                 WHERE token = ?1",
+                params![token],
+                map_action_approval_row,
+            )
+            .optional()
+            .map_err(anyhow::Error::from)
+        })
+        .await
+    }
+
+    pub async fn list_action_approvals(
+        &self,
+        profile_name: Option<String>,
+        status: Option<String>,
+        limit: usize,
+    ) -> Result<Vec<ActionApprovalRow>> {
+        let lim = limit.clamp(1, 200) as i64;
+        self.exec(move |conn| {
+            let mut rows = Vec::new();
+            match (profile_name, status) {
+                (Some(p), Some(s)) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT approval_id, token, profile_name, chat_id, handler_name, title, summary,
+                                payload_json, payload_sha256, buttons_json, status, selected_mode,
+                                approved_by_user_id, approved_at, expires_at, created_at, result_summary,
+                                message_id
+                         FROM action_approvals
+                         WHERE profile_name = ?1 AND status = ?2
+                         ORDER BY created_at DESC
+                         LIMIT ?3",
+                    )?;
+                    for item in stmt.query_map(params![p, s, lim], map_action_approval_row)? {
+                        rows.push(item?);
+                    }
+                }
+                (Some(p), None) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT approval_id, token, profile_name, chat_id, handler_name, title, summary,
+                                payload_json, payload_sha256, buttons_json, status, selected_mode,
+                                approved_by_user_id, approved_at, expires_at, created_at, result_summary,
+                                message_id
+                         FROM action_approvals
+                         WHERE profile_name = ?1
+                         ORDER BY created_at DESC
+                         LIMIT ?2",
+                    )?;
+                    for item in stmt.query_map(params![p, lim], map_action_approval_row)? {
+                        rows.push(item?);
+                    }
+                }
+                (None, Some(s)) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT approval_id, token, profile_name, chat_id, handler_name, title, summary,
+                                payload_json, payload_sha256, buttons_json, status, selected_mode,
+                                approved_by_user_id, approved_at, expires_at, created_at, result_summary,
+                                message_id
+                         FROM action_approvals
+                         WHERE status = ?1
+                         ORDER BY created_at DESC
+                         LIMIT ?2",
+                    )?;
+                    for item in stmt.query_map(params![s, lim], map_action_approval_row)? {
+                        rows.push(item?);
+                    }
+                }
+                (None, None) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT approval_id, token, profile_name, chat_id, handler_name, title, summary,
+                                payload_json, payload_sha256, buttons_json, status, selected_mode,
+                                approved_by_user_id, approved_at, expires_at, created_at, result_summary,
+                                message_id
+                         FROM action_approvals
+                         ORDER BY created_at DESC
+                         LIMIT ?1",
+                    )?;
+                    for item in stmt.query_map(params![lim], map_action_approval_row)? {
+                        rows.push(item?);
+                    }
+                }
+            }
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// Atomic `BEGIN IMMEDIATE` CAS transitioning `pending -> executing` ONLY when:
+    /// - `token` and `chat_id` match
+    /// - `status == 'pending'`
+    /// - `expires_at > now_ts`
+    /// - `mode` exists among the card's declared buttons in `buttons_json`
+    pub async fn try_claim_action_approval(
+        &self,
+        token: String,
+        chat_id: i64,
+        user_id: i64,
+        mode: String,
+        now_ts: i64,
+    ) -> Result<Option<ActionApprovalRow>> {
+        self.exec(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let existing = tx
+                .query_row(
+                    "SELECT buttons_json
+                     FROM action_approvals
+                     WHERE token = ?1 AND chat_id = ?2 AND status = 'pending' AND expires_at > ?3",
+                    params![token, chat_id, now_ts],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
+            let Some(buttons_json) = existing else {
+                tx.rollback()?;
+                return Ok(None);
+            };
+            let buttons: Vec<crate::approvals::ActionApprovalButton> =
+                serde_json::from_str(&buttons_json).unwrap_or_default();
+            if !buttons.iter().any(|b| b.mode == mode) {
+                tx.rollback()?;
+                return Ok(None);
+            }
+            let changed = tx.execute(
+                "UPDATE action_approvals
+                 SET status = 'executing',
+                     selected_mode = ?1,
+                     approved_by_user_id = ?2,
+                     approved_at = ?3
+                 WHERE token = ?4 AND chat_id = ?5 AND status = 'pending' AND expires_at > ?3",
+                params![mode, user_id, now_ts, token, chat_id],
+            )?;
+            if changed != 1 {
+                tx.rollback()?;
+                return Ok(None);
+            }
+            let row = tx.query_row(
+                "SELECT approval_id, token, profile_name, chat_id, handler_name, title, summary,
+                        payload_json, payload_sha256, buttons_json, status, selected_mode,
+                        approved_by_user_id, approved_at, expires_at, created_at, result_summary,
+                        message_id
+                 FROM action_approvals
+                 WHERE token = ?1",
+                params![token],
+                map_action_approval_row,
+            )?;
+            tx.commit()?;
+            Ok(Some(row))
+        })
+        .await
+    }
+
+    /// Atomic `BEGIN IMMEDIATE` cancellation from an owner Telegram `cancel` callback button.
+    pub async fn cancel_action_approval_by_token(
+        &self,
+        token: String,
+        chat_id: i64,
+        user_id: i64,
+        now_ts: i64,
+    ) -> Result<Option<ActionApprovalRow>> {
+        self.exec(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let changed = tx.execute(
+                "UPDATE action_approvals
+                 SET status = 'cancelled',
+                     selected_mode = 'cancel',
+                     approved_by_user_id = ?1,
+                     approved_at = ?2,
+                     result_summary = 'Cancelled by owner'
+                 WHERE token = ?3 AND chat_id = ?4 AND status = 'pending' AND expires_at > ?2",
+                params![user_id, now_ts, token, chat_id],
+            )?;
+            if changed != 1 {
+                tx.rollback()?;
+                return Ok(None);
+            }
+            let row = tx.query_row(
+                "SELECT approval_id, token, profile_name, chat_id, handler_name, title, summary,
+                        payload_json, payload_sha256, buttons_json, status, selected_mode,
+                        approved_by_user_id, approved_at, expires_at, created_at, result_summary,
+                        message_id
+                 FROM action_approvals
+                 WHERE token = ?1",
+                params![token],
+                map_action_approval_row,
+            )?;
+            tx.commit()?;
+            Ok(Some(row))
+        })
+        .await
+    }
+
+    /// Atomic `BEGIN IMMEDIATE` cancellation by `approval_id` (used by HTTP/CLI `cancel`).
+    pub async fn cancel_action_approval(
+        &self,
+        approval_id: String,
+        reason: String,
+    ) -> Result<Option<ActionApprovalRow>> {
+        self.exec(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let changed = tx.execute(
+                "UPDATE action_approvals
+                 SET status = 'cancelled',
+                     result_summary = ?1
+                 WHERE approval_id = ?2 AND status = 'pending'",
+                params![reason, approval_id],
+            )?;
+            if changed != 1 {
+                tx.rollback()?;
+                return Ok(None);
+            }
+            let row = tx.query_row(
+                "SELECT approval_id, token, profile_name, chat_id, handler_name, title, summary,
+                        payload_json, payload_sha256, buttons_json, status, selected_mode,
+                        approved_by_user_id, approved_at, expires_at, created_at, result_summary,
+                        message_id
+                 FROM action_approvals
+                 WHERE approval_id = ?1",
+                params![approval_id],
+                map_action_approval_row,
+            )?;
+            tx.commit()?;
+            Ok(Some(row))
+        })
+        .await
+    }
+
+    /// Mark an `executing` (or `pending` on delivery failure) action approval as `executed` or `failed`.
+    pub async fn complete_action_approval(
+        &self,
+        approval_id: String,
+        status: String,
+        result_summary: String,
+    ) -> Result<bool> {
+        self.exec(move |conn| {
+            let changed = conn.execute(
+                "UPDATE action_approvals
+                 SET status = ?1, result_summary = ?2
+                 WHERE approval_id = ?3 AND status IN ('executing', 'pending')",
+                params![status, result_summary, approval_id],
+            )?;
+            Ok(changed == 1)
+        })
+        .await
+    }
+
     pub async fn mark_self_heal_approval_reverted(&self, card_id: String) -> Result<bool> {
         let now = unix_now();
         self.exec(move |conn| {
@@ -3232,6 +3585,39 @@ fn ensure_required_schema_columns_tx(tx: &rusqlite::Transaction<'_>) -> Result<(
         )?;
     }
 
+    if !table_exists(tx, "action_approvals")? {
+        tx.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS action_approvals (
+                approval_id TEXT PRIMARY KEY,
+                token TEXT NOT NULL UNIQUE,
+                profile_name TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                handler_name TEXT NOT NULL,
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                payload_sha256 TEXT NOT NULL,
+                buttons_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                selected_mode TEXT,
+                approved_by_user_id INTEGER,
+                approved_at INTEGER,
+                expires_at INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                result_summary TEXT,
+                message_id INTEGER
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_action_approvals_profile_status_created
+                ON action_approvals (profile_name, status, created_at DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_action_approvals_status_expires
+                ON action_approvals (status, expires_at);
+            ",
+        )?;
+    }
+
     Ok(())
 }
 
@@ -3250,7 +3636,9 @@ fn schema_needs_repair(conn: &Connection) -> Result<bool> {
             return Ok(true);
         }
     }
-    Ok(!table_exists(conn, "bug_signals")? || !table_exists(conn, "self_heal_approvals")?)
+    Ok(!table_exists(conn, "bug_signals")?
+        || !table_exists(conn, "self_heal_approvals")?
+        || !table_exists(conn, "action_approvals")?)
 }
 
 /// Idempotently add any missing columns/tables on existing databases (including databases that
@@ -3308,6 +3696,13 @@ pub fn probe_tau_sqlite_schema(conn: &Connection) -> Result<()> {
         (
             "self_heal_approvals",
             "SELECT token, card_id, head_sha, status FROM self_heal_approvals LIMIT 1",
+        ),
+        (
+            "action_approvals",
+            "SELECT approval_id, token, profile_name, chat_id, handler_name, title, summary, \
+             payload_json, payload_sha256, buttons_json, status, selected_mode, \
+             approved_by_user_id, approved_at, expires_at, created_at, result_summary, message_id \
+             FROM action_approvals LIMIT 1",
         ),
     ];
 
@@ -3839,6 +4234,15 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
         }
         tx.commit()?;
     }
+    if version < 14 {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx_version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if tx_version < 14 {
+            ensure_required_schema_columns_tx(&tx)?;
+            tx.pragma_update(None, "user_version", 14)?;
+        }
+        tx.commit()?;
+    }
     // Always run the lightweight read-first self-healing check so any partially-migrated or
     // manually-altered database repairs missing columns/tables cleanly with zero errors.
     ensure_required_schema_columns(conn)?;
@@ -3925,6 +4329,29 @@ fn map_self_heal_approval_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SelfHea
         created_at: r.get(15)?,
         expires_at: r.get(16)?,
         resolved_at: r.get(17)?,
+    })
+}
+
+fn map_action_approval_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ActionApprovalRow> {
+    Ok(ActionApprovalRow {
+        approval_id: r.get(0)?,
+        token: r.get(1)?,
+        profile_name: r.get(2)?,
+        chat_id: r.get(3)?,
+        handler_name: r.get(4)?,
+        title: r.get(5)?,
+        summary: r.get(6)?,
+        payload_json: r.get(7)?,
+        payload_sha256: r.get(8)?,
+        buttons_json: r.get(9)?,
+        status: r.get(10)?,
+        selected_mode: r.get(11)?,
+        approved_by_user_id: r.get(12)?,
+        approved_at: r.get(13)?,
+        expires_at: r.get(14)?,
+        created_at: r.get(15)?,
+        result_summary: r.get(16)?,
+        message_id: r.get(17)?,
     })
 }
 
@@ -4447,7 +4874,7 @@ mod tests {
 
         drop(db);
 
-        // After migration, user_version == 13 and read-only schema probe passes.
+        // After migration, user_version == 14 and read-only schema probe passes.
         let ro = Connection::open_with_flags(
             &db_path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -4456,15 +4883,15 @@ mod tests {
         let uv: i64 = ro
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(uv, 13);
+        assert_eq!(uv, 14);
         probe_tau_sqlite_schema(&ro).unwrap();
     }
 
     #[tokio::test]
     async fn v0_7_1_broken_v12_and_manually_altered_dbs_migrate_cleanly() {
         // Case A: Broken v0.7.1 DB already bumped to user_version=12 (with bug_signals &
-        // self_heal_approvals) OR even user_version=13, still missing `background_jobs.model`.
-        for stuck_version in [12i64, 13i64] {
+        // self_heal_approvals) OR user_version=13/14, still missing `background_jobs.model` or `action_approvals`.
+        for stuck_version in [12i64, 13i64, 14i64] {
             let dir = tempfile::tempdir().unwrap();
             let db_path = dir.path().join("tau.sqlite");
             create_v0_6_8_schema_db(&db_path);
@@ -4525,7 +4952,168 @@ mod tests {
         let uv: i64 = ro
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(uv, 13);
+        assert_eq!(uv, 14);
         probe_tau_sqlite_schema(&ro).unwrap();
+    }
+
+    #[tokio::test]
+    async fn v13_to_v14_migration_and_action_approval_cas() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("tau.sqlite");
+        // Create a fresh DB, then downgrade it to v13 by dropping `action_approvals` and setting user_version = 13.
+        {
+            let _db = Db::open(&db_path).unwrap();
+        }
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "DROP TABLE IF EXISTS action_approvals; PRAGMA user_version = 13;",
+            )
+            .unwrap();
+            assert!(probe_tau_sqlite_schema(&conn).is_err());
+        }
+
+        // Re-open through Db::open -> migrates v13 -> v14 cleanly.
+        let db = Db::open(&db_path).unwrap();
+        {
+            let ro = Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let uv: i64 = ro
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(uv, 14);
+            probe_tau_sqlite_schema(&ro).unwrap();
+        }
+
+        let now = unix_now();
+        let buttons = serde_json::to_string(&vec![
+            crate::approvals::ActionApprovalButton {
+                mode: "sign_only".into(),
+                label: "Sign Only".into(),
+            },
+            crate::approvals::ActionApprovalButton {
+                mode: "sign_email".into(),
+                label: "Sign & Email".into(),
+            },
+        ])
+        .unwrap();
+
+        db.insert_action_approval(ActionApprovalRow {
+            approval_id: "appr-test0001".into(),
+            token: "aabbccddeeff".into(),
+            profile_name: "main".into(),
+            chat_id: 123456789,
+            handler_name: "pdf_sign".into(),
+            title: "NDA Sign".into(),
+            summary: "Standard mutual NDA".into(),
+            payload_json: "{\"doc\":\"nda.pdf\"}".into(),
+            payload_sha256: "0".repeat(64),
+            buttons_json: buttons.clone(),
+            status: "pending".into(),
+            selected_mode: None,
+            approved_by_user_id: None,
+            approved_at: None,
+            expires_at: now + 3600,
+            created_at: now,
+            result_summary: None,
+            message_id: Some(77),
+        })
+        .await
+        .unwrap();
+
+        // Wrong chat_id rejected
+        assert!(db
+            .try_claim_action_approval(
+                "aabbccddeeff".into(),
+                999999,
+                123456789,
+                "sign_only".into(),
+                now
+            )
+            .await
+            .unwrap()
+            .is_none());
+
+        // Undeclared mode rejected without consuming the pending row
+        assert!(db
+            .try_claim_action_approval(
+                "aabbccddeeff".into(),
+                123456789,
+                123456789,
+                "evil_mode".into(),
+                now
+            )
+            .await
+            .unwrap()
+            .is_none());
+
+        // Expired timestamp rejected
+        assert!(db
+            .try_claim_action_approval(
+                "aabbccddeeff".into(),
+                123456789,
+                123456789,
+                "sign_only".into(),
+                now + 3600
+            )
+            .await
+            .unwrap()
+            .is_none());
+
+        // First valid claim wins atomically
+        let claimed = db
+            .try_claim_action_approval(
+                "aabbccddeeff".into(),
+                123456789,
+                123456789,
+                "sign_only".into(),
+                now + 10,
+            )
+            .await
+            .unwrap()
+            .expect("first claim should succeed");
+        assert_eq!(claimed.status, "executing");
+        assert_eq!(claimed.selected_mode.as_deref(), Some("sign_only"));
+        assert_eq!(claimed.approved_by_user_id, Some(123456789));
+
+        // Second claim (double-tap) is strictly rejected
+        assert!(db
+            .try_claim_action_approval(
+                "aabbccddeeff".into(),
+                123456789,
+                123456789,
+                "sign_only".into(),
+                now + 11
+            )
+            .await
+            .unwrap()
+            .is_none());
+
+        // Complete transition -> executed
+        assert!(db
+            .complete_action_approval(
+                "appr-test0001".into(),
+                "executed".into(),
+                "Signed OK".into()
+            )
+            .await
+            .unwrap());
+        let done = db
+            .get_action_approval("appr-test0001".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.status, "executed");
+        assert_eq!(done.result_summary.as_deref(), Some("Signed OK"));
+
+        // Cancel on already-executed row fails
+        assert!(db
+            .cancel_action_approval("appr-test0001".into(), "late cancel".into())
+            .await
+            .unwrap()
+            .is_none());
     }
 }

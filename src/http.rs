@@ -19,6 +19,10 @@ use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
 use tracing::{info, warn};
 
+use crate::approvals::{
+    create_action_approval, render_action_approval_cancelled_html, ActionApprovalButton,
+    ActionApprovalView, CreateActionApprovalInput, DEFAULT_ACTION_APPROVAL_TTL_SECS,
+};
 use crate::board::{BoardCard, BoardStore, CreateTaskInput};
 use crate::config::{
     check_workspace_not_forbidden, expand_tilde_str, HttpTokenConfig, KanbanMode, ResolvedConfig,
@@ -254,6 +258,34 @@ pub struct CreateBoardCommentPayload {
     pub author: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct CreateApprovalPayload {
+    pub profile: String,
+    pub handler: String,
+    pub title: String,
+    pub summary: String,
+    pub payload: Value,
+    pub buttons: Vec<ActionApprovalButton>,
+    #[serde(default = "default_approval_ttl_secs")]
+    pub ttl_secs: u64,
+    #[serde(default)]
+    pub chat_id: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ApprovalsQuery {
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+fn default_approval_ttl_secs() -> u64 {
+    DEFAULT_ACTION_APPROVAL_TTL_SECS
+}
+
 fn default_target() -> String {
     "active_chat".to_string()
 }
@@ -285,6 +317,11 @@ pub fn build_router(state: HttpState, max_body_bytes: usize) -> Router {
         .route("/send-message", post(handle_send_message))
         .route("/send-media", post(handle_send_media))
         .route("/schedules/run", post(handle_run_schedule))
+        .route(
+            "/approvals",
+            post(handle_create_approval).get(handle_list_approvals),
+        )
+        .route("/approvals/{id}/cancel", post(handle_cancel_approval))
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .with_state(Arc::new(state))
 }
@@ -2817,6 +2854,275 @@ pub fn is_no_reply(text: &str) -> bool {
         }
     }
     saw_sentinel
+}
+
+fn token_allows_approval_write(token_cfg: &HttpTokenConfig) -> bool {
+    token_cfg
+        .targets
+        .iter()
+        .any(|t| matches!(t.as_str(), "delegate" | "isolated" | "active_chat"))
+}
+
+async fn handle_create_approval(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateApprovalPayload>,
+) -> (StatusCode, Json<Value>) {
+    if !check_host_header(&headers, &state.allowed_hosts) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "invalid Host header" })),
+        );
+    }
+    let Some(token_cfg) = authenticate_bearer(&headers, &state.scoped_tokens) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "missing or invalid Bearer token" })),
+        );
+    };
+    if !token_allows_approval_write(token_cfg) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": format!(
+                    "token '{}' not scoped for action approval creation",
+                    token_cfg.name
+                )
+            })),
+        );
+    }
+    if !token_cfg.profiles.iter().any(|p| p == &payload.profile) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": format!(
+                    "token '{}' not scoped for profile '{}'",
+                    token_cfg.name, payload.profile
+                )
+            })),
+        );
+    }
+
+    let Some(runner) = state.runners.get(&payload.profile).cloned() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("profile '{}' is not active", payload.profile) })),
+        );
+    };
+
+    let Some(ref tg) = runner.tg else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!(
+                    "profile '{}' has no configured Telegram client",
+                    payload.profile
+                )
+            })),
+        );
+    };
+
+    let chat_id = if let Some(cid) = payload.chat_id {
+        cid
+    } else if let Some(default_cid) = runner
+        .profile_cfg
+        .telegram
+        .as_ref()
+        .and_then(|t| t.default_chat_id)
+    {
+        default_cid
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "chat_id required (no default_chat_id configured for profile)"
+            })),
+        );
+    };
+
+    let input = CreateActionApprovalInput {
+        profile_name: payload.profile,
+        chat_id,
+        handler_name: payload.handler,
+        title: payload.title,
+        summary: payload.summary,
+        payload: payload.payload,
+        buttons: payload.buttons,
+        ttl_secs: payload.ttl_secs,
+    };
+
+    match create_action_approval(&state.config, &state.db, Some(tg.as_ref()), input).await {
+        Ok(row) => (
+            StatusCode::CREATED,
+            Json(json!(ActionApprovalView::from_row(&row))),
+        ),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("Telegram") {
+                StatusCode::BAD_GATEWAY
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "error": msg })))
+        }
+    }
+}
+
+async fn handle_list_approvals(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Query(query): Query<ApprovalsQuery>,
+) -> (StatusCode, Json<Value>) {
+    if !check_host_header(&headers, &state.allowed_hosts) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "invalid Host header" })),
+        );
+    }
+    let Some(token_cfg) = authenticate_bearer(&headers, &state.scoped_tokens) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "missing or invalid Bearer token" })),
+        );
+    };
+    if let Some(ref prof) = query.profile {
+        if !token_cfg.profiles.iter().any(|p| p == prof) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": format!(
+                        "token '{}' not scoped for profile '{}'",
+                        token_cfg.name, prof
+                    )
+                })),
+            );
+        }
+    }
+
+    let limit = query.limit.unwrap_or(20).clamp(1, 100);
+    match state
+        .db
+        .list_action_approvals(query.profile, query.status, limit)
+        .await
+    {
+        Ok(rows) => {
+            let scoped: Vec<ActionApprovalView> = rows
+                .iter()
+                .filter(|r| token_cfg.profiles.iter().any(|p| p == &r.profile_name))
+                .map(ActionApprovalView::from_row)
+                .collect();
+            (StatusCode::OK, Json(json!({ "approvals": scoped })))
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+async fn handle_cancel_approval(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    AxumPath(approval_id): AxumPath<String>,
+) -> (StatusCode, Json<Value>) {
+    if !check_host_header(&headers, &state.allowed_hosts) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "invalid Host header" })),
+        );
+    }
+    let Some(token_cfg) = authenticate_bearer(&headers, &state.scoped_tokens) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "missing or invalid Bearer token" })),
+        );
+    };
+    if !token_allows_approval_write(token_cfg) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": format!(
+                    "token '{}' not scoped for action approval cancellation",
+                    token_cfg.name
+                )
+            })),
+        );
+    }
+
+    let existing = match state.db.get_action_approval(approval_id.clone()).await {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("approval '{approval_id}' not found") })),
+            );
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            );
+        }
+    };
+
+    if !token_cfg
+        .profiles
+        .iter()
+        .any(|p| p == &existing.profile_name)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": format!(
+                    "token '{}' not scoped for profile '{}'",
+                    token_cfg.name, existing.profile_name
+                )
+            })),
+        );
+    }
+
+    match state
+        .db
+        .cancel_action_approval(approval_id.clone(), "Cancelled via API/CLI".to_string())
+        .await
+    {
+        Ok(Some(cancelled)) => {
+            if let Some(mid) = cancelled.message_id {
+                if let Some(tg) = state
+                    .runners
+                    .get(&cancelled.profile_name)
+                    .and_then(|r| r.tg.as_ref())
+                {
+                    let html = render_action_approval_cancelled_html(
+                        &cancelled.title,
+                        "Cancelled before approval.",
+                    );
+                    let _ = tg.edit_raw_html(cancelled.chat_id, mid, &html, true).await;
+                }
+            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "approval": ActionApprovalView::from_row(&cancelled),
+                })),
+            )
+        }
+        Ok(None) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!(
+                    "approval '{approval_id}' is not pending (status: '{}')",
+                    existing.status
+                ),
+                "status": existing.status,
+            })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        ),
+    }
 }
 
 pub async fn serve_http(

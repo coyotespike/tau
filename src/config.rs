@@ -24,6 +24,25 @@ pub struct TauConfig {
     pub peers: BTreeMap<String, PeerConfig>,
     #[serde(default)]
     pub self_heal: SelfHealConfig,
+    #[serde(default)]
+    pub approvals: ApprovalsConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ApprovalsConfig {
+    #[serde(default)]
+    pub handlers: BTreeMap<String, ApprovalHandlerConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ApprovalHandlerConfig {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default = "default_approval_handler_timeout")]
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub allowed_modes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -1261,6 +1280,43 @@ impl ResolvedConfig {
             }
         }
 
+        // Validate optional [approvals.handlers.*] entries
+        for (handler_name, handler) in &mut raw.approvals.handlers {
+            if handler_name.is_empty()
+                || handler_name.len() > 64
+                || !handler_name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
+            {
+                bail!(
+                    "approvals.handlers '{}' is invalid (expected non-empty [a-z0-9_-]+, <= 64 chars)",
+                    handler_name
+                );
+            }
+            let cmd = handler.command.trim();
+            if cmd.is_empty() {
+                bail!("approvals.handlers.{handler_name}.command must not be empty");
+            }
+            handler.command = cmd.to_string();
+            if handler.timeout_secs == 0 {
+                bail!("approvals.handlers.{handler_name}.timeout_secs must be >= 1");
+            }
+            for mode in &mut handler.allowed_modes {
+                let m = mode.trim();
+                if m.is_empty()
+                    || m.len() > 24
+                    || m == "cancel"
+                    || !m.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    bail!(
+                        "approvals.handlers.{handler_name}.allowed_modes contains invalid mode '{}' (expected [A-Za-z0-9_]{{1,24}} and not 'cancel')",
+                        mode
+                    );
+                }
+                *mode = m.to_string();
+            }
+        }
+
         // Validate and normalize optional [peers.*] entries
         for (peer_name, peer) in &mut raw.peers {
             if peer_name.trim().is_empty()
@@ -1623,6 +1679,9 @@ fn default_approval_policy() -> ApprovalPolicy {
 fn default_approval_timeout() -> u64 {
     300
 }
+fn default_approval_handler_timeout() -> u64 {
+    120
+}
 fn default_edit_interval_ms() -> u64 {
     1800
 }
@@ -1978,5 +2037,76 @@ openrouter_flash = "deepseek/deepseek-v4.1-flash-1214"
         let bad_proto = valid_toml.replace("claude_stream_json", "codex_jsonl");
         let err = ResolvedConfig::from_raw(toml::from_str(&bad_proto).unwrap()).unwrap_err();
         assert!(err.to_string().contains("claude_stream_json"));
+    }
+
+    #[test]
+    fn approvals_handlers_config_defaults_and_validation() {
+        let base_toml = r#"
+[hub]
+name = "approvals-test"
+state_db = "/tmp/tau-appr-cfg/tau.sqlite"
+[security]
+allowed_telegram_user_ids = [123456789]
+[backends.cli]
+kind = "headless_cli"
+command = "/usr/local/bin/claude"
+[profiles.main]
+enabled = true
+workspace = "/tmp/tau-appr-ws"
+primary_backend = "cli"
+"#;
+        // Omitted [approvals] defaults cleanly to empty handlers
+        let res_empty = ResolvedConfig::from_raw(toml::from_str(base_toml).unwrap()).unwrap();
+        assert!(res_empty.raw.approvals.handlers.is_empty());
+
+        // Valid handler with defaults and explicit fields
+        let valid_toml = format!(
+            r#"{base_toml}
+[approvals.handlers.pdf_sign]
+command = "/usr/local/bin/tau-sign-handler"
+args = ["--strict"]
+allowed_modes = ["sign_only", "sign_and_email"]
+
+[approvals.handlers.deploy-prod_1]
+command = "/usr/local/bin/deploy-hook"
+timeout_secs = 45
+"#
+        );
+        let res = ResolvedConfig::from_raw(toml::from_str(&valid_toml).unwrap()).unwrap();
+        let h1 = &res.raw.approvals.handlers["pdf_sign"];
+        assert_eq!(h1.command, "/usr/local/bin/tau-sign-handler");
+        assert_eq!(h1.args, vec!["--strict".to_string()]);
+        assert_eq!(h1.timeout_secs, 120);
+        assert_eq!(
+            h1.allowed_modes,
+            vec!["sign_only".to_string(), "sign_and_email".to_string()]
+        );
+        let h2 = &res.raw.approvals.handlers["deploy-prod_1"];
+        assert_eq!(h2.timeout_secs, 45);
+        assert!(h2.allowed_modes.is_empty());
+
+        // Reject uppercase/invalid handler name
+        let bad_name = format!(
+            "{base_toml}\n[approvals.handlers.BadName]\ncommand = \"/bin/echo\"\n"
+        );
+        assert!(ResolvedConfig::from_raw(toml::from_str(&bad_name).unwrap()).is_err());
+
+        // Reject empty command
+        let bad_cmd = format!(
+            "{base_toml}\n[approvals.handlers.good_name]\ncommand = \"   \"\n"
+        );
+        assert!(ResolvedConfig::from_raw(toml::from_str(&bad_cmd).unwrap()).is_err());
+
+        // Reject timeout_secs = 0
+        let bad_timeout = format!(
+            "{base_toml}\n[approvals.handlers.good_name]\ncommand = \"/bin/echo\"\ntimeout_secs = 0\n"
+        );
+        assert!(ResolvedConfig::from_raw(toml::from_str(&bad_timeout).unwrap()).is_err());
+
+        // Reject reserved 'cancel' or invalid mode in allowed_modes
+        let bad_mode = format!(
+            "{base_toml}\n[approvals.handlers.good_name]\ncommand = \"/bin/echo\"\nallowed_modes = [\"cancel\"]\n"
+        );
+        assert!(ResolvedConfig::from_raw(toml::from_str(&bad_mode).unwrap()).is_err());
     }
 }

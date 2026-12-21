@@ -110,6 +110,8 @@ enum Commands {
     Send(Box<SendArgs>),
     /// Send a photo, document, or inline video via localhost HTTP `/send-media`
     SendMedia(Box<SendMediaArgs>),
+    /// Create, list, or cancel owner-only 1-tap Telegram action approval cards (ZERO CLI approve path)
+    Approval(Box<ApprovalArgs>),
     /// Tail a log file and trigger a profile on matching lines via localhost HTTP `/trigger`
     Watch(Box<WatchArgs>),
     /// Manage the native embedded SQLite Stigmergy Kanban board
@@ -773,6 +775,72 @@ enum BrowserAction {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
     },
+}
+
+#[derive(Debug, Args)]
+struct ApprovalArgs {
+    #[command(subcommand)]
+    action: ApprovalAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum ApprovalAction {
+    /// Create an owner-only 1-tap Telegram approval card via localhost HTTP `POST /approvals`
+    Create(Box<ApprovalCreateArgs>),
+    /// List action approval cards via localhost HTTP `GET /approvals`
+    List {
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        #[arg(long)]
+        token_name: Option<String>,
+        /// Optional env var name holding the Bearer token directly
+        #[arg(long)]
+        token_env: Option<String>,
+    },
+    /// Cancel a pending action approval card via localhost HTTP `POST /approvals/{id}/cancel`
+    Cancel {
+        approval_id: String,
+        #[arg(long)]
+        token_name: Option<String>,
+        /// Optional env var name holding the Bearer token directly
+        #[arg(long)]
+        token_env: Option<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+struct ApprovalCreateArgs {
+    #[arg(long)]
+    profile: String,
+    #[arg(long)]
+    handler: String,
+    #[arg(long)]
+    title: String,
+    #[arg(long)]
+    summary: String,
+    #[arg(long)]
+    payload_file: PathBuf,
+    /// Action button in `mode:Label` format (repeat for multiple buttons)
+    #[arg(long = "button", value_name = "MODE:LABEL", required = true)]
+    buttons: Vec<String>,
+    /// Card expiry TTL in seconds (default 86400 = 24h)
+    #[arg(long, default_value_t = tau::approvals::DEFAULT_ACTION_APPROVAL_TTL_SECS)]
+    ttl_secs: u64,
+    #[arg(long)]
+    chat_id: Option<i64>,
+    #[arg(long, default_value_t = false)]
+    json: bool,
+    #[arg(long)]
+    token_name: Option<String>,
+    /// Optional env var name holding the Bearer token directly
+    #[arg(long)]
+    token_env: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -2745,6 +2813,194 @@ async fn main() -> Result<()> {
             println!("{resp_text}");
             Ok(())
         }
+        Commands::Approval(args) => match args.action {
+            ApprovalAction::Create(create_args) => {
+                let ApprovalCreateArgs {
+                    profile,
+                    handler,
+                    title,
+                    summary,
+                    payload_file,
+                    buttons,
+                    ttl_secs,
+                    chat_id,
+                    json: as_json,
+                    token_name,
+                    token_env,
+                } = *create_args;
+
+                let parsed_buttons = buttons
+                    .iter()
+                    .map(|b| tau::approvals::parse_button_spec(b))
+                    .collect::<Result<Vec<_>>>()?;
+
+                let payload_path = if payload_file.to_string_lossy().starts_with('~') {
+                    expand_tilde(&payload_file)?
+                } else {
+                    payload_file
+                };
+                let payload_raw = std::fs::read_to_string(&payload_path).with_context(|| {
+                    format!("failed reading payload file {}", payload_path.display())
+                })?;
+                let payload_val: serde_json::Value = serde_json::from_str(&payload_raw)
+                    .with_context(|| {
+                        format!("invalid JSON in payload file {}", payload_path.display())
+                    })?;
+
+                let (bind, secret) = resolve_job_http_token(
+                    &cfg,
+                    token_name.as_deref(),
+                    token_env.as_deref(),
+                    Some(&profile),
+                    false,
+                )?;
+                let url = format!("http://{bind}/approvals");
+                let body = json!({
+                    "profile": profile,
+                    "handler": handler,
+                    "title": title,
+                    "summary": summary,
+                    "payload": payload_val,
+                    "buttons": parsed_buttons,
+                    "ttl_secs": ttl_secs,
+                    "chat_id": chat_id,
+                });
+                let resp = reqwest::Client::new()
+                    .post(&url)
+                    .header("Authorization", format!("Bearer {secret}"))
+                    .json(&body)
+                    .send()
+                    .await
+                    .with_context(|| format!("failed POST to {url}"))?;
+                let status = resp.status();
+                let resp_text = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    bail!("approval create failed ({status}): {resp_text}");
+                }
+                if as_json {
+                    println!("{resp_text}");
+                } else {
+                    let val: serde_json::Value = serde_json::from_str(&resp_text)
+                        .unwrap_or_else(|_| json!({}));
+                    let aid = val
+                        .get("approval_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("-");
+                    let st = val.get("status").and_then(|v| v.as_str()).unwrap_or("-");
+                    let sha = val
+                        .get("payload_sha256")
+                        .and_then(|v| v.as_str())
+                        .map(|s| &s[..s.len().min(12)])
+                        .unwrap_or("-");
+                    println!("{aid}\t[{st}]\tsha256:{sha}");
+                }
+                Ok(())
+            }
+            ApprovalAction::List {
+                profile,
+                status,
+                limit,
+                json: as_json,
+                token_name,
+                token_env,
+            } => {
+                let (bind, secret) = resolve_job_http_token(
+                    &cfg,
+                    token_name.as_deref(),
+                    token_env.as_deref(),
+                    profile.as_deref(),
+                    false,
+                )?;
+                let mut url = format!("http://{bind}/approvals?limit={}", limit.clamp(1, 100));
+                if let Some(ref prof) = profile {
+                    url.push_str(&format!("&profile={prof}"));
+                }
+                if let Some(ref st) = status {
+                    url.push_str(&format!("&status={st}"));
+                }
+                let resp = reqwest::Client::new()
+                    .get(&url)
+                    .header("Authorization", format!("Bearer {secret}"))
+                    .send()
+                    .await
+                    .with_context(|| format!("failed GET to {url}"))?;
+                let http_status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if !http_status.is_success() {
+                    bail!("approval list failed ({http_status}): {text}");
+                }
+                if as_json {
+                    println!("{text}");
+                    return Ok(());
+                }
+                let val: serde_json::Value = serde_json::from_str(&text)
+                    .with_context(|| format!("invalid JSON from /approvals: {text}"))?;
+                let items = val
+                    .get("approvals")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if items.is_empty() {
+                    println!("No action approvals found.");
+                } else {
+                    for item in items {
+                        let aid = item
+                            .get("approval_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("-");
+                        let st = item.get("status").and_then(|v| v.as_str()).unwrap_or("-");
+                        let prof = item
+                            .get("profile_name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("-");
+                        let handler = item
+                            .get("handler_name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("-");
+                        let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                        println!("{aid}\t[{st}]\t{prof}\t{handler}\t{title}");
+                    }
+                }
+                Ok(())
+            }
+            ApprovalAction::Cancel {
+                approval_id,
+                token_name,
+                token_env,
+            } => {
+                let clean_id = approval_id.trim();
+                if clean_id.is_empty()
+                    || clean_id.contains('/')
+                    || clean_id.contains("..")
+                    || clean_id.contains('?')
+                    || clean_id.contains('#')
+                    || clean_id.chars().any(char::is_whitespace)
+                {
+                    bail!("invalid approval_id '{approval_id}'");
+                }
+                let (bind, secret) = resolve_job_http_token(
+                    &cfg,
+                    token_name.as_deref(),
+                    token_env.as_deref(),
+                    None,
+                    false,
+                )?;
+                let url = format!("http://{bind}/approvals/{clean_id}/cancel");
+                let resp = reqwest::Client::new()
+                    .post(&url)
+                    .header("Authorization", format!("Bearer {secret}"))
+                    .send()
+                    .await
+                    .with_context(|| format!("failed POST to {url}"))?;
+                let http_status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if !http_status.is_success() {
+                    bail!("approval cancel failed ({http_status}): {text}");
+                }
+                println!("{text}");
+                Ok(())
+            }
+        },
         Commands::Watch(args) => {
             let WatchArgs {
                 file,
@@ -7283,6 +7539,41 @@ token_env = "TG_TOKEN"
                 ])
                 .is_ok());
                 assert!(Cli::try_parse_from(["tau", "browser", "setup", "--dry-run"]).is_ok());
+                assert!(Cli::try_parse_from([
+                    "tau",
+                    "approval",
+                    "create",
+                    "--profile",
+                    "default",
+                    "--handler",
+                    "pdf_sign",
+                    "--title",
+                    "Sample NDA",
+                    "--summary",
+                    "2-year mutual NDA",
+                    "--payload-file",
+                    "/tmp/payload.json",
+                    "--button",
+                    "sign_only:Sign Only",
+                    "--button",
+                    "sign_and_email:Sign & Email",
+                    "--ttl-secs",
+                    "3600",
+                ])
+                .is_ok());
+                assert!(Cli::try_parse_from([
+                    "tau",
+                    "approval",
+                    "list",
+                    "--profile",
+                    "default",
+                    "--status",
+                    "pending",
+                ])
+                .is_ok());
+                assert!(Cli::try_parse_from(["tau", "approval", "cancel", "appr-1234567890ab"]).is_ok());
+                // ZERO CLI approve path: passing an "approve" subcommand must be rejected by clap!
+                assert!(Cli::try_parse_from(["tau", "approval", "approve", "appr-1234567890ab"]).is_err());
                 assert!(Cli::try_parse_from(["tau", "status"]).is_ok());
             })
             .expect("spawn small-stack thread");

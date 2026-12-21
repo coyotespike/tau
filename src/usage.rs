@@ -1296,6 +1296,7 @@ Single Space Provider Weekly Limit Remaining 100% 2026-12-24 00:00 UTC\n";
             browser: None,
             peers: BTreeMap::new(),
             self_heal: Default::default(),
+            approvals: Default::default(),
         };
         let cfg = ResolvedConfig::from_raw(raw_cfg).unwrap();
 
@@ -1351,6 +1352,7 @@ Single Space Provider Weekly Limit Remaining 100% 2026-12-24 00:00 UTC\n";
             browser: None,
             peers: BTreeMap::new(),
             self_heal: Default::default(),
+            approvals: Default::default(),
         };
         let cfg = ResolvedConfig::from_raw(raw_cfg).unwrap();
 
@@ -1495,6 +1497,7 @@ Single Space Provider Weekly Limit Remaining 100% 2026-12-24 00:00 UTC\n";
             browser: None,
             peers: BTreeMap::new(),
             self_heal: Default::default(),
+            approvals: Default::default(),
         };
         let cfg = ResolvedConfig::from_raw(raw_cfg).unwrap();
 

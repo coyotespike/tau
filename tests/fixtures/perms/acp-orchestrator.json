@@ -87,7 +87,11 @@
       "command(tau models)",
       "unsandboxed(tau models)",
       "command(tau models*)",
-      "unsandboxed(tau models*)"
+      "unsandboxed(tau models*)",
+      "command(tau approval)",
+      "unsandboxed(tau approval)",
+      "command(tau approval*)",
+      "unsandboxed(tau approval*)"
     ],
     "ask": [],
     "deny": [
