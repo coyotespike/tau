@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, NaiveDate, Utc};
 use chrono_tz::Tz;
-use clap::{ArgAction, Parser, Subcommand};
+use clap::{ArgAction, Args, Parser, Subcommand};
 use serde_json::json;
 use tokio::sync::watch;
 use tracing::{error, info, warn};
@@ -86,252 +86,32 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Initialize ~/.config/tau/config.toml, secrets.env (chmod 600), and default workspace
-    Init {
-        /// Your numeric Telegram user ID (ask @userinfobot)
-        #[arg(long)]
-        telegram_user_id: Option<i64>,
-        /// Starter workspace directory
-        #[arg(long, default_value = "~/tau-workspaces/default")]
-        workspace: PathBuf,
-        /// Overwrite existing config/secrets/workspace files
-        #[arg(long, default_value_t = false)]
-        force: bool,
-    },
+    Init(Box<InitArgs>),
     /// Start the tau daemon (Telegram surfaces + localhost HTTP API)
     Run,
     /// Validate config paths, workspaces, backends, and security constraints
     CheckConfig,
     /// Show live quota usage and active backend cooldowns
-    Usage {
-        /// Emit machine-readable UsageReport JSON
-        #[arg(long, default_value_t = false)]
-        json: bool,
-        /// Render a 2x Retina PNG usage card and write it to PATH
-        #[arg(long, value_name = "PATH")]
-        png: Option<PathBuf>,
-    },
+    Usage(Box<UsageArgs>),
     /// Trigger a profile via localhost HTTP `/trigger` (designed for OS timers + `--gate`)
-    Trigger {
-        #[arg(long)]
-        profile: String,
-        #[arg(long, default_value = "active_chat")]
-        target: String,
-        #[arg(long)]
-        prompt: String,
-        #[arg(long, default_value = "timer")]
-        source: String,
-        #[arg(long)]
-        token_name: Option<String>,
-        #[arg(long)]
-        idempotency_key: Option<String>,
-        /// Prefix for period-scoped idempotency key (requires `--idempotency-period`)
-        #[arg(long)]
-        idempotency_prefix: Option<String>,
-        /// Idempotency period in hub timezone: daily | hourly | weekly
-        #[arg(long)]
-        idempotency_period: Option<String>,
-        /// Optional inclusive expiry date (YYYY-MM-DD in hub timezone); exit 0 if past
-        #[arg(long)]
-        until: Option<String>,
-        /// Optional deterministic gate shell command
-        #[arg(long)]
-        gate: Option<String>,
-        /// Gate evaluation mode: exit-code | json-key-change | int-gt-zero
-        #[arg(long, default_value = "exit-code")]
-        gate_mode: String,
-        /// Dot-separated JSON key path for `--gate-mode json-key-change`
-        #[arg(long)]
-        gate_json_key: Option<String>,
-        /// Persistent gate state name in tau.sqlite for `--gate-mode json-key-change`
-        #[arg(long)]
-        gate_state: Option<String>,
-        /// Block until the triggered turn finishes and print its response JSON
-        #[arg(long, default_value_t = false)]
-        wait: bool,
-        #[arg(
-            long,
-            default_value_t = true,
-            default_missing_value = "true",
-            num_args = 0..=1,
-            action = ArgAction::Set
-        )]
-        respect_quiet_hours: bool,
-        #[arg(
-            long,
-            default_value_t = true,
-            default_missing_value = "true",
-            num_args = 0..=1,
-            action = ArgAction::Set
-        )]
-        suppress_no_reply: bool,
-        #[arg(long, default_value_t = false)]
-        allow_fresh: bool,
-        /// Escalate after N consecutive trigger errors (tracks streak in tau.sqlite hub_kv)
-        #[arg(long)]
-        on_consecutive_errors: Option<u32>,
-        /// File ONE deduplicated `ready` card on board.sqlite when consecutive errors reach threshold
-        #[arg(long, default_value_t = false)]
-        file_card: bool,
-        /// Optional override path to board.sqlite for `--file-card`
-        #[arg(long)]
-        board_db: Option<PathBuf>,
-    },
+    Trigger(Box<TriggerArgs>),
     /// Delegate a task to a detached background worker via localhost HTTP `/delegate`
-    Delegate {
-        #[arg(long)]
-        profile: String,
-        #[arg(long)]
-        prompt: String,
-        #[arg(long)]
-        workspace: Option<PathBuf>,
-        #[arg(long)]
-        backend: Option<String>,
-        /// Model for the chosen backend (validated against that backend's catalogue; see `tau models`)
-        #[arg(long)]
-        model: Option<String>,
-        #[arg(long)]
-        chat_id: Option<i64>,
-        #[arg(
-            long,
-            default_value_t = true,
-            default_missing_value = "true",
-            num_args = 0..=1,
-            action = ArgAction::Set
-        )]
-        notify: bool,
-        /// Optional shell verification command run in worker workspace after turn finishes (exit 0 = pass)
-        #[arg(long = "verify")]
-        verify_cmd: Option<String>,
-        /// Optional acceptance criteria included in worker prompt and continuation nudges
-        #[arg(long = "done-when")]
-        done_when: Option<String>,
-        /// Optional per-job max warm-session nudges override (capped at 3)
-        #[arg(long = "max-nudges")]
-        max_nudges: Option<u8>,
-        /// Optional parent job_id when re-delegating a failed/stalled attempt
-        #[arg(long = "retry-of")]
-        retry_of: Option<String>,
-        /// Optional cohort ID grouping parallel jobs into one combined orchestrator wake-up
-        #[arg(long = "cohort")]
-        cohort_id: Option<String>,
-        /// Optional Kanban board card ID linked to this job (receives `--verify` proofs in `task_proofs`)
-        #[arg(long = "card-id")]
-        card_id: Option<String>,
-        /// Poll `/jobs/{job_id}` until the background job finishes
-        #[arg(long, default_value_t = false)]
-        wait: bool,
-        #[arg(long)]
-        token_name: Option<String>,
-        /// Optional env var name holding the Bearer token directly
-        #[arg(long)]
-        token_env: Option<String>,
-    },
+    Delegate(Box<DelegateArgs>),
     /// Ask another backend/model one read-only question (no worker job) via localhost HTTP `/consult`
-    Consult {
-        #[arg(long)]
-        profile: String,
-        /// Backend to consult (defaults to the profile chain); quota errors fall back down the chain
-        #[arg(long)]
-        backend: Option<String>,
-        /// Model for `--backend` (e.g. `gpt-6.3-astra` on codex)
-        #[arg(long)]
-        model: Option<String>,
-        #[arg(long)]
-        prompt: String,
-        /// Per-attempt timeout in seconds (default 300)
-        #[arg(long = "timeout")]
-        timeout_secs: Option<u64>,
-        #[arg(long, default_value_t = false)]
-        json: bool,
-        #[arg(long)]
-        token_name: Option<String>,
-        #[arg(long)]
-        token_env: Option<String>,
-    },
+    Consult(Box<ConsultArgs>),
     /// List or search selectable models per backend (`--refresh` re-fetches the OpenRouter catalogue)
-    Models {
-        #[arg(long)]
-        backend: Option<String>,
-        /// Case-insensitive filter (e.g. `astra`, `deepseek flash`)
-        #[arg(long)]
-        search: Option<String>,
-        #[arg(long, default_value_t = false)]
-        refresh: bool,
-        #[arg(long, default_value_t = 40)]
-        limit: usize,
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
+    Models(Box<ModelsArgs>),
     /// Inspect, steer, or cancel detached background jobs via localhost HTTP
     Job {
         #[command(subcommand)]
         action: JobAction,
     },
     /// Send a direct Telegram text notification via localhost HTTP `/send-message`
-    Send {
-        #[arg(long)]
-        profile: String,
-        #[arg(long)]
-        text: String,
-        #[arg(long)]
-        chat_id: Option<i64>,
-        #[arg(
-            long,
-            default_value_t = true,
-            default_missing_value = "true",
-            num_args = 0..=1,
-            action = ArgAction::Set
-        )]
-        respect_quiet_hours: bool,
-        #[arg(long)]
-        idempotency_key: Option<String>,
-        #[arg(long)]
-        token_name: Option<String>,
-    },
+    Send(Box<SendArgs>),
     /// Send a photo, document, or inline video via localhost HTTP `/send-media`
-    SendMedia {
-        #[arg(long)]
-        profile: String,
-        /// Media kind: photo | document | video
-        #[arg(long)]
-        kind: String,
-        #[arg(long)]
-        path: PathBuf,
-        #[arg(long)]
-        caption: Option<String>,
-        /// Optional JPEG thumbnail path (<= 200 KiB) when `--kind video`
-        #[arg(long)]
-        thumbnail: Option<PathBuf>,
-        #[arg(long)]
-        chat_id: Option<i64>,
-        #[arg(long)]
-        token_name: Option<String>,
-    },
+    SendMedia(Box<SendMediaArgs>),
     /// Tail a log file and trigger a profile on matching lines via localhost HTTP `/trigger`
-    Watch {
-        #[arg(long)]
-        file: PathBuf,
-        #[arg(long)]
-        pattern: String,
-        #[arg(long, default_value_t = false)]
-        ignore_case: bool,
-        #[arg(long, default_value_t = false)]
-        from_start: bool,
-        #[arg(long, default_value_t = 500)]
-        poll_interval_ms: u64,
-        #[arg(long)]
-        profile: String,
-        #[arg(long, default_value = "isolated")]
-        target: String,
-        #[arg(long, default_value = "New matched log event:\n{{line}}")]
-        prompt_template: String,
-        #[arg(long, default_value = "watch")]
-        source: String,
-        #[arg(long, default_value_t = false)]
-        no_fence: bool,
-        #[arg(long)]
-        token_name: Option<String>,
-    },
+    Watch(Box<WatchArgs>),
     /// Manage the native embedded SQLite Stigmergy Kanban board
     Board {
         /// Override path to board SQLite database
@@ -369,175 +149,27 @@ enum Commands {
         action: MemoryAction,
     },
     /// Alias for `tau memory search <query>`
-    Search {
-        /// Search query text
-        query: String,
-        /// Override path to memory.sqlite database
-        #[arg(long)]
-        db: Option<PathBuf>,
-        /// Filter by profile name
-        #[arg(long)]
-        profile: Option<String>,
-        /// Filter by source: all | turn | workspace | board
-        #[arg(long, default_value = "all")]
-        source: String,
-        /// Only include records updated within duration (e.g. 30d, 12h)
-        #[arg(long)]
-        since: Option<String>,
-        /// Maximum number of hits to return
-        #[arg(long, default_value_t = 8)]
-        limit: usize,
-        /// Emit machine-readable JSON
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
+    Search(Box<SearchArgs>),
     /// Read-only operator health audit (config, perms, symlinks, binaries, SQLite, budgets, HTTP)
-    Doctor {
-        /// Emit machine-readable JSON report
-        #[arg(long, default_value_t = false)]
-        json: bool,
-        /// Sync stale/missing managed workspace instruction blocks (GEMINI.md / CLAUDE.md) before auditing
-        #[arg(long, default_value_t = false)]
-        sync_docs: bool,
-        /// Run opt-in live instruction-delivery probes against configured interactive backends
-        #[arg(long, default_value_t = false)]
-        probe_instructions: bool,
-    },
+    Doctor(Box<DoctorArgs>),
     /// Sync version-tagged managed instruction blocks in enabled profile workspaces (GEMINI.md / CLAUDE.md)
-    SyncDocs {
-        /// Restrict sync to a single profile name
-        #[arg(long)]
-        profile: Option<String>,
-        /// Check what would change without writing any files
-        #[arg(long, default_value_t = false)]
-        dry_run: bool,
-        /// Emit machine-readable JSON report
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
+    SyncDocs(Box<SyncDocsArgs>),
     /// Summarize turn volume, success/error/timeout rates, latency percentiles, and cooldowns
-    Insights {
-        /// Lookback window in days
-        #[arg(long, default_value_t = 30)]
-        days: u32,
-        /// Emit machine-readable JSON report
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
+    Insights(Box<InsightsArgs>),
     /// Zero-quota in-process self-test across enabled profiles x configured backends (permission plans, hints, instruction delivery)
-    Selftest {
-        /// Restrict self-test to a single profile name
-        #[arg(long)]
-        profile: Option<String>,
-        /// Show or evaluate weekly canary capability tour plans for secondary backends
-        #[arg(long, default_value_t = false)]
-        canary: bool,
-        /// Emit machine-readable JSON report
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
+    Selftest(Box<SelftestArgs>),
     /// Watch or verify a GitHub Actions workflow run with two-read failure verification (API conclusion + non-empty --log-failed)
     #[command(name = "ci-watch")]
-    CiWatch {
-        /// GitHub repository (owner/repo); defaults to hub.update_repo or current gh repo
-        #[arg(long)]
-        repo: Option<String>,
-        /// Specific GitHub Actions run ID (defaults to latest run on --branch)
-        #[arg(long)]
-        run_id: Option<String>,
-        /// Branch filter when resolving the latest run
-        #[arg(long)]
-        branch: Option<String>,
-        /// Poll interval in seconds while run is in progress (0 = single check)
-        #[arg(long, default_value_t = 0)]
-        poll_secs: u64,
-        /// Maximum seconds to wait when polling
-        #[arg(long, default_value_t = 900)]
-        timeout_secs: u64,
-        /// Emit machine-readable JSON verdict
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
+    CiWatch(Box<CiWatchArgs>),
     /// Inspect self-heal status, toggle kill switch (`off`/`on`), or revert a merged fix commit
     Heal {
         #[command(subcommand)]
         action: HealAction,
     },
     /// Trigger manual self-review, inspect learning status, or roll back a review snapshot
-    Review {
-        #[command(subcommand)]
-        action: Option<ReviewAction>,
-        /// Profile name to review (required when no subcommand is given)
-        #[arg(long)]
-        profile: Option<String>,
-        /// Optional focus topic for the review
-        #[arg(long)]
-        focus: Option<String>,
-        /// Consolidate durable notes across MEMORY.md and recent daily logs
-        #[arg(long, default_value_t = false)]
-        consolidate: bool,
-        /// Optional scoped HTTP token name
-        #[arg(long)]
-        token_name: Option<String>,
-        /// Emit machine-readable JSON
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
+    Review(Box<ReviewArgs>),
     /// Self-update tau from GitHub Releases, local source, or a prebuilt binary (with atomic swap & rollback)
-    Update {
-        /// GitHub repository (owner/repo) for Releases
-        #[arg(long)]
-        repo: Option<String>,
-        /// Specific release tag to install (defaults to latest release)
-        #[arg(long)]
-        version: Option<String>,
-        /// Build and install from a local tau source directory
-        #[arg(long)]
-        from_source: Option<PathBuf>,
-        /// Install from a local prebuilt binary path
-        #[arg(long)]
-        from_binary: Option<PathBuf>,
-        /// Expected SHA-256 hex digest (optional for --from-binary)
-        #[arg(long)]
-        sha256: Option<String>,
-        /// Destination binary path (defaults to current executable)
-        #[arg(long)]
-        install_path: Option<PathBuf>,
-        /// Override release target triple (e.g. aarch64-apple-darwin, aarch64-unknown-linux-gnu)
-        #[arg(long)]
-        target: Option<String>,
-        /// Check for updates without installing or restarting
-        #[arg(long, default_value_t = false)]
-        check: bool,
-        /// Force reinstall even if already at the target version
-        #[arg(long, default_value_t = false)]
-        force: bool,
-        /// Skip restarting the background LaunchAgent / systemd user service
-        #[arg(long, default_value_t = false)]
-        no_restart: bool,
-        /// Spawn a detached background restart after a 2s delay (safe when invoked by an agent inside tau).
-        /// Enabled automatically when tau update detects it is running inside the tau service.
-        #[arg(long, default_value_t = false)]
-        detach_restart: bool,
-        /// Never auto-switch to a detached restart, even when invoked from inside the tau service
-        #[arg(long, default_value_t = false)]
-        no_auto_detach: bool,
-        /// Skip waiting for active background jobs to drain before restarting
-        #[arg(long, default_value_t = false)]
-        no_wait_jobs: bool,
-        /// Maximum seconds to wait for active background jobs to drain before restarting anyway (default: hub.update_job_wait_secs or 600)
-        #[arg(long)]
-        wait_jobs_timeout: Option<u64>,
-        /// Override service name (macOS LaunchAgent label or Linux systemd --user unit)
-        #[arg(long)]
-        service: Option<String>,
-        /// macOS codesign identity (e.g. tau-local) to preserve TCC/Local Network grants across updates
-        #[arg(long)]
-        codesign_identity: Option<String>,
-        /// Skip running `<new-binary> --config <path> check-config` before swapping
-        #[arg(long, default_value_t = false)]
-        skip_config_check: bool,
-    },
+    Update(Box<UpdateArgs>),
     /// Stateful trigger key-value store backed by tau.sqlite `hub_kv` (namespaced `kv:<ns>:<key>`)
     Kv {
         /// Override path to tau.sqlite state database
@@ -557,95 +189,520 @@ enum Commands {
     /// Delegate a browser task (with standing scope/method/checkout preamble and optional
     /// `[browser].sites`) or run `tau browser setup` to register Chrome DevTools MCP.
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
-    Browser {
-        #[command(subcommand)]
-        action: Option<BrowserAction>,
-        #[arg(long, required = true)]
-        profile: Option<String>,
-        /// What to get done
-        #[arg(long, required = true)]
-        task: Option<String>,
-        /// Target page URL
-        #[arg(long)]
-        url: Option<String>,
-        /// Done condition
-        #[arg(long)]
-        done: Option<String>,
-        /// Optional parent job_id when escalating a blocked job to `tau browser`
-        #[arg(long = "retry-of")]
-        retry_of: Option<String>,
-        #[arg(long)]
-        workspace: Option<PathBuf>,
-        #[arg(long)]
-        backend: Option<String>,
-        /// Model for the browser backend (validated against that backend's catalogue)
-        #[arg(long)]
-        model: Option<String>,
-        #[arg(long)]
-        chat_id: Option<i64>,
-        #[arg(
-            long,
-            default_missing_value = "true",
-            num_args = 0..=1,
-            action = ArgAction::Set
-        )]
-        notify: Option<bool>,
-        /// Poll `/jobs/{job_id}` until the background job finishes
-        #[arg(long, default_value_t = false)]
-        wait: bool,
-        #[arg(long)]
-        token_name: Option<String>,
-        /// Optional env var name holding the Bearer token directly
-        #[arg(long)]
-        token_env: Option<String>,
-    },
+    Browser(Box<BrowserArgs>),
     /// A2A peer comms over Tailscale/HTTP (`list`, `ping`, `card`, `comment`, `status`, `delegate`)
     Peer {
         #[command(subcommand)]
         action: PeerAction,
     },
     /// Draft, zero-PII scrub, and file bug reports privately to a peer board or publicly to GitHub
-    Report {
-        /// Short single-line bug report title
-        #[arg(long)]
-        title: String,
-        /// Observed behavior & concrete proof (inline text; mutually exclusive with --observed-file)
-        #[arg(long)]
-        observed: Option<String>,
-        /// Read observed behavior & proof from a file
-        #[arg(long)]
-        observed_file: Option<PathBuf>,
-        /// Optional minimal reproduction steps
-        #[arg(long)]
-        repro: Option<String>,
-        /// Optional security or invariant impact summary
-        #[arg(long)]
-        impact: Option<String>,
-        /// Optional unverified fix hypothesis (labeled for skeptical triage)
-        #[arg(long)]
-        hypothesis: Option<String>,
-        /// Target GitHub repository (OWNER/REPO) for --github mode
-        #[arg(long, default_value = DEFAULT_REPORT_REPO)]
-        repo: String,
-        /// Private fleet mode: file scrubbed report as an idempotent board card on a configured peer
-        #[arg(long)]
-        peer: Option<String>,
-        /// Public OSS mode: check open issues, print scrubbed draft + pre-filled new-issue URL (requires --confirm to create)
-        #[arg(long, default_value_t = false)]
-        github: bool,
-        /// Confirm public GitHub issue creation via `gh issue create` (only valid with --github; blocked in orchestrator mode)
-        #[arg(long, default_value_t = false)]
-        confirm: bool,
-        /// Emit machine-readable JSON output
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
+    Report(Box<ReportArgs>),
     /// Pause background dispatch in tau.sqlite
     Pause,
     /// Resume background dispatch in tau.sqlite
     Resume,
     /// Print hub status from tau.sqlite
     Status,
+}
+
+#[derive(Debug, Args)]
+struct InitArgs {
+    /// Your numeric Telegram user ID (ask @userinfobot)
+    #[arg(long)]
+    telegram_user_id: Option<i64>,
+    /// Starter workspace directory
+    #[arg(long, default_value = "~/tau-workspaces/default")]
+    workspace: PathBuf,
+    /// Overwrite existing config/secrets/workspace files
+    #[arg(long, default_value_t = false)]
+    force: bool,
+}
+
+#[derive(Debug, Args)]
+struct UsageArgs {
+    /// Emit machine-readable UsageReport JSON
+    #[arg(long, default_value_t = false)]
+    json: bool,
+    /// Render a 2x Retina PNG usage card and write it to PATH
+    #[arg(long, value_name = "PATH")]
+    png: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct DoctorArgs {
+    /// Emit machine-readable JSON report
+    #[arg(long, default_value_t = false)]
+    json: bool,
+    /// Sync stale/missing managed workspace instruction blocks (GEMINI.md / CLAUDE.md) before auditing
+    #[arg(long, default_value_t = false)]
+    sync_docs: bool,
+    /// Run opt-in live instruction-delivery probes against configured interactive backends
+    #[arg(long, default_value_t = false)]
+    probe_instructions: bool,
+}
+
+#[derive(Debug, Args)]
+struct SyncDocsArgs {
+    /// Restrict sync to a single profile name
+    #[arg(long)]
+    profile: Option<String>,
+    /// Check what would change without writing any files
+    #[arg(long, default_value_t = false)]
+    dry_run: bool,
+    /// Emit machine-readable JSON report
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct InsightsArgs {
+    /// Lookback window in days
+    #[arg(long, default_value_t = 30)]
+    days: u32,
+    /// Emit machine-readable JSON report
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct SelftestArgs {
+    /// Restrict self-test to a single profile name
+    #[arg(long)]
+    profile: Option<String>,
+    /// Show or evaluate weekly canary capability tour plans for secondary backends
+    #[arg(long, default_value_t = false)]
+    canary: bool,
+    /// Emit machine-readable JSON report
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct TriggerArgs {
+    #[arg(long)]
+    profile: String,
+    #[arg(long, default_value = "active_chat")]
+    target: String,
+    #[arg(long)]
+    prompt: String,
+    #[arg(long, default_value = "timer")]
+    source: String,
+    #[arg(long)]
+    token_name: Option<String>,
+    #[arg(long)]
+    idempotency_key: Option<String>,
+    /// Prefix for period-scoped idempotency key (requires `--idempotency-period`)
+    #[arg(long)]
+    idempotency_prefix: Option<String>,
+    /// Idempotency period in hub timezone: daily | hourly | weekly
+    #[arg(long)]
+    idempotency_period: Option<String>,
+    /// Optional inclusive expiry date (YYYY-MM-DD in hub timezone); exit 0 if past
+    #[arg(long)]
+    until: Option<String>,
+    /// Optional deterministic gate shell command
+    #[arg(long)]
+    gate: Option<String>,
+    /// Gate evaluation mode: exit-code | json-key-change | int-gt-zero
+    #[arg(long, default_value = "exit-code")]
+    gate_mode: String,
+    /// Dot-separated JSON key path for `--gate-mode json-key-change`
+    #[arg(long)]
+    gate_json_key: Option<String>,
+    /// Persistent gate state name in tau.sqlite for `--gate-mode json-key-change`
+    #[arg(long)]
+    gate_state: Option<String>,
+    /// Block until the triggered turn finishes and print its response JSON
+    #[arg(long, default_value_t = false)]
+    wait: bool,
+    #[arg(
+        long,
+        default_value_t = true,
+        default_missing_value = "true",
+        num_args = 0..=1,
+        action = ArgAction::Set
+    )]
+    respect_quiet_hours: bool,
+    #[arg(
+        long,
+        default_value_t = true,
+        default_missing_value = "true",
+        num_args = 0..=1,
+        action = ArgAction::Set
+    )]
+    suppress_no_reply: bool,
+    #[arg(long, default_value_t = false)]
+    allow_fresh: bool,
+    /// Escalate after N consecutive trigger errors (tracks streak in tau.sqlite hub_kv)
+    #[arg(long)]
+    on_consecutive_errors: Option<u32>,
+    /// File ONE deduplicated `ready` card on board.sqlite when consecutive errors reach threshold
+    #[arg(long, default_value_t = false)]
+    file_card: bool,
+    /// Optional override path to board.sqlite for `--file-card`
+    #[arg(long)]
+    board_db: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct DelegateArgs {
+    #[arg(long)]
+    profile: String,
+    #[arg(long)]
+    prompt: String,
+    #[arg(long)]
+    workspace: Option<PathBuf>,
+    #[arg(long)]
+    backend: Option<String>,
+    /// Model for the chosen backend (validated against that backend's catalogue; see `tau models`)
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    chat_id: Option<i64>,
+    #[arg(
+        long,
+        default_value_t = true,
+        default_missing_value = "true",
+        num_args = 0..=1,
+        action = ArgAction::Set
+    )]
+    notify: bool,
+    /// Optional shell verification command run in worker workspace after turn finishes (exit 0 = pass)
+    #[arg(long = "verify")]
+    verify_cmd: Option<String>,
+    /// Optional acceptance criteria included in worker prompt and continuation nudges
+    #[arg(long = "done-when")]
+    done_when: Option<String>,
+    /// Optional per-job max warm-session nudges override (capped at 3)
+    #[arg(long = "max-nudges")]
+    max_nudges: Option<u8>,
+    /// Optional parent job_id when re-delegating a failed/stalled attempt
+    #[arg(long = "retry-of")]
+    retry_of: Option<String>,
+    /// Optional cohort ID grouping parallel jobs into one combined orchestrator wake-up
+    #[arg(long = "cohort")]
+    cohort_id: Option<String>,
+    /// Optional Kanban board card ID linked to this job (receives `--verify` proofs in `task_proofs`)
+    #[arg(long = "card-id")]
+    card_id: Option<String>,
+    /// Poll `/jobs/{job_id}` until the background job finishes
+    #[arg(long, default_value_t = false)]
+    wait: bool,
+    #[arg(long)]
+    token_name: Option<String>,
+    /// Optional env var name holding the Bearer token directly
+    #[arg(long)]
+    token_env: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct ConsultArgs {
+    #[arg(long)]
+    profile: String,
+    /// Backend to consult (defaults to the profile chain); quota errors fall back down the chain
+    #[arg(long)]
+    backend: Option<String>,
+    /// Model for `--backend` (e.g. `gpt-6.3-astra` on codex)
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    prompt: String,
+    /// Per-attempt timeout in seconds (default 300)
+    #[arg(long = "timeout")]
+    timeout_secs: Option<u64>,
+    #[arg(long, default_value_t = false)]
+    json: bool,
+    #[arg(long)]
+    token_name: Option<String>,
+    #[arg(long)]
+    token_env: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct ModelsArgs {
+    #[arg(long)]
+    backend: Option<String>,
+    /// Case-insensitive filter (e.g. `astra`, `deepseek flash`)
+    #[arg(long)]
+    search: Option<String>,
+    #[arg(long, default_value_t = false)]
+    refresh: bool,
+    #[arg(long, default_value_t = 40)]
+    limit: usize,
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct SendArgs {
+    #[arg(long)]
+    profile: String,
+    #[arg(long)]
+    text: String,
+    #[arg(long)]
+    chat_id: Option<i64>,
+    #[arg(
+        long,
+        default_value_t = true,
+        default_missing_value = "true",
+        num_args = 0..=1,
+        action = ArgAction::Set
+    )]
+    respect_quiet_hours: bool,
+    #[arg(long)]
+    idempotency_key: Option<String>,
+    #[arg(long)]
+    token_name: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct SendMediaArgs {
+    #[arg(long)]
+    profile: String,
+    /// Media kind: photo | document | video
+    #[arg(long)]
+    kind: String,
+    #[arg(long)]
+    path: PathBuf,
+    #[arg(long)]
+    caption: Option<String>,
+    /// Optional JPEG thumbnail path (<= 200 KiB) when `--kind video`
+    #[arg(long)]
+    thumbnail: Option<PathBuf>,
+    #[arg(long)]
+    chat_id: Option<i64>,
+    #[arg(long)]
+    token_name: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct WatchArgs {
+    #[arg(long)]
+    file: PathBuf,
+    #[arg(long)]
+    pattern: String,
+    #[arg(long, default_value_t = false)]
+    ignore_case: bool,
+    #[arg(long, default_value_t = false)]
+    from_start: bool,
+    #[arg(long, default_value_t = 500)]
+    poll_interval_ms: u64,
+    #[arg(long)]
+    profile: String,
+    #[arg(long, default_value = "isolated")]
+    target: String,
+    #[arg(long, default_value = "New matched log event:\n{{line}}")]
+    prompt_template: String,
+    #[arg(long, default_value = "watch")]
+    source: String,
+    #[arg(long, default_value_t = false)]
+    no_fence: bool,
+    #[arg(long)]
+    token_name: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct SearchArgs {
+    /// Search query text
+    query: String,
+    /// Override path to memory.sqlite database
+    #[arg(long)]
+    db: Option<PathBuf>,
+    /// Filter by profile name
+    #[arg(long)]
+    profile: Option<String>,
+    /// Filter by source: all | turn | workspace | board
+    #[arg(long, default_value = "all")]
+    source: String,
+    /// Only include records updated within duration (e.g. 30d, 12h)
+    #[arg(long)]
+    since: Option<String>,
+    /// Maximum number of hits to return
+    #[arg(long, default_value_t = 8)]
+    limit: usize,
+    /// Emit machine-readable JSON
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct CiWatchArgs {
+    /// GitHub repository (owner/repo); defaults to hub.update_repo or current gh repo
+    #[arg(long)]
+    repo: Option<String>,
+    /// Specific GitHub Actions run ID (defaults to latest run on --branch)
+    #[arg(long)]
+    run_id: Option<String>,
+    /// Branch filter when resolving the latest run
+    #[arg(long)]
+    branch: Option<String>,
+    /// Poll interval in seconds while run is in progress (0 = single check)
+    #[arg(long, default_value_t = 0)]
+    poll_secs: u64,
+    /// Maximum seconds to wait when polling
+    #[arg(long, default_value_t = 900)]
+    timeout_secs: u64,
+    /// Emit machine-readable JSON verdict
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct ReviewArgs {
+    #[command(subcommand)]
+    action: Option<ReviewAction>,
+    /// Profile name to review (required when no subcommand is given)
+    #[arg(long)]
+    profile: Option<String>,
+    /// Optional focus topic for the review
+    #[arg(long)]
+    focus: Option<String>,
+    /// Consolidate durable notes across MEMORY.md and recent daily logs
+    #[arg(long, default_value_t = false)]
+    consolidate: bool,
+    /// Optional scoped HTTP token name
+    #[arg(long)]
+    token_name: Option<String>,
+    /// Emit machine-readable JSON
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct UpdateArgs {
+    /// GitHub repository (owner/repo) for Releases
+    #[arg(long)]
+    repo: Option<String>,
+    /// Specific release tag to install (defaults to latest release)
+    #[arg(long)]
+    version: Option<String>,
+    /// Build and install from a local tau source directory
+    #[arg(long)]
+    from_source: Option<PathBuf>,
+    /// Install from a local prebuilt binary path
+    #[arg(long)]
+    from_binary: Option<PathBuf>,
+    /// Expected SHA-256 hex digest (optional for --from-binary)
+    #[arg(long)]
+    sha256: Option<String>,
+    /// Destination binary path (defaults to current executable)
+    #[arg(long)]
+    install_path: Option<PathBuf>,
+    /// Override release target triple (e.g. aarch64-apple-darwin, aarch64-unknown-linux-gnu)
+    #[arg(long)]
+    target: Option<String>,
+    /// Check for updates without installing or restarting
+    #[arg(long, default_value_t = false)]
+    check: bool,
+    /// Force reinstall even if already at the target version
+    #[arg(long, default_value_t = false)]
+    force: bool,
+    /// Skip restarting the background LaunchAgent / systemd user service
+    #[arg(long, default_value_t = false)]
+    no_restart: bool,
+    /// Spawn a detached background restart after a 2s delay (safe when invoked by an agent inside tau).
+    /// Enabled automatically when tau update detects it is running inside the tau service.
+    #[arg(long, default_value_t = false)]
+    detach_restart: bool,
+    /// Never auto-switch to a detached restart, even when invoked from inside the tau service
+    #[arg(long, default_value_t = false)]
+    no_auto_detach: bool,
+    /// Skip waiting for active background jobs to drain before restarting
+    #[arg(long, default_value_t = false)]
+    no_wait_jobs: bool,
+    /// Maximum seconds to wait for active background jobs to drain before restarting anyway (default: hub.update_job_wait_secs or 600)
+    #[arg(long)]
+    wait_jobs_timeout: Option<u64>,
+    /// Override service name (macOS LaunchAgent label or Linux systemd --user unit)
+    #[arg(long)]
+    service: Option<String>,
+    /// macOS codesign identity (e.g. tau-local) to preserve TCC/Local Network grants across updates
+    #[arg(long)]
+    codesign_identity: Option<String>,
+    /// Skip running `<new-binary> --config <path> check-config` before swapping
+    #[arg(long, default_value_t = false)]
+    skip_config_check: bool,
+}
+
+#[derive(Debug, Args)]
+struct BrowserArgs {
+    #[command(subcommand)]
+    action: Option<BrowserAction>,
+    #[arg(long, required = true)]
+    profile: Option<String>,
+    /// What to get done
+    #[arg(long, required = true)]
+    task: Option<String>,
+    /// Target page URL
+    #[arg(long)]
+    url: Option<String>,
+    /// Done condition
+    #[arg(long)]
+    done: Option<String>,
+    /// Optional parent job_id when escalating a blocked job to `tau browser`
+    #[arg(long = "retry-of")]
+    retry_of: Option<String>,
+    #[arg(long)]
+    workspace: Option<PathBuf>,
+    #[arg(long)]
+    backend: Option<String>,
+    /// Model for the browser backend (validated against that backend's catalogue)
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    chat_id: Option<i64>,
+    #[arg(
+        long,
+        default_missing_value = "true",
+        num_args = 0..=1,
+        action = ArgAction::Set
+    )]
+    notify: Option<bool>,
+    /// Poll `/jobs/{job_id}` until the background job finishes
+    #[arg(long, default_value_t = false)]
+    wait: bool,
+    #[arg(long)]
+    token_name: Option<String>,
+    /// Optional env var name holding the Bearer token directly
+    #[arg(long)]
+    token_env: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct ReportArgs {
+    /// Short single-line bug report title
+    #[arg(long)]
+    title: String,
+    /// Observed behavior & concrete proof (inline text; mutually exclusive with --observed-file)
+    #[arg(long)]
+    observed: Option<String>,
+    /// Read observed behavior & proof from a file
+    #[arg(long)]
+    observed_file: Option<PathBuf>,
+    /// Optional minimal reproduction steps
+    #[arg(long)]
+    repro: Option<String>,
+    /// Optional security or invariant impact summary
+    #[arg(long)]
+    impact: Option<String>,
+    /// Optional unverified fix hypothesis (labeled for skeptical triage)
+    #[arg(long)]
+    hypothesis: Option<String>,
+    /// Target GitHub repository (OWNER/REPO) for --github mode
+    #[arg(long, default_value = DEFAULT_REPORT_REPO)]
+    repo: String,
+    /// Private fleet mode: file scrubbed report as an idempotent board card on a configured peer
+    #[arg(long)]
+    peer: Option<String>,
+    /// Public OSS mode: check open issues, print scrubbed draft + pre-filled new-issue URL (requires --confirm to create)
+    #[arg(long, default_value_t = false)]
+    github: bool,
+    /// Confirm public GitHub issue creation via `gh issue create` (only valid with --github; blocked in orchestrator mode)
+    #[arg(long, default_value_t = false)]
+    confirm: bool,
+    /// Emit machine-readable JSON output
+    #[arg(long, default_value_t = false)]
+    json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -768,26 +825,29 @@ enum JobAction {
         token_env: Option<String>,
     },
     /// Continue a completed/stopped background job on its saved warm `vendor_session_id` (`POST /jobs/{job_id}/continue`)
-    Continue {
-        /// Completed/stopped background job ID (e.g. `job-1a2b3c4d`)
-        job_id: String,
-        /// Follow-up prompt to run on the saved warm vendor session
-        #[arg(long)]
-        prompt: String,
-        #[arg(long = "verify")]
-        verify_cmd: Option<String>,
-        #[arg(long = "done-when")]
-        done_when: Option<String>,
-        #[arg(long = "max-nudges")]
-        max_nudges: Option<u8>,
-        #[arg(long = "cohort")]
-        cohort_id: Option<String>,
-        #[arg(long)]
-        token_name: Option<String>,
-        /// Optional env var name holding the Bearer token directly
-        #[arg(long)]
-        token_env: Option<String>,
-    },
+    Continue(Box<JobContinueArgs>),
+}
+
+#[derive(Debug, Args)]
+struct JobContinueArgs {
+    /// Completed/stopped background job ID (e.g. `job-1a2b3c4d`)
+    job_id: String,
+    /// Follow-up prompt to run on the saved warm vendor session
+    #[arg(long)]
+    prompt: String,
+    #[arg(long = "verify")]
+    verify_cmd: Option<String>,
+    #[arg(long = "done-when")]
+    done_when: Option<String>,
+    #[arg(long = "max-nudges")]
+    max_nudges: Option<u8>,
+    #[arg(long = "cohort")]
+    cohort_id: Option<String>,
+    #[arg(long)]
+    token_name: Option<String>,
+    /// Optional env var name holding the Bearer token directly
+    #[arg(long)]
+    token_env: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -804,34 +864,7 @@ enum PeerAction {
         json: bool,
     },
     /// File a durable Stigmergy board card on a remote peer hub (`POST /board/cards`)
-    Card {
-        peer: String,
-        #[arg(long)]
-        title: String,
-        #[arg(long)]
-        body: Option<String>,
-        /// Priority: low | normal | high | urgent
-        #[arg(long)]
-        priority: Option<String>,
-        /// Optional initial board status (defaults to ready, or scheduled if --wake-at is set)
-        #[arg(long)]
-        status: Option<String>,
-        #[arg(long)]
-        owner: Option<String>,
-        #[arg(long = "label")]
-        labels: Vec<String>,
-        #[arg(long)]
-        reply_to_peer: Option<String>,
-        #[arg(long)]
-        reply_to_card_id: Option<String>,
-        /// Optional wake/schedule timestamp (Unix seconds, RFC3339, or YYYY-MM-DD)
-        #[arg(long)]
-        wake_at: Option<String>,
-        #[arg(long)]
-        idempotency_key: Option<String>,
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
+    Card(Box<PeerCardArgs>),
     /// Append a durable peer-tagged comment to a remote board card (`POST /board/cards/{id}/comments`)
     Comment {
         peer: String,
@@ -851,40 +884,73 @@ enum PeerAction {
         json: bool,
     },
     /// Delegate a background job to a remote peer hub (`POST /delegate`, optional `--wait`)
-    Delegate {
-        peer: String,
-        #[arg(long)]
-        prompt: String,
-        /// Target profile on the remote peer hub (defaults to peer's `default_profile`)
-        #[arg(long)]
-        profile: Option<String>,
-        #[arg(long)]
-        workspace: Option<String>,
-        #[arg(long)]
-        backend: Option<String>,
-        /// Model for `--backend` on the remote hub (passed through to its `POST /delegate`)
-        #[arg(long)]
-        model: Option<String>,
-        #[arg(
-            long,
-            default_value_t = true,
-            default_missing_value = "true",
-            num_args = 0..=1,
-            action = ArgAction::Set
-        )]
-        notify: bool,
-        /// Poll `GET /jobs/{job_id}` on the remote peer until the job finishes
-        #[arg(long, default_value_t = false)]
-        wait: bool,
-        /// Optional local profile to associate with local `background_jobs` tracking
-        #[arg(long = "local-profile")]
-        local_profile: Option<String>,
-        /// Optional cohort ID grouping this remote peer job with sibling jobs
-        #[arg(long = "cohort")]
-        cohort_id: Option<String>,
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
+    Delegate(Box<PeerDelegateArgs>),
+}
+
+#[derive(Debug, Args)]
+struct PeerCardArgs {
+    peer: String,
+    #[arg(long)]
+    title: String,
+    #[arg(long)]
+    body: Option<String>,
+    /// Priority: low | normal | high | urgent
+    #[arg(long)]
+    priority: Option<String>,
+    /// Optional initial board status (defaults to ready, or scheduled if --wake-at is set)
+    #[arg(long)]
+    status: Option<String>,
+    #[arg(long)]
+    owner: Option<String>,
+    #[arg(long = "label")]
+    labels: Vec<String>,
+    #[arg(long)]
+    reply_to_peer: Option<String>,
+    #[arg(long)]
+    reply_to_card_id: Option<String>,
+    /// Optional wake/schedule timestamp (Unix seconds, RFC3339, or YYYY-MM-DD)
+    #[arg(long)]
+    wake_at: Option<String>,
+    #[arg(long)]
+    idempotency_key: Option<String>,
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct PeerDelegateArgs {
+    peer: String,
+    #[arg(long)]
+    prompt: String,
+    /// Target profile on the remote peer hub (defaults to peer's `default_profile`)
+    #[arg(long)]
+    profile: Option<String>,
+    #[arg(long)]
+    workspace: Option<String>,
+    #[arg(long)]
+    backend: Option<String>,
+    /// Model for `--backend` on the remote hub (passed through to its `POST /delegate`)
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(
+        long,
+        default_value_t = true,
+        default_missing_value = "true",
+        num_args = 0..=1,
+        action = ArgAction::Set
+    )]
+    notify: bool,
+    /// Poll `GET /jobs/{job_id}` on the remote peer until the job finishes
+    #[arg(long, default_value_t = false)]
+    wait: bool,
+    /// Optional local profile to associate with local `background_jobs` tracking
+    #[arg(long = "local-profile")]
+    local_profile: Option<String>,
+    /// Optional cohort ID grouping this remote peer job with sibling jobs
+    #[arg(long = "cohort")]
+    cohort_id: Option<String>,
+    #[arg(long, default_value_t = false)]
+    json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -937,31 +1003,7 @@ enum IntentAction {
 #[derive(Debug, Subcommand)]
 enum ScheduleAction {
     /// Add or update a built-in cron/interval schedule
-    Add {
-        /// Target profile name
-        #[arg(long)]
-        profile: String,
-        /// Cron expression (e.g. `0 17 * * 0`, `@daily`, `@weekly`, or `@every 30m`)
-        #[arg(long)]
-        cron: String,
-        /// User-voice prompt to execute when due
-        #[arg(long)]
-        prompt: String,
-        /// Optional explicit schedule ID (auto-generated if omitted)
-        #[arg(long)]
-        id: Option<String>,
-        /// Execution target: isolated | active_chat
-        #[arg(long, default_value = "isolated")]
-        target: String,
-        /// Optional IANA timezone override (e.g. America/Chicago; defaults to hub.timezone)
-        #[arg(long)]
-        tz: Option<String>,
-        /// Create schedule in disabled state
-        #[arg(long, default_value_t = false)]
-        disabled: bool,
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
+    Add(Box<ScheduleAddArgs>),
     /// List configured built-in schedules
     List {
         #[arg(long)]
@@ -1008,6 +1050,33 @@ enum ScheduleAction {
     },
 }
 
+#[derive(Debug, Args)]
+struct ScheduleAddArgs {
+    /// Target profile name
+    #[arg(long)]
+    profile: String,
+    /// Cron expression (e.g. `0 17 * * 0`, `@daily`, `@weekly`, or `@every 30m`)
+    #[arg(long)]
+    cron: String,
+    /// User-voice prompt to execute when due
+    #[arg(long)]
+    prompt: String,
+    /// Optional explicit schedule ID (auto-generated if omitted)
+    #[arg(long)]
+    id: Option<String>,
+    /// Execution target: isolated | active_chat
+    #[arg(long, default_value = "isolated")]
+    target: String,
+    /// Optional IANA timezone override (e.g. America/Chicago; defaults to hub.timezone)
+    #[arg(long)]
+    tz: Option<String>,
+    /// Create schedule in disabled state
+    #[arg(long, default_value_t = false)]
+    disabled: bool,
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
 #[derive(Debug, Subcommand)]
 enum KvAction {
     /// Get a value from the namespace (exits non-zero if missing)
@@ -1037,55 +1106,11 @@ enum KvAction {
 }
 
 #[derive(Debug, Subcommand)]
-#[allow(clippy::large_enum_variant)]
 enum BoardAction {
     /// Create a new task card
-    Create {
-        #[arg(long)]
-        title: String,
-        #[arg(long)]
-        id: Option<String>,
-        #[arg(long, default_value = "")]
-        notes: String,
-        #[arg(long, default_value = "")]
-        assignee: String,
-        #[arg(long, default_value = "normal")]
-        priority: String,
-        #[arg(long)]
-        origin: Option<String>,
-        #[arg(long = "label")]
-        labels: Vec<String>,
-        #[arg(long = "parent")]
-        parents: Vec<String>,
-        /// Schedule card for a future time (RFC3339, Unix seconds, or YYYY-MM-DD)
-        #[arg(long)]
-        schedule: Option<String>,
-        /// Optional deadline (RFC3339, Unix seconds, or YYYY-MM-DD)
-        #[arg(long)]
-        deadline: Option<String>,
-        #[arg(long)]
-        idempotency_key: Option<String>,
-        #[arg(long)]
-        status: Option<String>,
-        /// Optional shell verification command whose result is recorded in `task_proofs`
-        #[arg(long = "verify")]
-        verify_cmd: Option<String>,
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
+    Create(Box<BoardCreateArgs>),
     /// List task cards with optional status/assignee/label filters
-    List {
-        #[arg(long)]
-        status: Option<String>,
-        #[arg(long)]
-        assignee: Option<String>,
-        #[arg(long)]
-        label: Option<String>,
-        #[arg(long, default_value_t = false)]
-        json: bool,
-        #[arg(long, default_value_t = false)]
-        exit_nonzero_if_empty: bool,
-    },
+    List(Box<BoardListArgs>),
     /// Show full details of a task card
     Show {
         id: String,
@@ -1093,93 +1118,23 @@ enum BoardAction {
         json: bool,
     },
     /// Atomically claim a ready card with a lease
-    Claim {
-        id: String,
-        #[arg(long)]
-        worker: String,
-        #[arg(long, default_value_t = 1800)]
-        lease_secs: u64,
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
+    Claim(Box<BoardClaimArgs>),
     /// Mark a card done (enforces require-proof and promotes unblocked children)
-    Complete {
-        id: String,
-        #[arg(long)]
-        proof: Option<String>,
-        #[arg(long)]
-        summary: Option<String>,
-        #[arg(long, default_value = "cli")]
-        actor: String,
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
+    Complete(Box<BoardCompleteArgs>),
     /// Append a comment to a card
-    Comment {
-        id: String,
-        text: String,
-        #[arg(long, default_value = "cli")]
-        author: String,
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
+    Comment(Box<BoardCommentArgs>),
     /// Add or remove labels on a card
-    Label {
-        id: String,
-        #[arg(long = "add")]
-        add: Vec<String>,
-        #[arg(long = "rm")]
-        rm: Vec<String>,
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
+    Label(Box<BoardLabelArgs>),
     /// Reschedule a card to a new timestamp (RFC3339, Unix seconds, or YYYY-MM-DD)
-    Redate {
-        id: String,
-        #[arg(long)]
-        at: String,
-        #[arg(long, default_value = "cli")]
-        actor: String,
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
+    Redate(Box<BoardRedateArgs>),
     /// Move a blocked or triage card back to ready (or todo if parents unfinished)
-    Unblock {
-        id: String,
-        #[arg(long, default_value = "cli")]
-        actor: String,
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
+    Unblock(Box<BoardUnblockArgs>),
     /// Explicitly record owner approval for a card (required for untrusted:* cards; local owner CLI only)
-    Approve {
-        id: String,
-        #[arg(long)]
-        note: Option<String>,
-        #[arg(long, default_value = "owner:cli")]
-        actor: String,
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
+    Approve(Box<BoardApproveArgs>),
     /// Record an answer comment on a card and unblock it
-    Answer {
-        id: String,
-        text: String,
-        #[arg(long, default_value = "cli")]
-        actor: String,
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
+    Answer(Box<BoardAnswerArgs>),
     /// Quarantine an untrusted or suspicious card for owner approval
-    Quarantine {
-        id: String,
-        #[arg(long)]
-        reason: String,
-        #[arg(long, default_value = "needs-approval")]
-        label: String,
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
+    Quarantine(Box<BoardQuarantineArgs>),
     /// Release all running leases held by a worker prefix back to ready
     Release {
         #[arg(long)]
@@ -1213,14 +1168,163 @@ enum BoardAction {
         count: bool,
     },
     /// Idempotently import cards from a legacy SQLite kanban DB
-    ImportHermes {
-        #[arg(long)]
-        kanban_db: PathBuf,
-        #[arg(long)]
-        meta_db: Option<PathBuf>,
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
+    ImportHermes(Box<BoardImportHermesArgs>),
+}
+
+#[derive(Debug, Args)]
+struct BoardCreateArgs {
+    #[arg(long)]
+    title: String,
+    #[arg(long)]
+    id: Option<String>,
+    #[arg(long, default_value = "")]
+    notes: String,
+    #[arg(long, default_value = "")]
+    assignee: String,
+    #[arg(long, default_value = "normal")]
+    priority: String,
+    #[arg(long)]
+    origin: Option<String>,
+    #[arg(long = "label")]
+    labels: Vec<String>,
+    #[arg(long = "parent")]
+    parents: Vec<String>,
+    /// Schedule card for a future time (RFC3339, Unix seconds, or YYYY-MM-DD)
+    #[arg(long)]
+    schedule: Option<String>,
+    /// Optional deadline (RFC3339, Unix seconds, or YYYY-MM-DD)
+    #[arg(long)]
+    deadline: Option<String>,
+    #[arg(long)]
+    idempotency_key: Option<String>,
+    #[arg(long)]
+    status: Option<String>,
+    /// Optional shell verification command whose result is recorded in `task_proofs`
+    #[arg(long = "verify")]
+    verify_cmd: Option<String>,
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct BoardListArgs {
+    #[arg(long)]
+    status: Option<String>,
+    #[arg(long)]
+    assignee: Option<String>,
+    #[arg(long)]
+    label: Option<String>,
+    #[arg(long, default_value_t = false)]
+    json: bool,
+    #[arg(long, default_value_t = false)]
+    exit_nonzero_if_empty: bool,
+}
+
+#[derive(Debug, Args)]
+struct BoardClaimArgs {
+    id: String,
+    #[arg(long)]
+    worker: String,
+    #[arg(long, default_value_t = 1800)]
+    lease_secs: u64,
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct BoardCompleteArgs {
+    id: String,
+    #[arg(long)]
+    proof: Option<String>,
+    #[arg(long)]
+    summary: Option<String>,
+    #[arg(long, default_value = "cli")]
+    actor: String,
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct BoardCommentArgs {
+    id: String,
+    text: String,
+    #[arg(long, default_value = "cli")]
+    author: String,
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct BoardLabelArgs {
+    id: String,
+    #[arg(long = "add")]
+    add: Vec<String>,
+    #[arg(long = "rm")]
+    rm: Vec<String>,
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct BoardRedateArgs {
+    id: String,
+    #[arg(long)]
+    at: String,
+    #[arg(long, default_value = "cli")]
+    actor: String,
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct BoardUnblockArgs {
+    id: String,
+    #[arg(long, default_value = "cli")]
+    actor: String,
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct BoardApproveArgs {
+    id: String,
+    #[arg(long)]
+    note: Option<String>,
+    #[arg(long, default_value = "owner:cli")]
+    actor: String,
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct BoardAnswerArgs {
+    id: String,
+    text: String,
+    #[arg(long, default_value = "cli")]
+    actor: String,
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct BoardQuarantineArgs {
+    id: String,
+    #[arg(long)]
+    reason: String,
+    #[arg(long, default_value = "needs-approval")]
+    label: String,
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct BoardImportHermesArgs {
+    #[arg(long)]
+    kanban_db: PathBuf,
+    #[arg(long)]
+    meta_db: Option<PathBuf>,
+    #[arg(long, default_value_t = false)]
+    json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1272,19 +1376,7 @@ enum ReviewAction {
 #[derive(Debug, Subcommand)]
 enum MemoryAction {
     /// Full-text search across workspace notes, turns, and board cards (dual FTS5 + decay + MMR)
-    Search {
-        query: String,
-        #[arg(long)]
-        profile: Option<String>,
-        #[arg(long, default_value = "all")]
-        source: String,
-        #[arg(long)]
-        since: Option<String>,
-        #[arg(long, default_value_t = 8)]
-        limit: usize,
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
+    Search(Box<MemorySearchArgs>),
     /// Incrementally reindex workspace Markdown files and optional board.sqlite
     Reindex {
         #[arg(long)]
@@ -1336,17 +1428,32 @@ enum MemoryAction {
     },
 }
 
+#[derive(Debug, Args)]
+struct MemorySearchArgs {
+    query: String,
+    #[arg(long)]
+    profile: Option<String>,
+    #[arg(long, default_value = "all")]
+    source: String,
+    #[arg(long)]
+    since: Option<String>,
+    #[arg(long, default_value_t = 8)]
+    limit: usize,
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tau::selfcheck::register_cli_validator(validate_tau_command_argv);
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
 
-    if let Commands::Init {
-        telegram_user_id,
-        workspace,
-        force,
-    } = cli.command
-    {
+    if let Commands::Init(args) = cli.command {
+        let InitArgs {
+            telegram_user_id,
+            workspace,
+            force,
+        } = *args;
         let summary = run_init(&InitOptions {
             config_path: cli.config,
             workspace_dir: workspace,
@@ -1477,12 +1584,10 @@ async fn main() -> Result<()> {
     }
 
     // Handle `tau browser setup` before strict config loading so `--cdp-url` works standalone.
-    if let Commands::Browser {
-        action: Some(action),
-        ..
-    } = cli.command
-    {
-        return run_browser_command(&cli.config, action).await;
+    if let Commands::Browser(ref mut args) = cli.command {
+        if let Some(action) = args.action.take() {
+            return run_browser_command(&cli.config, action).await;
+        }
     }
 
     // Handle `tau skills` before strict config loading so `--dir <PATH>` works standalone.
@@ -1492,20 +1597,20 @@ async fn main() -> Result<()> {
 
     // Handle `tau report` before strict config loading so draft / `--github` modes work standalone
     // (only `--peer <name>` requires loading config.toml to resolve peer URL + token).
-    if let Commands::Report {
-        title,
-        observed,
-        observed_file,
-        repro,
-        impact,
-        hypothesis,
-        repo,
-        peer,
-        github,
-        confirm,
-        json: as_json,
-    } = cli.command
-    {
+    if let Commands::Report(args) = cli.command {
+        let ReportArgs {
+            title,
+            observed,
+            observed_file,
+            repro,
+            impact,
+            hypothesis,
+            repo,
+            peer,
+            github,
+            confirm,
+            json: as_json,
+        } = *args;
         return run_report_command(
             &cli.config,
             title,
@@ -1524,12 +1629,12 @@ async fn main() -> Result<()> {
     }
 
     // Handle `tau doctor` with best-effort config load so broken configs produce a clean FAIL audit.
-    if let Commands::Doctor {
-        json: as_json,
-        sync_docs,
-        probe_instructions,
-    } = cli.command
-    {
+    if let Commands::Doctor(args) = cli.command {
+        let DoctorArgs {
+            json: as_json,
+            sync_docs,
+            probe_instructions,
+        } = *args;
         if sync_docs {
             if let Ok(expanded) = expand_tilde(&cli.config) {
                 if let Ok(cfg) = ResolvedConfig::load(&expanded) {
@@ -1559,51 +1664,51 @@ async fn main() -> Result<()> {
     if let Commands::Memory { db, action } = cli.command {
         return run_memory_command(db, &cli.config, action);
     }
-    if let Commands::Search {
-        query,
-        db,
-        profile,
-        source,
-        since,
-        limit,
-        json,
-    } = cli.command
-    {
+    if let Commands::Search(args) = cli.command {
+        let SearchArgs {
+            query,
+            db,
+            profile,
+            source,
+            since,
+            limit,
+            json,
+        } = *args;
         return run_memory_command(
             db,
             &cli.config,
-            MemoryAction::Search {
+            MemoryAction::Search(Box::new(MemorySearchArgs {
                 query,
                 profile,
                 source,
                 since,
                 limit,
                 json,
-            },
+            })),
         );
     }
 
     // Handle `tau update` before strict config loading so updates work before `tau init` or during config migrations.
-    if let Commands::Update {
-        repo,
-        version,
-        from_source,
-        from_binary,
-        sha256,
-        install_path,
-        target,
-        check,
-        force,
-        no_restart,
-        detach_restart,
-        no_auto_detach,
-        no_wait_jobs,
-        wait_jobs_timeout,
-        service,
-        codesign_identity,
-        skip_config_check,
-    } = cli.command
-    {
+    if let Commands::Update(args) = cli.command {
+        let UpdateArgs {
+            repo,
+            version,
+            from_source,
+            from_binary,
+            sha256,
+            install_path,
+            target,
+            check,
+            force,
+            no_restart,
+            detach_restart,
+            no_auto_detach,
+            no_wait_jobs,
+            wait_jobs_timeout,
+            service,
+            codesign_identity,
+            skip_config_check,
+        } = *args;
         let opts = UpdateOptions {
             config_path: cli.config,
             repo,
@@ -1756,7 +1861,8 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Commands::Usage { json: as_json, png } => {
+        Commands::Usage(args) => {
+            let UsageArgs { json: as_json, png } = *args;
             let db = Db::open(&cfg.state_db_path)?;
             let report = collect_usage_report(&cfg, &db).await;
             if let Some(png_path) = png {
@@ -1788,28 +1894,29 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Commands::Trigger {
-            profile,
-            target,
-            mut prompt,
-            source,
-            token_name,
-            idempotency_key,
-            idempotency_prefix,
-            idempotency_period,
-            until,
-            gate,
-            gate_mode,
-            gate_json_key,
-            gate_state,
-            wait,
-            respect_quiet_hours,
-            suppress_no_reply,
-            allow_fresh,
-            on_consecutive_errors,
-            file_card,
-            board_db,
-        } => {
+        Commands::Trigger(args) => {
+            let TriggerArgs {
+                profile,
+                target,
+                mut prompt,
+                source,
+                token_name,
+                idempotency_key,
+                idempotency_prefix,
+                idempotency_period,
+                until,
+                gate,
+                gate_mode,
+                gate_json_key,
+                gate_state,
+                wait,
+                respect_quiet_hours,
+                suppress_no_reply,
+                allow_fresh,
+                on_consecutive_errors,
+                file_card,
+                board_db,
+            } = *args;
             let tz = parse_hub_tz(&cfg.raw.hub.timezone)?;
             let now_utc = Utc::now();
 
@@ -2041,24 +2148,25 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Delegate {
-            profile,
-            prompt,
-            workspace,
-            backend,
-            model,
-            chat_id,
-            notify,
-            verify_cmd,
-            done_when,
-            max_nudges,
-            retry_of,
-            cohort_id,
-            card_id,
-            wait,
-            token_name,
-            token_env,
-        } => {
+        Commands::Delegate(args) => {
+            let DelegateArgs {
+                profile,
+                prompt,
+                workspace,
+                backend,
+                model,
+                chat_id,
+                notify,
+                verify_cmd,
+                done_when,
+                max_nudges,
+                retry_of,
+                cohort_id,
+                card_id,
+                wait,
+                token_name,
+                token_env,
+            } = *args;
             run_delegate(
                 &cfg,
                 DelegateCall {
@@ -2082,22 +2190,26 @@ async fn main() -> Result<()> {
             )
             .await
         }
-        Commands::Browser {
-            action: None,
-            profile,
-            task,
-            url,
-            done,
-            retry_of,
-            workspace,
-            backend,
-            model,
-            chat_id,
-            notify,
-            wait,
-            token_name,
-            token_env,
-        } => {
+        Commands::Browser(args) => {
+            let BrowserArgs {
+                action,
+                profile,
+                task,
+                url,
+                done,
+                retry_of,
+                workspace,
+                backend,
+                model,
+                chat_id,
+                notify,
+                wait,
+                token_name,
+                token_env,
+            } = *args;
+            if action.is_some() {
+                unreachable!();
+            }
             let profile = profile.context("--profile is required for `tau browser --task`")?;
             let task = task.context("--task is required for `tau browser` (or use `tau browser setup ...`)")?;
             let sites = configured_browser_sites(&cfg.raw);
@@ -2126,16 +2238,17 @@ async fn main() -> Result<()> {
             )
             .await
         }
-        Commands::Consult {
-            profile,
-            backend,
-            model,
-            prompt,
-            timeout_secs,
-            json: as_json,
-            token_name,
-            token_env,
-        } => {
+        Commands::Consult(args) => {
+            let ConsultArgs {
+                profile,
+                backend,
+                model,
+                prompt,
+                timeout_secs,
+                json: as_json,
+                token_name,
+                token_env,
+            } = *args;
             let req = json!({
                 "profile": profile,
                 "backend": backend,
@@ -2212,13 +2325,14 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Commands::Models {
-            backend,
-            search,
-            refresh,
-            limit,
-            json: as_json,
-        } => {
+        Commands::Models(args) => {
+            let ModelsArgs {
+                backend,
+                search,
+                refresh,
+                limit,
+                json: as_json,
+            } = *args;
             let dir = tau::models::state_dir(&cfg);
             let wants_openrouter = cfg.raw.backends.iter().any(|(id, b)| {
                 tau::models::ModelFamily::of(b) == tau::models::ModelFamily::OpenRouter
@@ -2446,16 +2560,17 @@ async fn main() -> Result<()> {
                 println!("{text}");
                 Ok(())
             }
-            JobAction::Continue {
-                job_id,
-                prompt,
-                verify_cmd,
-                done_when,
-                max_nudges,
-                cohort_id,
-                token_name,
-                token_env,
-            } => {
+            JobAction::Continue(args) => {
+                let JobContinueArgs {
+                    job_id,
+                    prompt,
+                    verify_cmd,
+                    done_when,
+                    max_nudges,
+                    cohort_id,
+                    token_name,
+                    token_env,
+                } = *args;
                 let clean_id = job_id.trim();
                 if clean_id.is_empty() || clean_id.contains('/') || clean_id.contains("..") {
                     bail!("invalid job_id '{job_id}'");
@@ -2491,14 +2606,15 @@ async fn main() -> Result<()> {
                 Ok(())
             }
         },
-        Commands::Send {
-            profile,
-            text,
-            chat_id,
-            respect_quiet_hours,
-            idempotency_key,
-            token_name,
-        } => {
+        Commands::Send(args) => {
+            let SendArgs {
+                profile,
+                text,
+                chat_id,
+                respect_quiet_hours,
+                idempotency_key,
+                token_name,
+            } = *args;
             let (bind, secret) = resolve_scoped_token(
                 &cfg,
                 token_name.as_deref(),
@@ -2529,15 +2645,16 @@ async fn main() -> Result<()> {
             println!("{resp_text}");
             Ok(())
         }
-        Commands::SendMedia {
-            profile,
-            kind,
-            path,
-            caption,
-            thumbnail,
-            chat_id,
-            token_name,
-        } => {
+        Commands::SendMedia(args) => {
+            let SendMediaArgs {
+                profile,
+                kind,
+                path,
+                caption,
+                thumbnail,
+                chat_id,
+                token_name,
+            } = *args;
             let norm_kind = kind.trim().to_ascii_lowercase();
             if norm_kind != "photo" && norm_kind != "document" && norm_kind != "video" {
                 bail!("invalid --kind '{kind}' (expected photo|document|video)");
@@ -2587,19 +2704,20 @@ async fn main() -> Result<()> {
             println!("{resp_text}");
             Ok(())
         }
-        Commands::Watch {
-            file,
-            pattern,
-            ignore_case,
-            from_start,
-            poll_interval_ms,
-            profile,
-            target,
-            prompt_template,
-            source,
-            no_fence,
-            token_name,
-        } => {
+        Commands::Watch(args) => {
+            let WatchArgs {
+                file,
+                pattern,
+                ignore_case,
+                from_start,
+                poll_interval_ms,
+                profile,
+                target,
+                prompt_template,
+                source,
+                no_fence,
+                token_name,
+            } = *args;
             let expanded_file = expand_tilde(&file)?;
             let validated = validate_watch_path(&expanded_file, &cfg.forbidden_prefixes, &[])?;
             let (bind, secret) = resolve_scoped_token(
@@ -2790,10 +2908,11 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Commands::Insights {
-            days,
-            json: as_json,
-        } => {
+        Commands::Insights(args) => {
+            let InsightsArgs {
+                days,
+                json: as_json,
+            } = *args;
             let db = Db::open(&cfg.state_db_path)?;
             let report = collect_insights_with_config(&db, &cfg, days).await?;
             if as_json {
@@ -2803,11 +2922,12 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Commands::Selftest {
-            profile,
-            canary,
-            json: as_json,
-        } => {
+        Commands::Selftest(args) => {
+            let SelftestArgs {
+                profile,
+                canary,
+                json: as_json,
+            } = *args;
             let report = tau::selfcheck::run_full_selftest(&cfg, profile.as_deref());
             if canary {
                 let plans = tau::selfcheck::build_weekly_canary_plans(&cfg, profile.as_deref());
@@ -2851,14 +2971,15 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Commands::CiWatch {
-            repo,
-            run_id,
-            branch,
-            poll_secs,
-            timeout_secs,
-            json: as_json,
-        } => {
+        Commands::CiWatch(args) => {
+            let CiWatchArgs {
+                repo,
+                run_id,
+                branch,
+                poll_secs,
+                timeout_secs,
+                json: as_json,
+            } = *args;
             let effective_repo = repo.or_else(|| cfg.raw.hub.update_repo.clone());
             let gh_bin = Path::new("gh");
             let target_run_id = match run_id {
@@ -3023,14 +3144,15 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Review {
-            action,
-            profile,
-            focus,
-            consolidate,
-            token_name,
-            json: as_json,
-        } => {
+        Commands::Review(args) => {
+            let ReviewArgs {
+                action,
+                profile,
+                focus,
+                consolidate,
+                token_name,
+                json: as_json,
+            } = *args;
             match action {
                 Some(ReviewAction::Status {
                     profile: filter_profile,
@@ -3147,11 +3269,12 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Commands::SyncDocs {
-            profile,
-            dry_run,
-            json: as_json,
-        } => {
+        Commands::SyncDocs(args) => {
+            let SyncDocsArgs {
+                profile,
+                dry_run,
+                json: as_json,
+            } = *args;
             if let Some(ref prof_name) = profile {
                 if !cfg.raw.profiles.contains_key(prof_name) {
                     bail!("unknown profile '{prof_name}'");
@@ -3188,20 +3311,17 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Peer { action } => run_peer_command(&cfg, action).await,
-        Commands::Init { .. }
+        Commands::Init(_)
         | Commands::Board { .. }
         | Commands::Kv { .. }
         | Commands::Intent { .. }
         | Commands::Schedule { .. }
         | Commands::Skills { .. }
-        | Commands::Report { .. }
-        | Commands::Browser {
-            action: Some(_), ..
-        }
+        | Commands::Report(_)
         | Commands::Memory { .. }
-        | Commands::Search { .. }
-        | Commands::Doctor { .. }
-        | Commands::Update { .. } => unreachable!(),
+        | Commands::Search(_)
+        | Commands::Doctor(_)
+        | Commands::Update(_) => unreachable!(),
         Commands::Run => run_daemon(Arc::new(cfg)).await,
     }
 }
@@ -3233,20 +3353,21 @@ async fn run_peer_command(cfg: &ResolvedConfig, action: PeerAction) -> Result<()
             }
             Ok(())
         }
-        PeerAction::Card {
-            peer,
-            title,
-            body,
-            priority,
-            status,
-            owner,
-            labels,
-            reply_to_peer,
-            reply_to_card_id,
-            wake_at,
-            idempotency_key,
-            json: as_json,
-        } => {
+        PeerAction::Card(args) => {
+            let PeerCardArgs {
+                peer,
+                title,
+                body,
+                priority,
+                status,
+                owner,
+                labels,
+                reply_to_peer,
+                reply_to_card_id,
+                wake_at,
+                idempotency_key,
+                json: as_json,
+            } = *args;
             let client = PeerClient::from_config(cfg, &peer)?;
             let created = client
                 .create_card(&PeerCardRequest {
@@ -3310,19 +3431,20 @@ async fn run_peer_command(cfg: &ResolvedConfig, action: PeerAction) -> Result<()
             }
             Ok(())
         }
-        PeerAction::Delegate {
-            peer,
-            prompt,
-            profile,
-            workspace,
-            backend,
-            model,
-            notify,
-            wait,
-            local_profile,
-            cohort_id,
-            json: as_json,
-        } => {
+        PeerAction::Delegate(args) => {
+            let PeerDelegateArgs {
+                peer,
+                prompt,
+                profile,
+                workspace,
+                backend,
+                model,
+                notify,
+                wait,
+                local_profile,
+                cohort_id,
+                json: as_json,
+            } = *args;
             if !wait {
                 let effective_local_profile = local_profile
                     .clone()
@@ -4336,16 +4458,17 @@ async fn run_schedule_command(
         .unwrap_or_else(|| "UTC".to_string());
 
     match action {
-        ScheduleAction::Add {
-            profile,
-            cron,
-            prompt,
-            id,
-            target,
-            tz,
-            disabled,
-            json: as_json,
-        } => {
+        ScheduleAction::Add(args) => {
+            let ScheduleAddArgs {
+                profile,
+                cron,
+                prompt,
+                id,
+                target,
+                tz,
+                disabled,
+                json: as_json,
+            } = *args;
             let norm_target = target.trim().to_ascii_lowercase();
             if norm_target != "isolated" && norm_target != "active_chat" {
                 bail!("invalid --target '{target}' (expected isolated|active_chat)");
@@ -4682,14 +4805,15 @@ fn run_memory_command(
             }
             Ok(())
         }
-        MemoryAction::Search {
-            query,
-            profile,
-            source,
-            since,
-            limit,
-            json: as_json,
-        } => {
+        MemoryAction::Search(args) => {
+            let MemorySearchArgs {
+                query,
+                profile,
+                source,
+                since,
+                limit,
+                json: as_json,
+            } = *args;
             let db_path = resolve_memory_db_path(explicit_db, maybe_cfg.as_ref())?;
             let store = MemoryStore::open(&db_path)?;
             let since_secs = match since.as_deref() {
@@ -4824,22 +4948,23 @@ async fn run_board_command(
     let store = BoardStore::open(board_db_path)?;
 
     match action {
-        BoardAction::Create {
-            title,
-            id,
-            notes,
-            assignee,
-            priority,
-            origin,
-            labels,
-            parents,
-            schedule,
-            deadline,
-            idempotency_key,
-            status,
-            verify_cmd,
-            json: as_json,
-        } => {
+        BoardAction::Create(args) => {
+            let BoardCreateArgs {
+                title,
+                id,
+                notes,
+                assignee,
+                priority,
+                origin,
+                labels,
+                parents,
+                schedule,
+                deadline,
+                idempotency_key,
+                status,
+                verify_cmd,
+                json: as_json,
+            } = *args;
             if let Some(ref orig) = origin {
                 if tau::bugs::is_reserved_self_heal_origin(orig) {
                     bail!("origin '{orig}' is reserved for daemon self-heal and cannot be forged via CLI");
@@ -4887,13 +5012,14 @@ async fn run_board_command(
             }
             Ok(())
         }
-        BoardAction::List {
-            status,
-            assignee,
-            label,
-            json: as_json,
-            exit_nonzero_if_empty,
-        } => {
+        BoardAction::List(args) => {
+            let BoardListArgs {
+                status,
+                assignee,
+                label,
+                json: as_json,
+                exit_nonzero_if_empty,
+            } = *args;
             let cards = store.list(status.as_deref(), assignee.as_deref(), label.as_deref())?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&cards)?);
@@ -4918,12 +5044,13 @@ async fn run_board_command(
             }
             Ok(())
         }
-        BoardAction::Claim {
-            id,
-            worker,
-            lease_secs,
-            json: as_json,
-        } => {
+        BoardAction::Claim(args) => {
+            let BoardClaimArgs {
+                id,
+                worker,
+                lease_secs,
+                json: as_json,
+            } = *args;
             let claimed = store.claim(&id, &worker, lease_secs)?;
             if as_json {
                 println!(
@@ -4941,13 +5068,14 @@ async fn run_board_command(
             }
             Ok(())
         }
-        BoardAction::Complete {
-            id,
-            proof,
-            summary,
-            actor,
-            json: as_json,
-        } => {
+        BoardAction::Complete(args) => {
+            let BoardCompleteArgs {
+                id,
+                proof,
+                summary,
+                actor,
+                json: as_json,
+            } = *args;
             let card = store.complete(&id, proof.as_deref(), summary.as_deref(), &actor)?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&card)?);
@@ -4956,12 +5084,13 @@ async fn run_board_command(
             }
             Ok(())
         }
-        BoardAction::Comment {
-            id,
-            text,
-            author,
-            json: as_json,
-        } => {
+        BoardAction::Comment(args) => {
+            let BoardCommentArgs {
+                id,
+                text,
+                author,
+                json: as_json,
+            } = *args;
             store.comment(&id, &author, &text)?;
             if as_json {
                 println!(
@@ -4977,12 +5106,13 @@ async fn run_board_command(
             }
             Ok(())
         }
-        BoardAction::Label {
-            id,
-            add,
-            rm,
-            json: as_json,
-        } => {
+        BoardAction::Label(args) => {
+            let BoardLabelArgs {
+                id,
+                add,
+                rm,
+                json: as_json,
+            } = *args;
             if add.is_empty() && rm.is_empty() {
                 bail!("specify at least one --add or --rm label");
             }
@@ -5016,12 +5146,13 @@ async fn run_board_command(
             }
             Ok(())
         }
-        BoardAction::Redate {
-            id,
-            at,
-            actor,
-            json: as_json,
-        } => {
+        BoardAction::Redate(args) => {
+            let BoardRedateArgs {
+                id,
+                at,
+                actor,
+                json: as_json,
+            } = *args;
             let ts = parse_timestamp_arg(&at)?;
             let card = store.redate(&id, ts, &actor)?;
             if as_json {
@@ -5031,11 +5162,12 @@ async fn run_board_command(
             }
             Ok(())
         }
-        BoardAction::Unblock {
-            id,
-            actor,
-            json: as_json,
-        } => {
+        BoardAction::Unblock(args) => {
+            let BoardUnblockArgs {
+                id,
+                actor,
+                json: as_json,
+            } = *args;
             let card = store.unblock(&id, &actor)?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&card)?);
@@ -5044,12 +5176,13 @@ async fn run_board_command(
             }
             Ok(())
         }
-        BoardAction::Approve {
-            id,
-            note,
-            actor,
-            json: as_json,
-        } => {
+        BoardAction::Approve(args) => {
+            let BoardApproveArgs {
+                id,
+                note,
+                actor,
+                json: as_json,
+            } = *args;
             if let Some(reason) = tau::update::detect_agent_approval_context(config_path).await {
                 bail!(
                     "refusing `tau board approve` from non-owner agent/daemon context ({reason}); P0-2 requires a direct local owner shell or Telegram `/board approve {id}`"
@@ -5063,12 +5196,13 @@ async fn run_board_command(
             }
             Ok(())
         }
-        BoardAction::Answer {
-            id,
-            text,
-            actor,
-            json: as_json,
-        } => {
+        BoardAction::Answer(args) => {
+            let BoardAnswerArgs {
+                id,
+                text,
+                actor,
+                json: as_json,
+            } = *args;
             let card = store.answer(&id, &text, &actor)?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&card)?);
@@ -5077,12 +5211,13 @@ async fn run_board_command(
             }
             Ok(())
         }
-        BoardAction::Quarantine {
-            id,
-            reason,
-            label,
-            json: as_json,
-        } => {
+        BoardAction::Quarantine(args) => {
+            let BoardQuarantineArgs {
+                id,
+                reason,
+                label,
+                json: as_json,
+            } = *args;
             store.quarantine(&id, &reason, &label)?;
             if as_json {
                 println!(
@@ -5173,11 +5308,12 @@ async fn run_board_command(
             }
             Ok(())
         }
-        BoardAction::ImportHermes {
-            kanban_db,
-            meta_db,
-            json: as_json,
-        } => {
+        BoardAction::ImportHermes(args) => {
+            let BoardImportHermesArgs {
+                kanban_db,
+                meta_db,
+                json: as_json,
+            } = *args;
             let kanban_expanded = expand_tilde(&kanban_db)?;
             let meta_expanded = match meta_db {
                 Some(p) => Some(expand_tilde(&p)?),
@@ -5805,23 +5941,24 @@ token_env = "TG_TOKEN"
 
         assert_eq!(cli.config, PathBuf::from("/tmp/custom.toml"));
         match cli.command {
-            Commands::Update {
-                repo,
-                version,
-                target,
-                install_path,
-                check,
-                force,
-                no_restart,
-                detach_restart,
-                no_auto_detach,
-                no_wait_jobs,
-                wait_jobs_timeout,
-                service,
-                codesign_identity,
-                skip_config_check,
-                ..
-            } => {
+            Commands::Update(args) => {
+                let UpdateArgs {
+                    repo,
+                    version,
+                    target,
+                    install_path,
+                    check,
+                    force,
+                    no_restart,
+                    detach_restart,
+                    no_auto_detach,
+                    no_wait_jobs,
+                    wait_jobs_timeout,
+                    service,
+                    codesign_identity,
+                    skip_config_check,
+                    ..
+                } = *args;
                 assert_eq!(repo.as_deref(), Some("owner/tau"));
                 assert_eq!(version.as_deref(), Some("v0.2.0"));
                 assert_eq!(target.as_deref(), Some("aarch64-apple-darwin"));
@@ -5846,12 +5983,13 @@ token_env = "TG_TOKEN"
     fn cli_update_auto_detach_flags_default_off() {
         let cli = Cli::try_parse_from(["tau", "update"]).unwrap();
         match cli.command {
-            Commands::Update {
-                no_restart,
-                detach_restart,
-                no_auto_detach,
-                ..
-            } => {
+            Commands::Update(args) => {
+                let UpdateArgs {
+                    no_restart,
+                    detach_restart,
+                    no_auto_detach,
+                    ..
+                } = *args;
                 assert!(!no_restart);
                 assert!(!detach_restart);
                 assert!(!no_auto_detach);
@@ -5882,16 +6020,17 @@ token_env = "TG_TOKEN"
         .unwrap();
 
         match cli.command {
-            Commands::Delegate {
-                profile,
-                prompt,
-                workspace,
-                backend,
-                notify,
-                wait,
-                token_env,
-                ..
-            } => {
+            Commands::Delegate(args) => {
+                let DelegateArgs {
+                    profile,
+                    prompt,
+                    workspace,
+                    backend,
+                    notify,
+                    wait,
+                    token_env,
+                    ..
+                } = *args;
                 assert_eq!(profile, "default");
                 assert_eq!(prompt, "run full test suite");
                 assert_eq!(workspace, Some(PathBuf::from("/tmp/ws")));
@@ -6007,17 +6146,17 @@ token_env = "TG_TOKEN"
         .unwrap();
         match c1.command {
             Commands::Memory {
-                action:
-                    MemoryAction::Search {
-                        query,
-                        profile,
-                        source,
-                        since,
-                        limit,
-                        json,
-                    },
+                action: MemoryAction::Search(args),
                 ..
             } => {
+                let MemorySearchArgs {
+                    query,
+                    profile,
+                    source,
+                    since,
+                    limit,
+                    json,
+                } = *args;
                 assert_eq!(query, "sqlite wal");
                 assert_eq!(profile.as_deref(), Some("default"));
                 assert_eq!(source, "workspace");
@@ -6030,7 +6169,8 @@ token_env = "TG_TOKEN"
 
         let c2 = Cli::try_parse_from(["tau", "search", "deployment", "--limit", "4"]).unwrap();
         match c2.command {
-            Commands::Search { query, limit, .. } => {
+            Commands::Search(args) => {
+                let SearchArgs { query, limit, .. } = *args;
                 assert_eq!(query, "deployment");
                 assert_eq!(limit, 4);
             }
@@ -6040,31 +6180,22 @@ token_env = "TG_TOKEN"
         let c3 = Cli::try_parse_from(["tau", "doctor", "--json"]).unwrap();
         assert!(matches!(
             c3.command,
-            Commands::Doctor {
-                json: true,
-                sync_docs: false,
-                probe_instructions: false,
-            }
+            Commands::Doctor(ref args)
+                if args.json && !args.sync_docs && !args.probe_instructions
         ));
 
         let c3b = Cli::try_parse_from(["tau", "doctor", "--sync-docs"]).unwrap();
         assert!(matches!(
             c3b.command,
-            Commands::Doctor {
-                json: false,
-                sync_docs: true,
-                probe_instructions: false,
-            }
+            Commands::Doctor(ref args)
+                if !args.json && args.sync_docs && !args.probe_instructions
         ));
 
         let c3d = Cli::try_parse_from(["tau", "doctor", "--probe-instructions"]).unwrap();
         assert!(matches!(
             c3d.command,
-            Commands::Doctor {
-                json: false,
-                sync_docs: false,
-                probe_instructions: true,
-            }
+            Commands::Doctor(ref args)
+                if !args.json && !args.sync_docs && args.probe_instructions
         ));
 
         let c3c = Cli::try_parse_from([
@@ -6078,20 +6209,14 @@ token_env = "TG_TOKEN"
         .unwrap();
         assert!(matches!(
             c3c.command,
-            Commands::SyncDocs {
-                profile: Some(ref p),
-                dry_run: true,
-                json: true
-            } if p == "default"
+            Commands::SyncDocs(ref args)
+                if args.profile.as_deref() == Some("default") && args.dry_run && args.json
         ));
 
         let c4 = Cli::try_parse_from(["tau", "insights", "--days", "14", "--json"]).unwrap();
         assert!(matches!(
             c4.command,
-            Commands::Insights {
-                days: 14,
-                json: true
-            }
+            Commands::Insights(ref args) if args.days == 14 && args.json
         ));
 
         let c5 = Cli::try_parse_from([
@@ -6105,11 +6230,8 @@ token_env = "TG_TOKEN"
         .unwrap();
         assert!(matches!(
             c5.command,
-            Commands::Selftest {
-                profile: Some(ref p),
-                canary: true,
-                json: true,
-            } if p == "main"
+            Commands::Selftest(ref args)
+                if args.profile.as_deref() == Some("main") && args.canary && args.json
         ));
 
         let c6 = Cli::try_parse_from([
@@ -6124,16 +6246,15 @@ token_env = "TG_TOKEN"
             "--json",
         ])
         .unwrap();
-        assert!(matches!(
-            c6.command,
-            Commands::CiWatch {
-                repo: Some(ref r),
-                run_id: Some(ref id),
-                poll_secs: 10,
-                json: true,
-                ..
-            } if r == "owner/tau" && id == "12345"
-        ));
+        match c6.command {
+            Commands::CiWatch(args) => {
+                assert_eq!(args.repo.as_deref(), Some("owner/tau"));
+                assert_eq!(args.run_id.as_deref(), Some("12345"));
+                assert_eq!(args.poll_secs, 10);
+                assert!(args.json);
+            }
+            other => panic!("expected CiWatch, got {other:?}"),
+        }
     }
 
     #[test]
@@ -6149,13 +6270,16 @@ token_env = "TG_TOKEN"
         ])
         .unwrap();
         match r1.command {
-            Commands::Review {
-                action: None,
-                profile,
-                focus,
-                consolidate,
-                ..
-            } => {
+            Commands::Review(args) => {
+                let ReviewArgs {
+                    action: None,
+                    profile,
+                    focus,
+                    consolidate,
+                    ..
+                } = *args else {
+                    panic!("expected Review command without subcommand");
+                };
                 assert_eq!(profile.as_deref(), Some("default"));
                 assert_eq!(focus.as_deref(), Some("skills"));
                 assert!(consolidate);
@@ -6167,19 +6291,15 @@ token_env = "TG_TOKEN"
             .unwrap();
         assert!(matches!(
             r2.command,
-            Commands::Review {
-                action: Some(ReviewAction::Status { json: true, .. }),
-                ..
-            }
+            Commands::Review(ref args)
+                if matches!(args.action, Some(ReviewAction::Status { json: true, .. }))
         ));
 
         let r3 = Cli::try_parse_from(["tau", "review", "rollback", "rev-12345678"]).unwrap();
         assert!(matches!(
             r3.command,
-            Commands::Review {
-                action: Some(ReviewAction::Rollback { .. }),
-                ..
-            }
+            Commands::Review(ref args)
+                if matches!(args.action, Some(ReviewAction::Rollback { .. }))
         ));
 
         let b1 = Cli::try_parse_from(["tau", "board", "health", "--json"]).unwrap();
@@ -6207,11 +6327,12 @@ token_env = "TG_TOKEN"
         ])
         .unwrap();
         match t1.command {
-            Commands::Trigger {
-                on_consecutive_errors,
-                file_card,
-                ..
-            } => {
+            Commands::Trigger(args) => {
+                let TriggerArgs {
+                    on_consecutive_errors,
+                    file_card,
+                    ..
+                } = *args;
                 assert_eq!(on_consecutive_errors, Some(3));
                 assert!(file_card);
             }
@@ -6287,16 +6408,17 @@ token_env = "TG_TOKEN"
         .unwrap();
         assert!(matches!(
             br.command,
-            Commands::Browser {
-                action: Some(BrowserAction::Setup {
-                    local: false,
-                    cdp_url: Some(_),
-                    background_new_pages: true,
-                    dry_run: true,
-                    ..
-                }),
-                ..
-            }
+            Commands::Browser(ref args)
+                if matches!(
+                    args.action,
+                    Some(BrowserAction::Setup {
+                        local: false,
+                        cdp_url: Some(_),
+                        background_new_pages: true,
+                        dry_run: true,
+                        ..
+                    })
+                )
         ));
 
         let br_local = Cli::try_parse_from([
@@ -6309,19 +6431,20 @@ token_env = "TG_TOKEN"
         .unwrap();
         assert!(matches!(
             br_local.command,
-            Commands::Browser {
-                action: Some(BrowserAction::Setup {
-                    local: true,
-                    cdp_url: None,
-                    idle_timeout: 600,
-                    set_default: false,
-                    profile: None,
-                    download: false,
-                    dry_run: true,
-                    ..
-                }),
-                ..
-            }
+            Commands::Browser(ref args)
+                if matches!(
+                    args.action,
+                    Some(BrowserAction::Setup {
+                        local: true,
+                        cdp_url: None,
+                        idle_timeout: 600,
+                        set_default: false,
+                        profile: None,
+                        download: false,
+                        dry_run: true,
+                        ..
+                    })
+                )
         ));
 
         let br_local_full = Cli::try_parse_from([
@@ -6343,30 +6466,29 @@ token_env = "TG_TOKEN"
         ])
         .unwrap();
         match br_local_full.command {
-            Commands::Browser {
-                action:
-                    Some(BrowserAction::Setup {
-                        local,
-                        cdp_url,
-                        model,
-                        idle_timeout,
-                        set_default,
-                        profile,
-                        download,
-                        dry_run,
-                        ..
-                    }),
-                ..
-            } => {
-                assert!(local);
-                assert_eq!(cdp_url.as_deref(), Some("http://127.0.0.1:9444"));
-                assert_eq!(model, "mlx-community/custom-vlm");
-                assert_eq!(idle_timeout, 300);
-                assert!(set_default);
-                assert_eq!(profile.as_deref(), Some("work"));
-                assert!(download);
-                assert!(dry_run);
-            }
+            Commands::Browser(args) => match args.action {
+                Some(BrowserAction::Setup {
+                    local,
+                    cdp_url,
+                    model,
+                    idle_timeout,
+                    set_default,
+                    profile,
+                    download,
+                    dry_run,
+                    ..
+                }) => {
+                    assert!(local);
+                    assert_eq!(cdp_url.as_deref(), Some("http://127.0.0.1:9444"));
+                    assert_eq!(model, "mlx-community/custom-vlm");
+                    assert_eq!(idle_timeout, 300);
+                    assert!(set_default);
+                    assert_eq!(profile.as_deref(), Some("work"));
+                    assert!(download);
+                    assert!(dry_run);
+                }
+                other => panic!("unexpected parsed browser action: {other:?}"),
+            },
             other => panic!("unexpected parsed command: {other:?}"),
         }
 
@@ -6380,28 +6502,27 @@ token_env = "TG_TOKEN"
         ])
         .unwrap();
         match br_ssh.command {
-            Commands::Browser {
-                action:
-                    Some(BrowserAction::Setup {
-                        local,
-                        ssh,
-                        remote_cmd,
-                        backend_name,
-                        set_default,
-                        profile,
-                        dry_run,
-                        ..
-                    }),
-                ..
-            } => {
-                assert!(!local);
-                assert_eq!(ssh.as_deref(), Some("user@example-host"));
-                assert_eq!(remote_cmd, DEFAULT_REMOTE_BROWSER_CMD);
-                assert_eq!(backend_name, DEFAULT_REMOTE_BROWSER_BACKEND_NAME);
-                assert!(!set_default);
-                assert_eq!(profile, None);
-                assert!(dry_run);
-            }
+            Commands::Browser(args) => match args.action {
+                Some(BrowserAction::Setup {
+                    local,
+                    ssh,
+                    remote_cmd,
+                    backend_name,
+                    set_default,
+                    profile,
+                    dry_run,
+                    ..
+                }) => {
+                    assert!(!local);
+                    assert_eq!(ssh.as_deref(), Some("user@example-host"));
+                    assert_eq!(remote_cmd, DEFAULT_REMOTE_BROWSER_CMD);
+                    assert_eq!(backend_name, DEFAULT_REMOTE_BROWSER_BACKEND_NAME);
+                    assert!(!set_default);
+                    assert_eq!(profile, None);
+                    assert!(dry_run);
+                }
+                other => panic!("unexpected parsed browser action: {other:?}"),
+            },
             other => panic!("unexpected parsed command: {other:?}"),
         }
 
@@ -6422,28 +6543,27 @@ token_env = "TG_TOKEN"
         ])
         .unwrap();
         match br_ssh_full.command {
-            Commands::Browser {
-                action:
-                    Some(BrowserAction::Setup {
-                        local,
-                        ssh,
-                        remote_cmd,
-                        backend_name,
-                        set_default,
-                        profile,
-                        dry_run,
-                        ..
-                    }),
-                ..
-            } => {
-                assert!(!local);
-                assert_eq!(ssh.as_deref(), Some("mac-alias"));
-                assert_eq!(remote_cmd, "/usr/local/bin/tau-local-browser");
-                assert_eq!(backend_name, "mac_browser");
-                assert!(set_default);
-                assert_eq!(profile.as_deref(), Some("work"));
-                assert!(dry_run);
-            }
+            Commands::Browser(args) => match args.action {
+                Some(BrowserAction::Setup {
+                    local,
+                    ssh,
+                    remote_cmd,
+                    backend_name,
+                    set_default,
+                    profile,
+                    dry_run,
+                    ..
+                }) => {
+                    assert!(!local);
+                    assert_eq!(ssh.as_deref(), Some("mac-alias"));
+                    assert_eq!(remote_cmd, "/usr/local/bin/tau-local-browser");
+                    assert_eq!(backend_name, "mac_browser");
+                    assert!(set_default);
+                    assert_eq!(profile.as_deref(), Some("work"));
+                    assert!(dry_run);
+                }
+                other => panic!("unexpected parsed browser action: {other:?}"),
+            },
             other => panic!("unexpected parsed command: {other:?}"),
         }
 
@@ -6517,18 +6637,20 @@ token_env = "TG_TOKEN"
         .unwrap();
         match p_card.command {
             Commands::Peer {
-                action:
-                    PeerAction::Card {
-                        peer,
-                        title,
-                        body,
-                        priority,
-                        owner,
-                        labels,
-                        json: true,
-                        ..
-                    },
+                action: PeerAction::Card(args),
             } => {
+                let PeerCardArgs {
+                    peer,
+                    title,
+                    body,
+                    priority,
+                    owner,
+                    labels,
+                    json: true,
+                    ..
+                } = *args else {
+                    panic!("expected json=true");
+                };
                 assert_eq!(peer, "peer-alpha");
                 assert_eq!(title, "Run backup");
                 assert_eq!(body.as_deref(), Some("Nightly check"));
@@ -6590,17 +6712,17 @@ token_env = "TG_TOKEN"
         .unwrap();
         match p_delegate.command {
             Commands::Peer {
-                action:
-                    PeerAction::Delegate {
-                        peer,
-                        prompt,
-                        profile,
-                        notify,
-                        wait,
-                        json,
-                        ..
-                    },
+                action: PeerAction::Delegate(args),
             } => {
+                let PeerDelegateArgs {
+                    peer,
+                    prompt,
+                    profile,
+                    notify,
+                    wait,
+                    json,
+                    ..
+                } = *args;
                 assert_eq!(peer, "peer-alpha");
                 assert_eq!(prompt, "Run diagnostics");
                 assert_eq!(profile.as_deref(), Some("worker"));
@@ -6640,22 +6762,23 @@ token_env = "TG_TOKEN"
         .unwrap();
 
         match cli.command {
-            Commands::Browser {
-                action,
-                profile,
-                task,
-                url,
-                done,
-                retry_of,
-                workspace,
-                backend,
-                model,
-                chat_id,
-                notify,
-                wait,
-                token_name,
-                token_env,
-            } => {
+            Commands::Browser(args) => {
+                let BrowserArgs {
+                    action,
+                    profile,
+                    task,
+                    url,
+                    done,
+                    retry_of,
+                    workspace,
+                    backend,
+                    model,
+                    chat_id,
+                    notify,
+                    wait,
+                    token_name,
+                    token_env,
+                } = *args;
                 assert!(action.is_none());
                 assert!(model.is_none());
                 assert_eq!(profile.as_deref(), Some("default"));
@@ -6679,15 +6802,16 @@ token_env = "TG_TOKEN"
     fn cli_browser_defaults_and_requires_task() {
         let cli = Cli::try_parse_from(["tau", "browser", "--profile", "p", "--task", "t"]).unwrap();
         match cli.command {
-            Commands::Browser {
-                action,
-                url,
-                done,
-                backend,
-                notify,
-                wait,
-                ..
-            } => {
+            Commands::Browser(args) => {
+                let BrowserArgs {
+                    action,
+                    url,
+                    done,
+                    backend,
+                    notify,
+                    wait,
+                    ..
+                } = *args;
                 assert!(action.is_none());
                 assert!(url.is_none() && done.is_none() && backend.is_none());
                 assert_eq!(notify, None);
@@ -6720,13 +6844,14 @@ token_env = "TG_TOKEN"
         ])
         .unwrap();
         match cli.command {
-            Commands::Delegate {
-                verify_cmd,
-                done_when,
-                max_nudges,
-                retry_of,
-                ..
-            } => {
+            Commands::Delegate(args) => {
+                let DelegateArgs {
+                    verify_cmd,
+                    done_when,
+                    max_nudges,
+                    retry_of,
+                    ..
+                } = *args;
                 assert_eq!(verify_cmd.as_deref(), Some("cargo test --locked"));
                 assert_eq!(done_when.as_deref(), Some("all tests pass"));
                 assert_eq!(max_nudges, Some(3));
@@ -6747,8 +6872,8 @@ token_env = "TG_TOKEN"
         ])
         .unwrap();
         match br.command {
-            Commands::Browser { retry_of, .. } => {
-                assert_eq!(retry_of.as_deref(), Some("job-abcdef12"));
+            Commands::Browser(args) => {
+                assert_eq!(args.retry_of.as_deref(), Some("job-abcdef12"));
             }
             other => panic!("expected Browser, got {other:?}"),
         }
@@ -6779,19 +6904,20 @@ token_env = "TG_TOKEN"
         ])
         .unwrap();
         match cli.command {
-            Commands::Report {
-                title,
-                observed,
-                observed_file,
-                repro,
-                impact,
-                hypothesis,
-                repo,
-                peer,
-                github,
-                confirm,
-                json,
-            } => {
+            Commands::Report(args) => {
+                let ReportArgs {
+                    title,
+                    observed,
+                    observed_file,
+                    repro,
+                    impact,
+                    hypothesis,
+                    repo,
+                    peer,
+                    github,
+                    confirm,
+                    json,
+                } = *args;
                 assert_eq!(title, "Daemon reload drops active stream");
                 assert_eq!(observed.as_deref(), Some("Exited 1 during stream flush"));
                 assert!(observed_file.is_none());
@@ -6818,13 +6944,14 @@ token_env = "TG_TOKEN"
         ])
         .unwrap();
         match defaults.command {
-            Commands::Report {
-                repo,
-                github,
-                confirm,
-                observed_file,
-                ..
-            } => {
+            Commands::Report(args) => {
+                let ReportArgs {
+                    repo,
+                    github,
+                    confirm,
+                    observed_file,
+                    ..
+                } = *args;
                 assert_eq!(repo, "coyotespike/tau");
                 assert!(!github);
                 assert!(!confirm);
@@ -6864,12 +6991,13 @@ token_env = "TG_TOKEN"
         ])
         .unwrap();
         match del.command {
-            Commands::Delegate {
-                cohort_id,
-                card_id,
-                verify_cmd,
-                ..
-            } => {
+            Commands::Delegate(args) => {
+                let DelegateArgs {
+                    cohort_id,
+                    card_id,
+                    verify_cmd,
+                    ..
+                } = *args;
                 assert_eq!(cohort_id.as_deref(), Some("batch-42"));
                 assert_eq!(card_id.as_deref(), Some("card-99"));
                 assert_eq!(verify_cmd.as_deref(), Some("cargo test --locked"));
@@ -6892,15 +7020,15 @@ token_env = "TG_TOKEN"
         .unwrap();
         match cont.command {
             Commands::Job {
-                action:
-                    JobAction::Continue {
-                        job_id,
-                        prompt,
-                        verify_cmd,
-                        cohort_id,
-                        ..
-                    },
+                action: JobAction::Continue(args),
             } => {
+                let JobContinueArgs {
+                    job_id,
+                    prompt,
+                    verify_cmd,
+                    cohort_id,
+                    ..
+                } = *args;
                 assert_eq!(job_id, "job-deadbeef");
                 assert_eq!(prompt, "finish step 2");
                 assert_eq!(verify_cmd.as_deref(), Some("echo ok"));
@@ -6924,14 +7052,14 @@ token_env = "TG_TOKEN"
         .unwrap();
         match peer_del.command {
             Commands::Peer {
-                action:
-                    PeerAction::Delegate {
-                        peer,
-                        local_profile,
-                        cohort_id,
-                        ..
-                    },
+                action: PeerAction::Delegate(args),
             } => {
+                let PeerDelegateArgs {
+                    peer,
+                    local_profile,
+                    cohort_id,
+                    ..
+                } = *args;
                 assert_eq!(peer, "peer-alpha");
                 assert_eq!(local_profile.as_deref(), Some("main"));
                 assert_eq!(cohort_id.as_deref(), Some("cross-1"));
@@ -6951,10 +7079,10 @@ token_env = "TG_TOKEN"
         .unwrap();
         match board_create.command {
             Commands::Board {
-                action: BoardAction::Create { verify_cmd, .. },
+                action: BoardAction::Create(args),
                 ..
             } => {
-                assert_eq!(verify_cmd.as_deref(), Some("cargo test"));
+                assert_eq!(args.verify_cmd.as_deref(), Some("cargo test"));
             }
             other => panic!("expected Board::Create, got {other:?}"),
         }
@@ -7036,14 +7164,11 @@ token_env = "TG_TOKEN"
         assert!(matches!(
             s_add.command,
             Commands::Schedule {
-                action: ScheduleAction::Add {
-                    id: Some(ref sid),
-                    ref profile,
-                    ref cron,
-                    ..
-                },
+                action: ScheduleAction::Add(ref args),
                 ..
-            } if sid == "weekly-ux" && profile == "main" && cron == "0 17 * * 0"
+            } if args.id.as_deref() == Some("weekly-ux")
+                && args.profile == "main"
+                && args.cron == "0 17 * * 0"
         ));
 
         for sub in ["enable", "disable", "remove", "run-now"] {
@@ -7066,14 +7191,37 @@ token_env = "TG_TOKEN"
             "Daily Brief",
         ])
         .unwrap();
-        assert!(matches!(
-            vid.command,
-            Commands::SendMedia {
-                ref profile,
-                ref kind,
-                thumbnail: Some(_),
-                ..
-            } if profile == "main" && kind == "video"
-        ));
+        match vid.command {
+            Commands::SendMedia(args) => {
+                assert_eq!(args.profile, "main");
+                assert_eq!(args.kind, "video");
+                assert!(args.thumbnail.is_some());
+            }
+            other => panic!("expected SendMedia, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parsing_fits_within_small_thread_stack() {
+        // Guard against debug-mode stack overflows on Linux CI (2 MiB default test thread stack)
+        // when `Commands` grows. Boxed `Args` structs keep `Cli::try_parse_from` well under 1 MiB.
+        let handle = std::thread::Builder::new()
+            .name("cli-small-stack".to_string())
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                assert!(Cli::try_parse_from([
+                    "tau",
+                    "delegate",
+                    "--profile",
+                    "default",
+                    "--prompt",
+                    "hello",
+                ])
+                .is_ok());
+                assert!(Cli::try_parse_from(["tau", "browser", "setup", "--dry-run"]).is_ok());
+                assert!(Cli::try_parse_from(["tau", "status"]).is_ok());
+            })
+            .expect("spawn small-stack thread");
+        handle.join().expect("CLI parsing overflowed 1 MiB stack");
     }
 }
