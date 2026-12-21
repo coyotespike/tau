@@ -53,10 +53,50 @@ pub fn is_reserved_self_heal_origin(origin: &str) -> bool {
     origin.trim().to_ascii_lowercase().starts_with("self_heal:")
 }
 
-/// Returns `true` if `label` is a daemon/owner-reserved self-heal trigger label (`bug`, `p0`, `signal:*`).
+/// Returns `true` if `label` is a daemon/owner-reserved self-heal trigger label (`p0`, `signal:*`).
+/// Local non-`untrusted:*` agents may label cards `bug` and `ux`.
 pub fn is_reserved_self_heal_add_label(label: &str) -> bool {
     let lower = label.trim().to_ascii_lowercase();
-    lower == "bug" || lower == "p0" || lower.starts_with("signal:")
+    lower == "p0" || lower.starts_with("signal:")
+}
+
+/// Returns `true` if `origin` marks an untrusted external origin (`untrusted:*`).
+pub fn is_untrusted_card_origin(origin: Option<&str>) -> bool {
+    origin
+        .map(|o| o.trim().to_ascii_lowercase().starts_with("untrusted:"))
+        .unwrap_or(false)
+}
+
+/// Normalize a structured `[FRICTION: <slug> | <detail>]` tag into `(Some(slug), detail)`,
+/// or `(None, raw)` when no `|` separator is present.
+pub fn parse_friction_slug_and_detail(raw: &str) -> (Option<String>, String) {
+    let trimmed = raw.trim();
+    if let Some((left, right)) = trimmed.split_once('|') {
+        let mut slug = String::with_capacity(left.len());
+        let mut prev_dash = false;
+        for ch in left.trim().chars() {
+            if ch.is_ascii_alphanumeric() {
+                slug.push(ch.to_ascii_lowercase());
+                prev_dash = false;
+            } else if !prev_dash && !slug.is_empty() {
+                slug.push('-');
+                prev_dash = true;
+            }
+        }
+        let slug = slug.trim_matches('-').to_string();
+        let detail = right.trim().to_string();
+        if !slug.is_empty() {
+            return (
+                Some(slug),
+                if detail.is_empty() {
+                    left.trim().to_string()
+                } else {
+                    detail
+                },
+            );
+        }
+    }
+    (None, trimmed.to_string())
 }
 
 /// Returns `true` if `label` is a self-heal stop/guardrail label that agents must not remove.
@@ -311,11 +351,29 @@ pub fn classify_risk_tier(kind: &str, source_hint: &str) -> &'static str {
 }
 
 /// Parse up to `MAX_FRICTION_TAGS_PER_JOB` `[FRICTION: ...]` annotations from a worker's output.
-/// Ignores lines inside fenced code blocks (`` ``` ``) so quoted examples never fire false signals.
+/// Ignores lines inside fenced code blocks (`` ``` ``), echoed worker preambles, and placeholder
+/// examples (`<slug>` / `<detail>`) so quoted examples never fire false signals.
 pub fn parse_worker_friction_tags(output: &str) -> Vec<String> {
+    // Strip echoed `[Worker execution guidelines: ... .]` block if present.
+    let cleaned_cow: std::borrow::Cow<'_, str> =
+        if let Some(start) = output.find(crate::jobs::WORKER_PREAMBLE_MARKER) {
+            let tail = &output[start..];
+            if let Some(rel_end) = tail.find(".]") {
+                let end = start + rel_end + 2;
+                let mut s = String::with_capacity(output.len().saturating_sub(end - start));
+                s.push_str(&output[..start]);
+                s.push_str(&output[end..]);
+                std::borrow::Cow::Owned(s)
+            } else {
+                std::borrow::Cow::Borrowed(output)
+            }
+        } else {
+            std::borrow::Cow::Borrowed(output)
+        };
+
     let mut tags = Vec::new();
     let mut in_fence = false;
-    for raw_line in output.lines() {
+    for raw_line in cleaned_cow.lines() {
         let trimmed = raw_line.trim();
         if trimmed.starts_with("```") {
             in_fence = !in_fence;
@@ -331,7 +389,12 @@ pub fn parse_worker_friction_tags(output: &str) -> Vec<String> {
                 break;
             };
             let body = rest[..end].trim();
-            if !body.is_empty() && !tags.iter().any(|t: &String| t.eq_ignore_ascii_case(body)) {
+            let lower = body.to_ascii_lowercase();
+            let is_placeholder = lower.contains("<slug>") || lower.contains("<detail>");
+            if !body.is_empty()
+                && !is_placeholder
+                && !tags.iter().any(|t: &String| t.eq_ignore_ascii_case(body))
+            {
                 tags.push(body.to_string());
                 if tags.len() >= MAX_FRICTION_TAGS_PER_JOB {
                     return tags;
@@ -573,6 +636,16 @@ pub async fn record_bug_signal_and_maybe_file(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .unwrap_or_else(|| {
+            if input.kind == SIGNAL_FRICTION {
+                if let (Some(slug), _) = parse_friction_slug_and_detail(&input.message) {
+                    return compute_fingerprint(
+                        SIGNAL_FRICTION,
+                        "slug",
+                        &slug,
+                        &input.source_hint,
+                    );
+                }
+            }
             compute_fingerprint(&input.kind, &input.driver, &input.message, &input.source_hint)
         });
 
@@ -619,7 +692,7 @@ pub async fn record_bug_signal_and_maybe_file(
                     now - FRICTION_WINDOW_SECS,
                 )
                 .await?;
-            (distinct, distinct >= 3)
+            (distinct, distinct >= 2)
         }
         SIGNAL_WORKER_FAILURE => {
             let count = db
@@ -1079,39 +1152,53 @@ Finished the check.
     }
 
     #[tokio::test]
-    async fn friction_files_card_at_three_distinct_jobs_and_dedupes_repeats() {
+    async fn friction_files_card_at_two_distinct_jobs_and_fingerprints_on_slug() {
         let dir = TempDir::new().unwrap();
         let db = Db::open(&dir.path().join("tau.sqlite")).unwrap();
         let board = BoardStore::open(&dir.path().join("board.sqlite")).unwrap();
 
-        for (idx, job_ref) in [
-            ".tau-jobs/job-aaaa1111.md",
-            ".tau-jobs/job-bbbb2222.md",
-            ".tau-jobs/job-cccc3333.md",
-            ".tau-jobs/job-dddd4444.md",
-        ]
-        .iter()
-        .enumerate()
-        {
+        // Two distinct jobs with different wording/drivers but the same normalized `<slug>`
+        // must coalesce onto one fingerprint and file at threshold == 2.
+        let samples = [
+            (
+                ".tau-jobs/job-aaaa1111.md",
+                "claude_pro",
+                "claude_stream_json",
+                "Quote Escape | double quotes rejected > operator",
+            ),
+            (
+                ".tau-jobs/job-bbbb2222.md",
+                "agy_neon_high",
+                "acp",
+                "quote-escape | different wording describing same double-quote friction",
+            ),
+            (
+                ".tau-jobs/job-cccc3333.md",
+                "codex",
+                "codex_jsonl",
+                "quote_escape | third occurrence appends repeat comment",
+            ),
+        ];
+        for (idx, (job_ref, backend, driver, msg)) in samples.iter().enumerate() {
             let mut input = BugSignalInput::new(
                 SIGNAL_FRICTION,
                 "main",
-                "claude_pro",
-                "claude_stream_json",
-                "slow retry on missing tool flag",
+                *backend,
+                *driver,
+                *msg,
                 "worker_friction",
             );
             input.evidence_ref = (*job_ref).to_string();
-            input.excerpt = "slow retry on missing tool flag".to_string();
+            input.excerpt = (*msg).to_string();
             let out = record_bug_signal_and_maybe_file(&db, Some(&board), input, &[])
                 .await
                 .unwrap();
             match idx {
-                0 | 1 => {
+                0 => {
                     assert!(!out.threshold_met);
                     assert!(out.card_id.is_none());
                 }
-                2 => {
+                1 => {
                     assert!(out.threshold_met);
                     assert!(out.card_created);
                     assert!(out.card_id.is_some());
@@ -1126,6 +1213,24 @@ Finished the check.
         let cards = board.list(None, None, Some("bug")).unwrap();
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].comments.len(), 1);
+    }
+
+    #[test]
+    fn friction_slug_parser_and_echoed_preamble_filtering() {
+        assert_eq!(
+            parse_friction_slug_and_detail("  Quote_Escape! | detail text "),
+            (Some("quote-escape".to_string()), "detail text".to_string())
+        );
+        assert_eq!(
+            parse_friction_slug_and_detail("plain prose without pipe"),
+            (None, "plain prose without pipe".to_string())
+        );
+        let echoed = "[Worker execution guidelines: append [FRICTION: <slug> | <detail>] on rough edges.]\n\nDone!\n[FRICTION: browser-pin | browser backend did not fall back]";
+        let tags = parse_worker_friction_tags(echoed);
+        assert_eq!(
+            tags,
+            vec!["browser-pin | browser backend did not fall back".to_string()]
+        );
     }
 
     #[tokio::test]

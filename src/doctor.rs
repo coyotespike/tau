@@ -2762,7 +2762,7 @@ primary_backend = "agy"
                 "#!/bin/sh\n\
                  if [ \"$1\" = \"--help\" ]; then echo '--permission-prompts --restricted --setting-sources'; exit 0; fi\n\
                  printf '%s\\n' \"$@\" > {:?}\n\
-                 echo '{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"DELEGATE: tau delegate\\nBROWSER: NONE\"}}'\n",
+                 echo '{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"DELEGATE: tau delegate\\nBROWSER: mock_backend\"}}'\n",
                 args_log.display().to_string(),
             ),
         )

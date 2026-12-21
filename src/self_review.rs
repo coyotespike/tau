@@ -1447,7 +1447,10 @@ pub fn build_self_review_prompt(input: &SelfReviewPromptInput<'_>) -> Result<Str
         );
     }
     prompt.push_str(
-        "5. If nothing durable or reusable needs to be saved, make no file edits and reply exactly NO_REPLY.\n",
+        "5. Proactively notice `tau` bugs or UX rough edges in recent turns/jobs; if a concrete, non-duplicate issue surfaced, file ONE concise Kanban card via `tau board create --title '...' --notes '...' --label ux` (or `--label bug`).\n",
+    );
+    prompt.push_str(
+        "6. If nothing durable, reusable, or worth filing surfaced, make no file edits and reply exactly NO_REPLY.\n",
     );
 
     lint_prompt_is_compliant(&prompt)?;

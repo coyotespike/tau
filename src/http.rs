@@ -127,6 +127,10 @@ pub struct DelegatePayload {
     pub workspace: Option<String>,
     #[serde(default)]
     pub backend: Option<String>,
+    /// `true` ONLY when the caller explicitly passed `--backend`; defaults to `backend.is_some()`
+    /// for legacy HTTP callers that omit this field.
+    #[serde(default)]
+    pub backend_pinned: Option<bool>,
     /// Optional model for `backend` (or the profile's worker backend); validated per driver.
     #[serde(default)]
     pub model: Option<String>,
@@ -839,6 +843,7 @@ async fn handle_delegate(
         None
     };
 
+    let backend_pinned = payload.backend_pinned.unwrap_or(payload.backend.is_some());
     if let Some(ref bid) = payload.backend {
         let Some(bcfg) = runner.config.raw.backends.get(bid) else {
             return (
@@ -860,7 +865,7 @@ async fn handle_delegate(
                 }),
             );
         }
-        if !bcfg.allows_origin("delegate") {
+        if backend_pinned && !bcfg.allows_origin("delegate") {
             return (
                 StatusCode::FORBIDDEN,
                 Json(DelegateResponse {
@@ -885,6 +890,7 @@ async fn handle_delegate(
             thread_id: payload.thread_id,
             workspace: validated_workspace,
             backend_override: payload.backend,
+            backend_pinned,
             model_override: payload.model,
             notify: payload.notify,
             origin: "delegate".to_string(),

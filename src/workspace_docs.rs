@@ -533,6 +533,11 @@ pub fn render_managed_block_for_doc(
         ));
     }
 
+    lines.push(
+        "- **Proactive Improvement:** Proactively notice ways to help, keep `MEMORY.md`/`STATE.md` handoffs sharp for the next model, and whenever you hit a `tau` bug or UX rough edge, file a clean card (`tau board create --title '...' --label bug|ux`), emit `[FRICTION: <slug> | <detail>]` in workers, or file a zero-PII GitHub issue (`tau report --title '...' --observed '...' --github --confirm`)."
+            .to_string(),
+    );
+
     lines.push(String::new());
     lines.push(format!(
         "_Auto-synced by `tau` v{version}. Edit outside these markers; set `sync_instruction_docs = false` on this profile to disable._"

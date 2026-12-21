@@ -710,9 +710,9 @@ mode = "orchestrator"
     assert!(block.contains("real spend/payment"));
 
     let note = format_orchestrator_session_note("dev", Some(AgyPermissionMode::Trusted));
-    assert!(note.contains("Auto-recovery"));
+    assert!(note.contains("tau delegate --profile dev"));
     assert!(note.contains("tau browser --profile dev"));
-    assert!(note.contains("real spend/payment"));
+    assert!(note.contains("Tool dialect:"));
 }
 
 #[test]
@@ -1982,6 +1982,7 @@ default_chat_id = 123456789
             thread_id: None,
             workspace: None,
             backend_override: Some("telegram_only".into()),
+            backend_pinned: true,
             notify: false,
             origin: "delegate".into(),
             verify_cmd: None,
@@ -2060,6 +2061,7 @@ default_chat_id = 123456789
             thread_id: None,
             workspace: None,
             backend_override: Some("worker_high".into()),
+            backend_pinned: true,
             notify: false,
             origin: "delegate".into(),
             verify_cmd: None,

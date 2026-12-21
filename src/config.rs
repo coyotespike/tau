@@ -25,7 +25,26 @@ pub struct TauConfig {
     #[serde(default)]
     pub self_heal: SelfHealConfig,
     #[serde(default)]
+    pub report: ReportConfig,
+    #[serde(default)]
     pub approvals: ApprovalsConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ReportConfig {
+    /// Allow local agents / background workers to file zero-PII-verified GitHub issues directly
+    /// via `tau report --github --confirm` strictly against `hub.update_repo` (auto-labeled
+    /// `agent-filed` alongside `bug`/`ux`).
+    pub allow_agent_github_filing: bool,
+}
+
+impl Default for ReportConfig {
+    fn default() -> Self {
+        Self {
+            allow_agent_github_filing: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -48,8 +67,8 @@ pub struct ApprovalHandlerConfig {
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SelfHealMode {
-    #[default]
     Off,
+    #[default]
     Detect,
     Fix,
     Merge,
@@ -106,12 +125,15 @@ pub struct SelfHealConfig {
     pub base_ref: Option<String>,
     pub profile: Option<String>,
     pub poll_interval_secs: u64,
+    /// Accept local non-`untrusted:*` agent/owner `bug` Kanban cards into the self-heal fix
+    /// pipeline (default: `true`; merge still stays strictly owner-approved).
+    pub accept_agent_bug_cards: bool,
 }
 
 impl Default for SelfHealConfig {
     fn default() -> Self {
         Self {
-            mode: SelfHealMode::Off,
+            mode: SelfHealMode::Detect,
             max_concurrent_fix_jobs: 1,
             max_fix_jobs_per_day: 4,
             per_fingerprint_cooldown_hours: 24,
@@ -126,6 +148,7 @@ impl Default for SelfHealConfig {
             base_ref: None,
             profile: None,
             poll_interval_secs: 30,
+            accept_agent_bug_cards: true,
         }
     }
 }
@@ -657,8 +680,8 @@ pub struct ProfileConfig {
     pub primary_backend: String,
     #[serde(default)]
     pub worker_backend: Option<String>,
-    /// Backend for `tau browser` / `/browser` jobs (default: first backend whose name contains
-    /// "sonnet", else `worker_backend`; see `browser::default_browser_backend`).
+    /// Backend for `tau browser` / `/browser` jobs (default: `browser_backend -> worker_backend ->
+    /// primary_backend`; see `browser::default_browser_backend`).
     #[serde(default)]
     pub browser_backend: Option<String>,
     #[serde(default)]

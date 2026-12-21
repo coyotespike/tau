@@ -160,8 +160,8 @@ pub fn format_orchestrator_session_note(
     format_orchestrator_session_note_for(profile_name, worker_mode, OrchestratorToolDialect::Agy)
 }
 
-/// Backend-aware orchestrator runtime note (tool names, sandbox hint, and memory paths match
-/// what the vendor CLI actually exposes).
+/// Backend-aware orchestrator runtime note (crisp tool-dialect delta — avoids repeating
+/// `AGENTS.md`/`GEMINI.md`/`CLAUDE.md` boilerplate while naming only tools the CLI actually has).
 pub fn format_orchestrator_session_note_for(
     profile_name: &str,
     worker_mode: Option<AgyPermissionMode>,
@@ -170,12 +170,10 @@ pub fn format_orchestrator_session_note_for(
     let worker_desc = worker_mode.map(|m| m.as_str()).unwrap_or("trusted");
     match dialect {
         OrchestratorToolDialect::Agy | OrchestratorToolDialect::Codex => format!(
-            "[Runtime permissions: orchestrator mode — read-only workspace + memory writes + fast `tau` CLI commands only (use `BypassSandbox=true` for allowlisted `tau` CLI commands if the sandbox blocks `~/.config/tau` or localhost HTTP). Rules: (1) run strictly ONE allowlisted `tau` command per `run_command` call — no shell chaining, pipes, or redirection (`&&`, `;`, `|`, `>`, `<`); (2) `~/.config/tau` and files outside the workspace are forbidden to `read_file` (use `tau status`, `tau doctor`, `tau peer list`, `tau job list`, `tau job show <id>`, or delegate instead); (3) memory writes go to the workspace `MEMORY.md`, `STATE.md`, and `memory/**` (not agy's built-in `memory_write` store under `~/.gemini`, which is outside tau's memory and may be denied); direct shell/code/file edits outside memory are not available in this main chat — that does NOT make them impossible: delegate them (and other heavy work) with `tau delegate --profile {profile_name} --prompt '...'` (prefer single quotes so backticks, `<`/`>`, `;`, `|`, and `$(...)` stay literal; background workers run with `{worker_desc}` permissions) and manage/inspect delegated jobs with `tau job list`, `tau job show <id>`, `tau job steer <id> --prompt '...'`, `tau job continue <id> --prompt '...'`, or `tau job cancel <id>`. Auto-recovery: if a worker fails, times out, returns empty, or stalls on a soft obstacle, diagnose and immediately re-delegate with a distinct approach (`--retry-of <job_id>`, alternate `--backend` only if not user-pinned) without asking the user; if a worker hits a CAPTCHA/browser gate or `[ESCALATE_BROWSER: ...]`, immediately re-delegate via `tau browser --profile {profile_name} --task '...' --retry-of <job_id>`. {coaching} File bugs and follow-ups directly with `tau board create --title '...' --notes '...'` / `tau board comment <id> '...'` (never stop at a draft); `tau board approve` stays owner-only. Respect `AGENTS.md` Change Boundary hard stops (ask first before real spend/payment, data/history loss or irreversible actions, weakening security or self-escalation, public/external actions, interrupting active services, overriding deliberate restrictions, or genuinely ambiguous intent).]",
-            coaching = orchestrator_delegation_coaching(profile_name)
+            "[Runtime permissions: orchestrator mode (workers: `{worker_desc}`). Tool dialect: run strictly ONE allowlisted `tau` command per `run_command` call (no unquoted `&&`, `;`, `|`, `>`, `<`; use `BypassSandbox=true` if sandbox blocks `~/.config/tau` or localhost HTTP); `read_file` stays in workspace (`~/.config/tau` is forbidden to `read_file` — use `tau status`, `tau doctor`, `tau peer list`, `tau job list`, `tau job show <id>`, or delegate); memory writes go to `MEMORY.md`, `STATE.md`, and `memory/**` (not agy's built-in `memory_write` store under `~/.gemini`). Denied here does NOT make work impossible: delegate edits/shell/web/GitHub via `tau delegate --profile {profile_name} --prompt '...'` (manage: `tau job steer <id> --prompt '...'`, `tau job continue <id> --prompt '...'`, `tau job cancel <id>`; browser gates: `tau browser --profile {profile_name} --task '...'`); file bugs/UX directly via `tau board create --title '...' --label bug|ux` (`tau board approve` stays owner-only).]"
         ),
         OrchestratorToolDialect::Claude => format!(
-            "[Runtime permissions: orchestrator mode — read-only workspace + memory writes + fast `tau` CLI commands only. Rules: (1) run strictly ONE allowlisted `tau` command per `Bash` call — no shell chaining, pipes, or redirection (`&&`, `;`, `|`, `>`, `<`); (2) `Read`/`Glob`/`Grep` are confined to the workspace — `~/.claude`, `~/.config/tau`, and other paths outside it are denied (use `tau status`, `tau doctor`, `tau peer list`, `tau job list`, `tau job show <id>`, or delegate instead); (3) `Edit`/`Write` work only on `MEMORY.md`, `STATE.md`, and `memory/**` (Claude Code auto-memory is redirected to `memory/claude-auto/`); other shell/code/file edits are not available in this main chat — that does NOT make them impossible: delegate them (and other heavy work) with `tau delegate --profile {profile_name} --prompt '...'` (prefer single quotes so backticks, `<`/`>`, `;`, `|`, and `$(...)` stay literal; background workers run with `{worker_desc}` permissions) and manage/inspect delegated jobs with `tau job list`, `tau job show <id>`, `tau job steer <id> --prompt '...'`, `tau job continue <id> --prompt '...'`, or `tau job cancel <id>`. Auto-recovery: if a worker fails, times out, returns empty, or stalls on a soft obstacle, diagnose and immediately re-delegate with a distinct approach (`--retry-of <job_id>`, alternate `--backend` only if not user-pinned) without asking the user; if a worker hits a CAPTCHA/browser gate or `[ESCALATE_BROWSER: ...]`, immediately re-delegate via `tau browser --profile {profile_name} --task '...' --retry-of <job_id>`. {coaching} File bugs and follow-ups directly with `tau board create --title '...' --notes '...'` / `tau board comment <id> '...'` (never stop at a draft); `tau board approve` stays owner-only. Respect `AGENTS.md` Change Boundary hard stops (ask first before real spend/payment, data/history loss or irreversible actions, weakening security or self-escalation, public/external actions, interrupting active services, overriding deliberate restrictions, or genuinely ambiguous intent).]",
-            coaching = orchestrator_delegation_coaching(profile_name)
+            "[Runtime permissions: orchestrator mode (workers: `{worker_desc}`). Tool dialect: run strictly ONE allowlisted `tau` command per `Bash` call (no unquoted `&&`, `;`, `|`, `>`, `<`); `Read`/`Glob`/`Grep` stay in workspace (`~/.claude` and `~/.config/tau` denied — use `tau status`, `tau doctor`, `tau peer list`, `tau job list`, `tau job show <id>`, or delegate); `Edit`/`Write` work only on `MEMORY.md`, `STATE.md`, and `memory/**` (auto-memory redirected to `memory/claude-auto/`). Denied here does NOT make work impossible: delegate edits/shell/web/GitHub via `tau delegate --profile {profile_name} --prompt '...'` (manage: `tau job steer <id> --prompt '...'`, `tau job continue <id> --prompt '...'`, `tau job cancel <id>`; browser gates: `tau browser --profile {profile_name} --task '...'`); file bugs/UX directly via `tau board create --title '...' --label bug|ux` (`tau board approve` stays owner-only).]"
         ),
     }
 }
@@ -285,7 +283,7 @@ pub enum OrchestratorCommandCheck {
 /// Returns `Err(...)` (fail-closed) if the command contains:
 /// - NUL bytes or empty input
 /// - Unquoted `;`, `&`, `|`, `<`, `>`, `(`, `)`, `{`, `}`, `` ` ``, `$`, unquoted newline (`\n`/`\r`), or `#` comment start
-/// - Unescaped `` ` ``, `<`, `>`, `;`, `|`, `$(`, or `${` inside double quotes
+/// - Unescaped `` ` `` or `$` inside double quotes (literal `<`, `>`, `;`, `|` are safe inside POSIX `"..."`)
 /// - Unterminated quotes or a trailing dangling backslash
 ///
 /// Multiline text inside `'...'` or `"..."` (e.g., `tau delegate --prompt 'line 1\nline 2'`)
@@ -400,16 +398,13 @@ pub fn parse_safe_single_shell_command_detailed(
                     Some(next @ ('"' | '\\' | '$' | '`')) => {
                         current.push(next);
                     }
-                    Some(other @ ('<' | '>' | ';' | '|')) => {
-                        // In POSIX double quotes `\` does NOT escape `<`, `>`, `;`, or `|`.
-                        return Err(ShellCommandRejection::DoubleQuotedMetacharacter(other));
-                    }
                     Some(other) => {
                         current.push('\\');
                         current.push(other);
                     }
                 },
-                '`' | '<' | '>' | ';' | '|' | '$' => {
+                // In POSIX double quotes, only `` ` `` and `$` perform expansion; `<`, `>`, `;`, `|` are literal.
+                '`' | '$' => {
                     return Err(ShellCommandRejection::DoubleQuotedMetacharacter(ch));
                 }
                 c if c.is_control() && c != '\n' && c != '\t' => {
@@ -500,16 +495,11 @@ pub fn check_orchestrator_tau_command_line(
                 return OrchestratorCommandCheck::DisallowedTauSubcommand(blocked);
             }
         }
-        // Public GitHub issue submission (`tau report --github --confirm`) is owner-only,
-        // `--observed-file` is blocked in orchestrator mode to prevent out-of-sandbox file reads,
-        // and `--repo` is restricted to `DEFAULT_REPORT_REPO` so `gh issue list` cannot probe
-        // private repositories.
+        // In orchestrator mode, `--observed-file` is blocked to prevent out-of-sandbox file reads,
+        // and `--repo` is restricted to `DEFAULT_REPORT_REPO` so agents cannot target arbitrary repos.
+        // Zero-PII-verified `--github --confirm` is allowed (enforced in `report.rs` against
+        // `[report] allow_agent_github_filing` and `hub.update_repo`).
         if sub == "report" {
-            if report_args_have_flag(&argv[2..], "--confirm") {
-                return OrchestratorCommandCheck::DisallowedTauSubcommand(
-                    "report --confirm".to_string(),
-                );
-            }
             if report_args_have_flag(&argv[2..], "--observed-file") {
                 return OrchestratorCommandCheck::DisallowedTauSubcommand(
                     "report --observed-file".to_string(),
@@ -696,7 +686,7 @@ pub fn describe_orchestrator_denial_reason(
                 OrchestratorCommandCheck::RejectedShell(
                     ShellCommandRejection::DoubleQuotedMetacharacter(ch),
                 ) => format!(
-                    "shell metacharacter '{ch}' inside double quotes is blocked in orchestrator mode; wrap `--prompt` / `--text` in POSIX single quotes (`'...'`) where backticks, `$VAR`, `<`/`>`, `;`, `|`, and `$(...)` are literal"
+                    "shell expansion character '{ch}' inside double quotes is blocked in orchestrator mode; wrap `--prompt` / `--text` in POSIX single quotes (`'...'`) where backticks, `$VAR`, and `$(...)` stay literal"
                 ),
                 OrchestratorCommandCheck::RejectedShell(
                     ShellCommandRejection::UnquotedMetacharacter(ch),
@@ -1610,8 +1600,8 @@ fn build_plan_from_sources(
         for cmd in ORCHESTRATOR_DENY_COMMANDS {
             push_unique(&mut deny_rules, format!("command({cmd})"));
         }
-        // P0-2 defense-in-depth: explicitly deny `tau board approve` and `tau report --confirm`
-        // statically in addition to omitting `board`/`report` from static `tau <sub>*` allow rules.
+        // P0-2 defense-in-depth: explicitly deny owner-only `tau board approve` and `tau heal on|revert`
+        // statically in addition to omitting `board`/`report`/`heal` from static `tau <sub>*` allow rules.
         push_unique(&mut deny_rules, "command(tau board approve)".to_string());
         push_unique(&mut deny_rules, "command(tau board approve*)".to_string());
         push_unique(&mut deny_rules, "unsandboxed(tau board approve)".to_string());
@@ -1624,16 +1614,6 @@ fn build_plan_from_sources(
         push_unique(&mut deny_rules, "command(tau heal revert*)".to_string());
         push_unique(&mut deny_rules, "unsandboxed(tau heal revert)".to_string());
         push_unique(&mut deny_rules, "unsandboxed(tau heal revert*)".to_string());
-        push_unique(&mut deny_rules, "command(tau report --confirm)".to_string());
-        push_unique(&mut deny_rules, "command(tau report --confirm*)".to_string());
-        push_unique(
-            &mut deny_rules,
-            "unsandboxed(tau report --confirm)".to_string(),
-        );
-        push_unique(
-            &mut deny_rules,
-            "unsandboxed(tau report --confirm*)".to_string(),
-        );
         if let Some(exe) = tau_exe_override
             .map(PathBuf::from)
             .or_else(|| std::env::current_exe().ok())
@@ -1652,10 +1632,6 @@ fn build_plan_from_sources(
                 push_unique(&mut deny_rules, format!("command({exe_str} heal revert*)"));
                 push_unique(&mut deny_rules, format!("unsandboxed({exe_str} heal revert)"));
                 push_unique(&mut deny_rules, format!("unsandboxed({exe_str} heal revert*)"));
-                push_unique(&mut deny_rules, format!("command({exe_str} report --confirm)"));
-                push_unique(&mut deny_rules, format!("command({exe_str} report --confirm*)"));
-                push_unique(&mut deny_rules, format!("unsandboxed({exe_str} report --confirm)"));
-                push_unique(&mut deny_rules, format!("unsandboxed({exe_str} report --confirm*)"));
             }
         }
         if let Some(ref home) = target_home {
@@ -3748,7 +3724,8 @@ sandbox = true
         ));
 
         // 4. Strictly reject shell chaining, piping, redirection, subshells, expansion,
-        // unquoted newlines, and unescaped metacharacters inside double quotes
+        // unquoted newlines, and unescaped `$` / `` ` `` inside double quotes (literal `<`, `>`,
+        // `;`, `|` inside properly closed double quotes are safe in POSIX shells).
         let rejected_cmds = [
             "tau delegate --prompt hi; rm -rf /",
             "tau delegate --prompt hi && rm -rf /",
@@ -3761,12 +3738,7 @@ sandbox = true
             "tau delegate --prompt \"hi \\\\$(rm -rf /)\"",
             "tau delegate --prompt \"hi `rm -rf /`\"",
             "tau delegate --prompt \"hi ${IFS}bad\"",
-            "tau delegate --prompt \"hi ; rm -rf /\"",
-            "tau delegate --prompt \"hi | sh\"",
-            "tau delegate --prompt \"hi > /tmp/out\"",
-            "tau delegate --prompt \"hi < /etc/passwd\"",
             "tau job steer job-1 --prompt \"check `code`\"",
-            "tau send --profile main --text \"a | b\"",
             "tau delegate --prompt hi\nrm -rf /",
             "tau status > /tmp/out",
             "tau status < /etc/passwd",
@@ -3924,10 +3896,6 @@ sandbox = true
             "tau status\nid",
             "tau status\rid",
             "tau status # hidden comment",
-            "tau send --text \"a\\;b\"",
-            "tau send --text \"a\\|b\"",
-            "tau send --text \"a\\>b\"",
-            "tau send --text \"a\\<b\"",
         ];
         for attack in chaining_attacks {
             assert!(
@@ -3964,6 +3932,7 @@ sandbox = true
             "tau status",
             "/opt/bin/tau delegate --profile main --prompt 'literal $SECRET $(id) ${HOME} `cmd`'",
             "tau delegate --profile main --prompt \"escaped \\$5 and \\$VAR and \\`ticks\\`\"",
+            "tau delegate --profile main --prompt \"literal a < b; c > d | e\"",
             "tau delegate --profile main --prompt \"multiline\n\tindented text\"",
             "tau send --profile main --text 'multiline\n\twith $VAR and `code`'",
             "tau kv set ns key 'value with $DOLLAR'",
@@ -3975,71 +3944,66 @@ sandbox = true
             );
         }
 
-        // Verify exact rejection variant for unescaped $VAR inside double quotes
+        // Verify exact rejection variants for unescaped $ and ` inside double quotes
         assert_eq!(
             parse_safe_single_shell_command_detailed("tau send --text \"$SECRET\""),
             Err(ShellCommandRejection::DoubleQuotedMetacharacter('$'))
         );
+        assert_eq!(
+            parse_safe_single_shell_command_detailed("tau send --text \"`id`\""),
+            Err(ShellCommandRejection::DoubleQuotedMetacharacter('`'))
+        );
+        // Verify literal <, >, ;, | inside double quotes parse cleanly without error
+        assert_eq!(
+            parse_safe_single_shell_command_detailed(
+                "tau delegate --prompt \"check a < b && c > d; e | f\""
+            ),
+            Ok(vec![
+                "tau".into(),
+                "delegate".into(),
+                "--prompt".into(),
+                "check a < b && c > d; e | f".into(),
+            ])
+        );
     }
 
     #[test]
-    fn orchestrator_allows_report_draft_and_peer_but_blocks_confirm_and_omits_static_allow() {
+    fn orchestrator_allows_report_confirm_on_default_repo_but_blocks_observed_file_and_custom_repo() {
         let allowed_exes = vec![PathBuf::from("/opt/bin/tau")];
 
-        // Safe report invocations pass runtime inspection
-        assert_eq!(
-            check_orchestrator_tau_command_line(
-                "tau report --title 'Board timeout' --observed 'Exited 1'",
-                &allowed_exes,
-            ),
-            OrchestratorCommandCheck::Allowed
-        );
-        assert_eq!(
-            check_orchestrator_tau_command_line(
-                "tau report --title 'Board timeout' --observed 'Exited 1' --peer alpha",
-                &allowed_exes,
-            ),
-            OrchestratorCommandCheck::Allowed
-        );
-        assert_eq!(
-            check_orchestrator_tau_command_line(
-                "tau report --title 'Board timeout' --observed 'Exited 1' --github",
-                &allowed_exes,
-            ),
-            OrchestratorCommandCheck::Allowed
-        );
-
-        // Public GitHub confirmation is ALWAYS blocked in orchestrator mode (any flag ordering/form)
-        for blocked in [
+        // Safe report invocations (including zero-PII-gated --confirm on default repo) pass runtime inspection
+        for ok in [
+            "tau report --title 'Board timeout' --observed 'Exited 1'",
+            "tau report --title 'Board timeout' --observed 'Exited 1' --peer alpha",
+            "tau report --title 'Board timeout' --observed 'Exited 1' --github",
             "tau report --title 'Bug' --observed 'Proof' --github --confirm",
-            "tau report --confirm --github --title 'Bug' --observed 'Proof'",
-            "tau report --github --confirm=true --title 'Bug' --observed 'Proof'",
             "/opt/bin/tau report --github --confirm --title 'Bug' --observed 'Proof'",
         ] {
             assert_eq!(
-                check_orchestrator_tau_command_line(blocked, &allowed_exes),
-                OrchestratorCommandCheck::DisallowedTauSubcommand("report --confirm".to_string()),
-                "MUST block public report --confirm in orchestrator mode: {blocked}"
+                check_orchestrator_tau_command_line(ok, &allowed_exes),
+                OrchestratorCommandCheck::Allowed,
+                "expected allowed: {ok}"
             );
         }
 
-        // Denial reason explains the owner-only boundary clearly
-        let reason = describe_orchestrator_denial_reason(
-            "main",
-            "run_command",
-            "execute",
-            "tau report",
-            &serde_json::json!({
-                "CommandLine": "tau report --title 'Bug' --observed 'Proof' --github --confirm"
-            }),
-            &allowed_exes,
+        // `--observed-file` and custom `--repo` remain blocked in orchestrator mode
+        assert_eq!(
+            check_orchestrator_tau_command_line(
+                "tau report --title 'Bug' --observed-file /etc/passwd --github --confirm",
+                &allowed_exes,
+            ),
+            OrchestratorCommandCheck::DisallowedTauSubcommand("report --observed-file".to_string())
         );
-        assert!(
-            reason.contains("owner-only") && reason.contains("--confirm"),
-            "unexpected report --confirm denial reason: {reason}"
+        assert_eq!(
+            check_orchestrator_tau_command_line(
+                "tau report --title 'Bug' --observed 'Proof' --repo private/secret --github --confirm",
+                &allowed_exes,
+            ),
+            OrchestratorCommandCheck::DisallowedTauSubcommand("report --repo".to_string())
         );
 
-        // Static orchestrator allow_rules MUST omit `tau report*` (just like `board`) and include deny rules
+        // Static orchestrator allow_rules MUST still omit `tau report*` so `--observed-file` and
+        // `--repo` are checked at runtime, and MUST NOT deny `--confirm` statically.
         let tmp = tempfile::TempDir::new().unwrap();
         let ws = tmp.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
@@ -4081,14 +4045,15 @@ mode = "orchestrator"
                 .allow_rules
                 .iter()
                 .any(|r| r.contains("tau report") || r.contains("/opt/bin/tau report")),
-            "static allow_rules must omit `tau report*` so --confirm is checked at runtime: {:?}",
+            "static allow_rules must omit `tau report*` so --observed-file/--repo are checked at runtime: {:?}",
             plan.allow_rules
         );
         assert!(
-            plan.deny_rules
+            !plan
+                .deny_rules
                 .iter()
-                .any(|r| r == "command(tau report --confirm)"),
-            "static deny_rules should block `tau report --confirm`: {:?}",
+                .any(|r| r.contains("report --confirm")),
+            "static deny_rules must not block `tau report --confirm`: {:?}",
             plan.deny_rules
         );
     }

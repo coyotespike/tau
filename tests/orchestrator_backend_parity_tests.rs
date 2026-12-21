@@ -456,10 +456,9 @@ fn orchestrator_note_steers_vendor_memory_and_delegation_on_every_backend() {
             OrchestratorToolDialect::Claude => assert!(note.contains("memory/claude-auto/")),
             _ => assert!(note.contains("not agy's built-in `memory_write` store under `~/.gemini`")),
         }
-        assert!(note.contains("does NOT make them impossible"), "{backend_id}");
+        assert!(note.contains("does NOT make work impossible"), "{backend_id}");
         assert!(!note.contains("are auto-denied here"), "{backend_id}");
         assert!(note.contains("tau delegate --profile main"), "{backend_id}");
-        assert!(note.contains("before concluding anything is unreachable"), "{backend_id}");
         assert!(note.contains("tau board create --title"), "{backend_id}");
         assert!(note.contains("`tau board approve` stays owner-only"), "{backend_id}");
     }

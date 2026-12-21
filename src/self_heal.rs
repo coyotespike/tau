@@ -47,6 +47,64 @@ pub const SELF_HEAL_ACTIVE_CARDS_KEY: &str = "self_heal:active_cards";
 pub const SELF_HEAL_DAILY_COUNT_PREFIX: &str = "self_heal:daily_count:";
 pub const SELF_HEAL_REVERTED_TIMESTAMPS_KEY: &str = "self_heal:reverted_merges";
 pub const SELF_HEAL_LAST_PRUNE_KEY: &str = "self_heal:last_prune_ts";
+const SELF_HEAL_DEFERRED_APPROVALS_KEY: &str = "self_heal:deferred_approvals";
+
+/// Pending Telegram approval card deferred during hub `QuietHours` (delivered with full inline
+/// buttons once quiet hours end).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeferredApprovalNotification {
+    pub token: String,
+    pub chat_id: i64,
+    pub html: String,
+    pub buttons: Vec<InlineButton>,
+    pub deliver_after: i64,
+}
+
+/// Queue a Telegram approval card notification for delivery after `QuietHours` end.
+pub async fn queue_deferred_approval_notification(
+    db: &Db,
+    item: DeferredApprovalNotification,
+) -> Result<()> {
+    let mut items = load_deferred_approval_notifications(db).await?;
+    items.retain(|existing| existing.token != item.token);
+    items.push(item);
+    let json = serde_json::to_string(&items)?;
+    db.set_kv(SELF_HEAL_DEFERRED_APPROVALS_KEY.to_string(), json)
+        .await
+}
+
+/// Load all queued `QuietHours`-deferred approval card notifications.
+pub async fn load_deferred_approval_notifications(
+    db: &Db,
+) -> Result<Vec<DeferredApprovalNotification>> {
+    let Some(raw) = db
+        .get_kv(SELF_HEAL_DEFERRED_APPROVALS_KEY.to_string())
+        .await?
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(serde_json::from_str(&raw).unwrap_or_default())
+}
+
+/// Partition deferred approval notifications into `(due_now, still_deferred)` at `now_unix`.
+pub fn partition_due_deferred_approvals(
+    items: Vec<DeferredApprovalNotification>,
+    now_unix: i64,
+) -> (
+    Vec<DeferredApprovalNotification>,
+    Vec<DeferredApprovalNotification>,
+) {
+    let mut due = Vec::new();
+    let mut pending = Vec::new();
+    for item in items {
+        if now_unix >= item.deliver_after {
+            due.push(item);
+        } else {
+            pending.push(item);
+        }
+    }
+    (due, pending)
+}
 
 pub const SELF_HEAL_APPROVAL_TTL_SECS: i64 = 7 * 86_400;
 pub const SELF_HEAL_RETENTION_SECS: i64 = 30 * 86_400;
@@ -794,6 +852,9 @@ pub struct DispatchContext<'a> {
     pub card_state: Option<&'a CardHealState>,
     pub last_fingerprint_attempt_unix: Option<i64>,
     pub now_unix: i64,
+    /// When `true`, accept trusted local non-`untrusted:*` `bug` cards in addition to daemon
+    /// `self_heal:*` cards (merge still stays strictly owner-approved).
+    pub accept_agent_bug_cards: bool,
 }
 
 /// Extract the bug fingerprint from card notes (`fingerprint: `<hex>``) or fall back to card ID.
@@ -847,6 +908,38 @@ pub fn is_authoritative_self_heal_card(card: &BoardCard) -> bool {
     origin_ok && actor_ok
 }
 
+/// Returns `true` for cards allowed to enter the self-heal fix pipeline:
+/// - Always `true` for daemon-authoritative `self_heal:*` cards (`created_by == "self-heal"`).
+/// - When `accept_agent_bug_cards` is `true`, also accepts local non-`untrusted:*` cards that are
+///   not quarantined (`needs-approval` / `quarantined` / `untrusted:*` labels). Merge still stays
+///   strictly owner-approved via SHA-bound Telegram cards.
+pub fn is_trusted_self_heal_card(card: &BoardCard, accept_agent_bug_cards: bool) -> bool {
+    if is_authoritative_self_heal_card(card) {
+        return true;
+    }
+    // Forged `self_heal:*` origins (without `created_by == "self-heal"`) are ALWAYS rejected.
+    if card
+        .origin
+        .as_deref()
+        .is_some_and(crate::bugs::is_reserved_self_heal_origin)
+    {
+        return false;
+    }
+    if !accept_agent_bug_cards {
+        return false;
+    }
+    if crate::bugs::is_untrusted_card_origin(card.origin.as_deref()) {
+        return false;
+    }
+    if card.labels.iter().any(|l| {
+        let lower = l.trim().to_ascii_lowercase();
+        lower == "needs-approval" || lower == "quarantined" || lower.starts_with("untrusted:")
+    }) {
+        return false;
+    }
+    true
+}
+
 pub fn is_dispatchable_bug_card(card: &BoardCard) -> bool {
     is_authoritative_self_heal_card(card)
         && card.labels.iter().any(|l| l.eq_ignore_ascii_case("bug"))
@@ -863,7 +956,40 @@ pub fn is_p0_bug_card(card: &BoardCard) -> bool {
         })
 }
 
-/// Detect whether any currently active job targets the tau repo or self-heal worktree root.
+/// Returns `true` when a job prompt preview referencing the tau repo indicates a mutating/editing
+/// task rather than a read-only audit, inspection, or status lookup.
+fn is_mutating_tau_repo_prompt(preview_lower: &str) -> bool {
+    if preview_lower.contains("read-only") || preview_lower.contains("read only") {
+        return false;
+    }
+    const MUTATING_KEYWORDS: &[&str] = &[
+        "edit",
+        "fix",
+        "patch",
+        "implement",
+        "commit",
+        "release",
+        "refactor",
+        "modify",
+        "update",
+        "write",
+        "merge",
+        "bump",
+        "stage",
+        "push",
+        "deploy",
+        "delete",
+        "remove",
+        "cargo test",
+        "cargo build",
+        "cargo clippy",
+    ];
+    MUTATING_KEYWORDS.iter().any(|kw| preview_lower.contains(kw))
+}
+
+/// Detect whether any currently active job is mutating the tau repo or running another self-heal
+/// fix/worktree job. Unrelated read-only jobs that merely mention `"/dev/tau"` do not block
+/// isolated worktree fixes.
 pub fn find_active_tau_repo_job(
     active_jobs: &[ActiveJobInfo],
     active_job_workspaces: &[(String, Option<PathBuf>)],
@@ -885,20 +1011,27 @@ pub fn find_active_tau_repo_job(
     }
     for job in active_jobs {
         let preview_lower = job.prompt_preview.to_ascii_lowercase();
-        if (!repo_str.is_empty() && job.prompt_preview.contains(&repo_str))
-            || (!wt_str.is_empty() && job.prompt_preview.contains(&wt_str))
-            || preview_lower.contains("/dev/tau")
+        // Always serialize against another self-heal fix or worktree job.
+        if (!wt_str.is_empty() && job.prompt_preview.contains(&wt_str))
+            || preview_lower.starts_with("self-heal fix task")
             || preview_lower.contains("tau-self-heal")
             || preview_lower.contains("tau-heal")
         {
+            return Some(job.job_id.clone());
+        }
+        // Only block on a prompt mentioning the repo path when it looks like a mutating/editing job.
+        let mentions_repo = (!repo_str.is_empty() && job.prompt_preview.contains(&repo_str))
+            || preview_lower.contains("/dev/tau");
+        if mentions_repo && is_mutating_tau_repo_prompt(&preview_lower) {
             return Some(job.job_id.clone());
         }
     }
     None
 }
 
-/// Check `usage.rs` quota buckets against `quota_floor_pct`.
-/// Returns `Ok(())` if quota is sufficient (or no buckets reported for provider),
+/// Check `usage.rs` quota buckets against `quota_floor_pct`, scoped strictly to the chosen
+/// fixer backend's provider so an unrelated provider's low quota never blocks fixers.
+/// Returns `Ok(())` if quota is sufficient (or no buckets are reported for this provider),
 /// or `Err(lowest_remaining_pct)` if below floor.
 pub fn check_quota_floor(
     buckets: &[QuotaBucket],
@@ -913,29 +1046,36 @@ pub fn check_quota_floor(
         .iter()
         .filter(|b| {
             let prov = b.provider.to_ascii_lowercase();
-            if backend_lower.contains("claude") || backend_lower.contains("opus") || backend_lower.contains("sonnet") {
-                prov.contains("claude") || prov.contains("anthropic") || prov.contains("agy")
-            } else if backend_lower.contains("agy") || backend_lower.contains("gemini") || backend_lower.contains("neon") {
+            if backend_lower.starts_with("agy")
+                || backend_lower.contains("gemini")
+                || backend_lower.contains("neon")
+            {
                 prov.contains("gemini") || prov.contains("agy") || prov.contains("antigravity")
-            } else if backend_lower.contains("codex") || backend_lower.contains("gpt") {
+            } else if backend_lower.contains("claude")
+                || backend_lower.contains("opus")
+                || backend_lower.contains("sonnet")
+                || backend_lower.contains("anthropic")
+            {
+                prov.contains("claude") || prov.contains("anthropic")
+            } else if backend_lower.contains("codex")
+                || backend_lower.contains("gpt")
+                || backend_lower.contains("openai")
+            {
                 prov.contains("codex") || prov.contains("openai")
+            } else if backend_lower.contains("openrouter") {
+                prov.contains("openrouter")
             } else {
-                true
+                !backend_lower.is_empty() && prov.contains(&backend_lower)
             }
         })
         .collect();
 
-    let to_check: &[&QuotaBucket] = if relevant.is_empty() {
-        // If provider names don't match cleanly, check the minimum across all reported buckets conservatively.
-        return match buckets.iter().map(|b| b.remaining_pct).min() {
-            Some(min_pct) if min_pct < floor_pct => Err(min_pct),
-            _ => Ok(()),
-        };
-    } else {
-        &relevant
-    };
+    // If no buckets exist for the chosen fixer backend's provider, do not block on unrelated providers.
+    if relevant.is_empty() {
+        return Ok(());
+    }
 
-    if let Some(min_pct) = to_check.iter().map(|b| b.remaining_pct).min() {
+    if let Some(min_pct) = relevant.iter().map(|b| b.remaining_pct).min() {
         if min_pct < floor_pct {
             return Err(min_pct);
         }
@@ -988,9 +1128,9 @@ pub fn evaluate_dispatch_eligibility(ctx: &DispatchContext<'_>) -> DispatchDecis
     if ctx.hub_paused {
         return DispatchDecision::Skip(DispatchBlockReason::HubPaused);
     }
-    if ctx.in_quiet_hours {
-        return DispatchDecision::Skip(DispatchBlockReason::QuietHours);
-    }
+    // Note: QuietHours does NOT block silent worktree fix+test; only the Telegram approval card
+    // notification is deferred until quiet hours end.
+    let _ = ctx.in_quiet_hours;
     if let Some(job_id) = find_active_tau_repo_job(
         ctx.active_jobs,
         ctx.active_job_workspaces,
@@ -1006,7 +1146,7 @@ pub fn evaluate_dispatch_eligibility(ctx: &DispatchContext<'_>) -> DispatchDecis
         });
     }
 
-    if !is_authoritative_self_heal_card(ctx.card) {
+    if !is_trusted_self_heal_card(ctx.card, ctx.accept_agent_bug_cards) {
         return DispatchDecision::Skip(DispatchBlockReason::UntrustedCardOrigin);
     }
 
@@ -2492,6 +2632,16 @@ pub fn verify_red_green(
     }
 }
 
+/// Returns `true` when every changed file in a diff is a Markdown (`.md`) documentation file,
+/// allowing daemon verification gates to skip `#[test]` compilation requirements while still
+/// enforcing size/safety caps and the zero-PII gate.
+pub fn is_doc_only_markdown_diff(changed_files: &[String]) -> bool {
+    !changed_files.is_empty()
+        && changed_files
+            .iter()
+            .all(|f| f.to_ascii_lowercase().ends_with(".md"))
+}
+
 /// Run all daemon-side deterministic verification gates on `base_sha..head_sha`.
 pub fn run_daemon_verification_gates(
     repo_path: &Path,
@@ -2512,6 +2662,7 @@ pub fn run_daemon_verification_gates(
         .map(risk::normalize_repo_path)
         .collect();
 
+    let is_doc_only = is_doc_only_markdown_diff(&changed_files);
     let risk_assessment = risk::classify_paths_and_diff(&changed_files, &diff_text);
     let added_tests = extract_added_test_names(&diff_text);
     let deleted_tests = detect_deleted_tests(&diff_text);
@@ -2520,12 +2671,14 @@ pub fn run_daemon_verification_gates(
 
     let mut checks = Vec::new();
 
-    // Gate (a): at least one added #[test] or tests/* test case
+    // Gate (a): at least one added #[test] or tests/* test case (skipped for doc-only .md diffs)
     let has_new_test = !added_tests.is_empty();
     checks.push(GateCheckResult {
         name: "added_tests".to_string(),
-        passed: has_new_test,
-        detail: if has_new_test {
+        passed: has_new_test || is_doc_only,
+        detail: if is_doc_only {
+            "doc-only .md diff — #[test] requirement skipped".to_string()
+        } else if has_new_test {
             format!("added {} test(s): {}", added_tests.len(), added_tests.join(", "))
         } else {
             "diff must add at least one #[test] or tests/* test case".to_string()
@@ -2589,49 +2742,73 @@ pub fn run_daemon_verification_gates(
         },
     });
 
-    // Gate (b): Red/green verification (only run if fast static checks passed)
+    // Gate (b): Red/green verification (only run if fast static checks passed; skipped on doc-only .md diffs)
     let static_ok = checks.iter().all(|c| c.passed);
     if opts.run_red_green && static_ok {
-        checks.push(verify_red_green(
-            repo_path,
-            worktree_path,
-            base_sha,
-            &diff_text,
-            &added_tests,
-            &opts.cargo_bin,
-        ));
+        if is_doc_only {
+            checks.push(GateCheckResult {
+                name: "red_green".to_string(),
+                passed: true,
+                detail: "doc-only .md diff — red/green #[test] compilation skipped".to_string(),
+            });
+        } else {
+            checks.push(verify_red_green(
+                repo_path,
+                worktree_path,
+                base_sha,
+                &diff_text,
+                &added_tests,
+                &opts.cargo_bin,
+            ));
+        }
     }
 
-    // Gate (c): Clippy + full test suite (incl. backend_parity)
+    // Gate (c): Clippy + full test suite (incl. backend_parity; skipped for doc-only .md diffs)
     if opts.run_clippy && checks.iter().all(|c| c.passed) {
-        let (ok, snippet) = run_cargo_cmd(
-            &opts.cargo_bin,
-            worktree_path,
-            &["clippy", "--all-targets", "--locked", "--", "-D", "warnings"],
-        )?;
-        checks.push(GateCheckResult {
-            name: "cargo_clippy".to_string(),
-            passed: ok,
-            detail: if ok {
-                "cargo clippy --all-targets --locked -- -D warnings passed".to_string()
-            } else {
-                format!("clippy failed: {snippet}")
-            },
-        });
+        if is_doc_only {
+            checks.push(GateCheckResult {
+                name: "cargo_clippy".to_string(),
+                passed: true,
+                detail: "doc-only .md diff — cargo clippy skipped".to_string(),
+            });
+        } else {
+            let (ok, snippet) = run_cargo_cmd(
+                &opts.cargo_bin,
+                worktree_path,
+                &["clippy", "--all-targets", "--locked", "--", "-D", "warnings"],
+            )?;
+            checks.push(GateCheckResult {
+                name: "cargo_clippy".to_string(),
+                passed: ok,
+                detail: if ok {
+                    "cargo clippy --all-targets --locked -- -D warnings passed".to_string()
+                } else {
+                    format!("clippy failed: {snippet}")
+                },
+            });
+        }
     }
 
     if opts.run_full_tests && checks.iter().all(|c| c.passed) {
-        let (ok, snippet) =
-            run_cargo_cmd(&opts.cargo_bin, worktree_path, &["test", "--locked"])?;
-        checks.push(GateCheckResult {
-            name: "cargo_test".to_string(),
-            passed: ok,
-            detail: if ok {
-                "cargo test --locked (all suites incl. backend_parity) passed".to_string()
-            } else {
-                format!("cargo test failed: {snippet}")
-            },
-        });
+        if is_doc_only {
+            checks.push(GateCheckResult {
+                name: "cargo_test".to_string(),
+                passed: true,
+                detail: "doc-only .md diff — cargo test skipped".to_string(),
+            });
+        } else {
+            let (ok, snippet) =
+                run_cargo_cmd(&opts.cargo_bin, worktree_path, &["test", "--locked"])?;
+            checks.push(GateCheckResult {
+                name: "cargo_test".to_string(),
+                passed: ok,
+                detail: if ok {
+                    "cargo test --locked (all suites incl. backend_parity) passed".to_string()
+                } else {
+                    format!("cargo test failed: {snippet}")
+                },
+            });
+        }
     }
 
     let passed = checks.iter().all(|c| c.passed);
@@ -3677,6 +3854,9 @@ impl SelfHealDispatcher {
             return Ok(None);
         };
 
+        // Flush any Telegram approval cards that were deferred during QuietHours.
+        self.flush_deferred_approval_cards().await;
+
         // First advance any active in-flight cards whose fixer/reviewer/convergence job finished.
         self.advance_active_heal_states(&board).await?;
 
@@ -3784,6 +3964,7 @@ impl SelfHealDispatcher {
                         card_state: card_state.as_ref(),
                         last_fingerprint_attempt_unix: last_fp_ts,
                         now_unix,
+                        accept_agent_bug_cards: self.cfg.raw.self_heal.accept_agent_bug_cards,
                     });
 
                     match decision {
@@ -3830,6 +4011,7 @@ impl SelfHealDispatcher {
                                             chat_id,
                                             workspace: Some(wt.worktree_path.clone()),
                                             backend_override: Some(fixer_backend.clone()),
+                                            backend_pinned: true,
                                             notify: false,
                                             origin: "delegate".to_string(),
                                             verify_cmd: Some(
@@ -3938,6 +4120,47 @@ impl SelfHealDispatcher {
         }
 
         Ok(dispatched_job_id)
+    }
+
+    async fn flush_deferred_approval_cards(&self) {
+        let Ok(items) = load_deferred_approval_notifications(&self.db).await else {
+            return;
+        };
+        if items.is_empty() {
+            return;
+        }
+        let now_unix = Utc::now().timestamp();
+        let (due, mut remaining) = partition_due_deferred_approvals(items, now_unix);
+        if due.is_empty() {
+            return;
+        }
+        let Some((_, runner, _)) = self.resolve_target_profile_and_chat() else {
+            return;
+        };
+        let Some(ref tg) = runner.tg else {
+            return;
+        };
+        for item in due {
+            if tg
+                .send_html_with_keyboard_in_thread(
+                    item.chat_id,
+                    &item.html,
+                    &item.buttons,
+                    None,
+                    None,
+                )
+                .await
+                .is_err()
+            {
+                remaining.push(item);
+            }
+        }
+        if let Ok(json) = serde_json::to_string(&remaining) {
+            let _ = self
+                .db
+                .set_kv(SELF_HEAL_DEFERRED_APPROVALS_KEY.to_string(), json)
+                .await;
+        }
     }
 
     async fn advance_active_heal_states(&self, board: &BoardStore) -> Result<()> {
@@ -4138,6 +4361,7 @@ impl SelfHealDispatcher {
                                     chat_id,
                                     workspace: Some(PathBuf::from(&wt_str)),
                                     backend_override: Some(reviewer_backend.clone()),
+                                    backend_pinned: true,
                                     notify: false,
                                     origin: "delegate".to_string(),
                                     card_id: Some(card.id.clone()),
@@ -4217,7 +4441,7 @@ impl SelfHealDispatcher {
                                     &reviewer_b,
                                     &verdict,
                                 );
-                                if let Ok((_row, html, buttons)) = create_pending_approval_card(
+                                if let Ok((row, html, buttons)) = create_pending_approval_card(
                                     &self.db,
                                     &card.id,
                                     &profile_name,
@@ -4232,8 +4456,25 @@ impl SelfHealDispatcher {
                                 )
                                 .await
                                 {
-                                    if let Some(ref tg) = runner.tg {
-                                        if chat_id != 0 {
+                                    if chat_id != 0 {
+                                        if let Some(deliver_after) = quiet_hours_defer_until(
+                                            &self.cfg.raw.hub.timezone,
+                                            &self.cfg.raw.hub.quiet_hours_start,
+                                            &self.cfg.raw.hub.quiet_hours_end,
+                                            Utc::now(),
+                                        ) {
+                                            let _ = queue_deferred_approval_notification(
+                                                &self.db,
+                                                DeferredApprovalNotification {
+                                                    token: row.token.clone(),
+                                                    chat_id,
+                                                    html,
+                                                    buttons,
+                                                    deliver_after,
+                                                },
+                                            )
+                                            .await;
+                                        } else if let Some(ref tg) = runner.tg {
                                             let _ = tg
                                                 .send_html_with_keyboard_in_thread(
                                                     chat_id, &html, &buttons, None, None,
@@ -4419,6 +4660,7 @@ impl SelfHealDispatcher {
                         chat_id,
                         workspace: wt,
                         backend_override: Some(conv_backend.clone()),
+                        backend_pinned: true,
                         notify: false,
                         origin: "delegate".to_string(),
                         card_id: Some(card.id.clone()),
@@ -4500,6 +4742,7 @@ impl SelfHealDispatcher {
                 chat_id,
                 workspace: Some(wt.worktree_path.clone()),
                 backend_override: Some(fixer_backend.clone()),
+                backend_pinned: true,
                 notify: false,
                 origin: "delegate".to_string(),
                 verify_cmd: Some(

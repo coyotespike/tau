@@ -528,7 +528,7 @@ fn orchestrator_security_boundary_blocks_report_confirm_and_omits_static_allow()
     assert!(ORCHESTRATOR_TAU_SUBCOMMANDS.contains(&"report"));
     let allowed_exes = vec![std::path::PathBuf::from("/opt/bin/tau")];
 
-    // Preview and private peer reporting allowed
+    // Preview, private peer reporting, AND zero-PII-gated `--confirm` on default repo are allowed
     assert!(is_orchestrator_allowed_tau_command_line(
         "tau report --title 'Bug' --observed 'Proof' --github",
         &allowed_exes,
@@ -537,21 +537,19 @@ fn orchestrator_security_boundary_blocks_report_confirm_and_omits_static_allow()
         "tau report --title 'Bug' --observed 'Proof' --peer peer-alpha",
         &allowed_exes,
     ));
-
-    // `--confirm` blocked at both CLI check and ACP permission-request layer
     let confirm_cmd = "tau report --title 'Bug' --observed 'Proof' --github --confirm";
     assert_eq!(
         check_orchestrator_tau_command_line(confirm_cmd, &allowed_exes),
-        OrchestratorCommandCheck::DisallowedTauSubcommand("report --confirm".to_string())
+        OrchestratorCommandCheck::Allowed
     );
-    assert!(!is_orchestrator_allowed_tau_permission_request(
+    assert!(is_orchestrator_allowed_tau_permission_request(
         "run_command",
         "execute",
         &json!({ "BypassSandbox": true, "CommandLine": confirm_cmd }),
         &allowed_exes,
     ));
 
-    // Static orchestrator settings omit `tau report*`
+    // Static orchestrator settings still omit `tau report*` (so --observed-file & --repo stay gated at runtime)
     let dir = TempDir::new().unwrap();
     let ws = dir.path().join("ws");
     std::fs::create_dir_all(&ws).unwrap();
@@ -589,10 +587,91 @@ mode = "orchestrator"
     .unwrap()
     .unwrap();
     assert!(!plan.allow_rules.iter().any(|r| r.contains("report")));
-    assert!(plan
+    assert!(!plan
         .deny_rules
         .iter()
-        .any(|r| r == "command(tau report --confirm)"));
+        .any(|r| r.contains("report --confirm")));
+}
+
+#[tokio::test]
+async fn agent_github_filing_allows_zero_pii_confirm_against_update_repo_with_agent_filed_label() {
+    let dir = TempDir::new().unwrap();
+    let log_file = dir.path().join("gh.log");
+    let body_capture = dir.path().join("created-body.md");
+    let mock_gh = write_mock_gh(&dir, &log_file, &body_capture);
+
+    let worker_prompter = MockConfirmPrompter {
+        tty: false,
+        worker: true,
+        response: String::new(),
+    };
+    let policy = tau::report::AgentGithubFilingPolicy {
+        allow_agent_github_filing: true,
+        allowed_repo: DEFAULT_REPORT_REPO.to_string(),
+        label: "ux".to_string(),
+    };
+
+    // 1. Clean worker `--github --confirm` succeeds against configured repo and adds `ux` + `agent-filed`
+    let req = ReportRequest {
+        title: "Keep cross-model handoff capsule compact".into(),
+        observed: "Turn-1 context was duplicated across docs and session note.".into(),
+        repro: None,
+        impact: None,
+        hypothesis: None,
+        repo: DEFAULT_REPORT_REPO.into(),
+        peer: None,
+        github: true,
+        confirm: true,
+    };
+    let res = tau::report::execute_report_with_policy(
+        &req,
+        None,
+        &mock_gh,
+        &[],
+        &worker_prompter,
+        &policy,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.mode, "github-created");
+    assert!(res.github_result.as_ref().unwrap().created);
+    let log = std::fs::read_to_string(&log_file).unwrap();
+    assert!(log.contains("--label=ux"));
+    assert!(log.contains("--label=agent-filed"));
+
+    // 2. `--repo` override against a different repo is STILL strictly blocked for agents!
+    let bad_repo_req = ReportRequest {
+        repo: "evil-org/private-repo".into(),
+        ..req.clone()
+    };
+    let err = tau::report::execute_report_with_policy(
+        &bad_repo_req,
+        None,
+        &mock_gh,
+        &[],
+        &worker_prompter,
+        &policy,
+    )
+    .await
+    .expect_err("agent --repo override must be blocked");
+    assert!(err.to_string().contains("restricted to configured repo"));
+
+    // 3. Zero-PII scrubber STILL hard-blocks secrets/PII before calling `gh issue create`!
+    let pii_req = ReportRequest {
+        observed: "Failed at /Users/alice_private/dev/tau with 100.64.1.9".into(),
+        ..req
+    };
+    let pii_err = tau::report::execute_report_with_policy(
+        &pii_req,
+        None,
+        &mock_gh,
+        &["alice_private".to_string()],
+        &worker_prompter,
+        &policy,
+    )
+    .await
+    .expect_err("PII must still fail closed");
+    assert!(pii_err.to_string().contains("home_path"));
 }
 
 #[test]

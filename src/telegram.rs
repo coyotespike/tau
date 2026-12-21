@@ -102,7 +102,7 @@ pub struct TgVoice {
     pub file_size: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InlineButton {
     pub text: String,
     pub callback_data: String,
@@ -597,6 +597,8 @@ impl TelegramClient {
                 { "command": "search", "description": "Instant 0-LLM search across notes, turns, and board" },
                 { "command": "memory", "description": "Show memory index stats and file budgets" },
                 { "command": "board", "description": "Instant 0-LLM summary of open Kanban board cards" },
+                { "command": "bug", "description": "File a Kanban bug card immediately (0-LLM)" },
+                { "command": "feedback", "description": "File a Kanban UX feedback card immediately (0-LLM)" },
                 { "command": "refine", "description": "Run a manual self-review pass on recent work" },
                 { "command": "learning", "description": "Show self-review status, skills, and recent updates" },
                 { "command": "status", "description": "Show active session, backend, and mode" },

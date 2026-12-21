@@ -720,6 +720,7 @@ fn build_claude_plan_from_sources(
 
             // Explicit denies for owner-only `tau` commands/flags & flag-first evasions.
             push_owner_only_tau_denies(&mut deny_rules, &tau_bins);
+            push_report_observed_file_denies(&mut deny_rules, &tau_bins);
             push_browser_setup_denies(&mut deny_rules, &tau_bins);
 
             // Explicitly deny heavy/shell/build/mutation commands.
@@ -810,6 +811,7 @@ fn build_claude_plan_from_sources(
             }
             // Enforce owner-only `tau` denies even if configured via `allowed_commands` / `allow_raw`.
             push_owner_only_tau_denies(&mut deny_rules, &tau_bins);
+            push_report_observed_file_denies(&mut deny_rules, &tau_bins);
             push_browser_setup_denies(&mut deny_rules, &tau_bins);
             for raw in &raw_allow {
                 for translated in translate_configured_rule(raw, target_home.as_deref()) {
@@ -1019,8 +1021,8 @@ fn render_claude_settings_json(
 }
 
 /// Shared owner-only `tau` deny rules applied across `Orchestrator`, `Managed`, and `Trusted`
-/// modes so neither interactive sessions nor delegated workers can approve board cards or file
-/// public GitHub issues with `--confirm` / `--observed-file` / `--repo`.
+/// modes so neither interactive sessions nor delegated workers can approve board cards, toggle
+/// self-heal on/revert, or override `tau report --repo`.
 fn push_owner_only_tau_denies(deny_rules: &mut Vec<String>, tau_bins: &[String]) {
     for bin in tau_bins {
         // `--db` is the only option `tau board` takes before its action, so only that form needs
@@ -1031,10 +1033,6 @@ fn push_owner_only_tau_denies(deny_rules: &mut Vec<String>, tau_bins: &[String])
         push_unique(deny_rules, format!("Bash({bin} -c * board approve*)"));
         push_unique(deny_rules, format!("Bash({bin} --config * board approve*)"));
         push_unique(deny_rules, format!("Bash({bin} --config=* board approve*)"));
-        push_unique(deny_rules, format!("Bash({bin} report --confirm*)"));
-        push_unique(deny_rules, format!("Bash({bin} report *--confirm*)"));
-        push_unique(deny_rules, format!("Bash({bin} report --observed-file*)"));
-        push_unique(deny_rules, format!("Bash({bin} report *--observed-file*)"));
         push_unique(deny_rules, format!("Bash({bin} report --repo*)"));
         push_unique(deny_rules, format!("Bash({bin} report *--repo*)"));
         push_unique(deny_rules, format!("Bash({bin} heal on*)"));
@@ -1045,6 +1043,15 @@ fn push_owner_only_tau_denies(deny_rules: &mut Vec<String>, tau_bins: &[String])
         push_unique(deny_rules, format!("Bash({bin} -c * heal revert*)"));
         push_unique(deny_rules, format!("Bash({bin} --config * heal revert*)"));
         push_unique(deny_rules, format!("Bash({bin} --config=* heal revert*)"));
+    }
+}
+
+/// Deny `tau report --observed-file` in `Orchestrator` and `Managed` modes (allowed in `Trusted`
+/// workers, where `report.rs::read_observed_file` already enforces its credential denylist).
+fn push_report_observed_file_denies(deny_rules: &mut Vec<String>, tau_bins: &[String]) {
+    for bin in tau_bins {
+        push_unique(deny_rules, format!("Bash({bin} report --observed-file*)"));
+        push_unique(deny_rules, format!("Bash({bin} report *--observed-file*)"));
     }
 }
 
@@ -1844,7 +1851,7 @@ token_env = "TG_TOKEN"
         assert!(!has_deny("Bash(tau board * approve*)"));
         assert!(has_allow("Bash(tau board comment *)"));
         assert!(has_allow("Bash(tau board create *)"));
-        assert!(has_deny("Bash(tau report *--confirm*)"));
+        assert!(!has_deny("Bash(tau report *--confirm*)"));
         assert!(has_deny("Bash(tau report *--observed-file*)"));
         assert!(has_deny("Bash(tau report *--repo*)"));
         assert!(has_deny("Bash(rm *)"));
@@ -1933,9 +1940,23 @@ token_env = "TG_TOKEN"
         assert_eq!(plan.mode, AgyPermissionMode::Trusted);
         assert!(plan.extra_dirs.contains(&repo));
         assert!(plan.extra_dirs.contains(&state_dir));
-        // Owner-only tau denies must apply to Trusted workers too, while `tau browser setup` is allowed.
+        // Owner-only tau denies must apply to Trusted workers too, while `tau browser setup`,
+        // `tau report --confirm`, and `tau report --observed-file` are allowed.
         assert!(plan.deny_rules.contains(&"Bash(tau board approve*)".to_string()));
-        assert!(plan.deny_rules.contains(&"Bash(tau report *--confirm*)".to_string()));
+        assert!(plan.deny_rules.contains(&"Bash(tau report *--repo*)".to_string()));
+        assert!(
+            !plan.deny_rules.iter().any(|r| r.contains("--confirm")),
+            "Trusted workers must be allowed to run zero-PII `tau report --confirm`: {:?}",
+            plan.deny_rules
+        );
+        assert!(
+            !plan
+                .deny_rules
+                .iter()
+                .any(|r| r.contains("--observed-file")),
+            "Trusted workers must be allowed to run `tau report --observed-file`: {:?}",
+            plan.deny_rules
+        );
         assert!(
             !plan
                 .deny_rules
@@ -2039,8 +2060,9 @@ deny = ["command(rm -rf*)"]
         assert!(!plan.allow_rules.iter().any(|r| r.starts_with("Bash(tau board")));
         assert!(!plan.allow_rules.iter().any(|r| r.starts_with("Bash(tau report")));
         assert!(plan.deny_rules.contains(&"Bash(tau board approve*)".to_string()));
-        assert!(plan.deny_rules.contains(&"Bash(tau report *--confirm*)".to_string()));
+        assert!(!plan.deny_rules.iter().any(|r| r.contains("--confirm")));
         assert!(plan.deny_rules.contains(&"Bash(tau report *--observed-file*)".to_string()));
+        assert!(plan.deny_rules.contains(&"Bash(tau report *--repo*)".to_string()));
         assert!(plan.deny_rules.contains(&"Bash(tau browser setup)".to_string()));
         assert!(plan.deny_rules.contains(&"Bash(tau browser setup *)".to_string()));
         assert!(plan.deny_rules.contains(&"Bash(tau -c * browser setup*)".to_string()));

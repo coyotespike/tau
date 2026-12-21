@@ -821,6 +821,7 @@ async fn quota_cooldown_on_agy_steps_worker_to_configured_claude_pro_fallback() 
             thread_id: None,
             workspace: None,
             backend_override: None,
+            backend_pinned: false,
             model_override: None,
             notify: false,
             origin: "delegate".to_string(),
@@ -847,7 +848,45 @@ async fn quota_cooldown_on_agy_steps_worker_to_configured_claude_pro_fallback() 
         "non-pinned job must cleanly step from cooldown agy_neon_high to claude_pro"
     );
 
-    // Pinned backend_override must NEVER silently substitute
+    // Implicit default backend (e.g. `tau browser` default `browser_backend`, backend_pinned = false)
+    // MUST also step cleanly across healthy fallback_backends when on cooldown instead of failing in 0s!
+    let implicit_browser = jm
+        .submit(DelegateRequest {
+            profile_name: "main".to_string(),
+            prompt: "implicit browser default check".to_string(),
+            attachments: Vec::new(),
+            chat_id: 0,
+            thread_id: None,
+            workspace: None,
+            backend_override: Some("agy_neon_high".to_string()),
+            backend_pinned: false,
+            model_override: None,
+            notify: false,
+            origin: "delegate".to_string(),
+            verify_cmd: None,
+            done_when: None,
+            max_nudges: None,
+            retry_of: None,
+            caller_job_id: None,
+            cohort_id: None,
+            card_id: None,
+            resume_vendor_session_id: None,
+            auto_resume_attempts: 0,
+            resume_deadline: None,
+        })
+        .await
+        .unwrap();
+    let implicit_browser_row = db
+        .get_background_job(implicit_browser.job_id.clone())
+        .await
+        .unwrap()
+        .expect("implicit browser job row");
+    assert_eq!(
+        implicit_browser_row.backend_id, "claude_pro",
+        "implicit browser default (backend_pinned=false) must fall back from cooldown agy_neon_high to claude_pro"
+    );
+
+    // Pinned backend_override (backend_pinned = true) must NEVER silently substitute
     let pinned = jm
         .submit(DelegateRequest {
             profile_name: "main".to_string(),
@@ -857,6 +896,7 @@ async fn quota_cooldown_on_agy_steps_worker_to_configured_claude_pro_fallback() 
             thread_id: None,
             workspace: None,
             backend_override: Some("agy_neon_high".to_string()),
+            backend_pinned: true,
             model_override: None,
             notify: false,
             origin: "delegate".to_string(),

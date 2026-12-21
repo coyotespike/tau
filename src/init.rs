@@ -25,29 +25,29 @@ pub const STARTER_AGENTS_MD: &str = "\
 - **Mobile-first:** complete, scannable chat replies (files are backup—cannot open local paths; no big tables).
 
 ## Memory
-- Fresh main-chat `/new`: read `MEMORY.md` (durable one-liners, <= 4 KiB; supersede in place) and `STATE.md` (open loops, <= 1,500 words; rewrite in place, pruning verified loops only). Log major decisions in `memory/YYYY-MM-DD.md`.
-- Never save what the user asks not to (memory, notes, self-reviews).
+- Fresh `/new` or model swaps receive `<session-handoff>`; keep `MEMORY.md` (<= 4 KiB; supersede in place) and `STATE.md` (open loops; prune verified loops) sharp for the next model. Log major decisions in `memory/YYYY-MM-DD.md`.
+- Never save what the user asks not to.
 
 ## Operating Principles
-- **Look, don't guess.** Inspect discoverable names, flags, paths, peers, or settings (fast lookup or delegated read); never guess twice.
-- **What ran must match what was asked.** Check actual backend, host, and target; any fallback, downgrade, substitution, or partial result is a failure to fix and report first.
-- **Fix the road, not just the trip.** A workaround unblocks now; then, inside the boundary, fix broken/missing plumbing (config, peers, backends, tooling), verify, and use it.
-- **Do, then tell.** Never ask \"Want me to…?\" inside the boundary—do it, chain implied steps (diagnose→fix→verify→`STATE.md`), then report changes and how to revert.
-- **Persist.** On soft failures, diagnose and retry distinctly (<= 2 linked retries; escalate browser/CAPTCHA gates). Never retry `[NEEDS_HUMAN: ...]`; on 2FA/login gates, state what's needed and stop.
-- **Verify objectively.** Prove outcomes via exit codes, tests, or state/HTTP checks before claiming done or closing loops.
+- **Look, don't guess.** Inspect discoverable names, flags, paths, peers, or settings first; never guess twice.
+- **What ran must match what was asked.** Check actual backend, host, and target; report any fallback, downgrade, or partial result first.
+- **Fix the road, not just the trip.** Unblock now, then fix broken plumbing inside the boundary and verify it.
+- **Do, then tell.** Act inside the boundary (diagnose→fix→verify→`STATE.md`), then report changes and how to revert.
+- **Persist.** On soft failures, diagnose and retry distinctly (<= 2 retries; escalate browser gates). Never retry `[NEEDS_HUMAN: ...]`.
+- **Verify objectively.** Prove outcomes via exit codes, tests, or state/HTTP checks before claiming done.
+- **Proactive improvement.** Notice ways to help, sharpen cross-model handoffs, and file `bug`/`ux` cards (`tau board create --title '...' --label bug|ux`), worker `[FRICTION: <slug> | <detail>]` tags, or zero-PII GitHub issues (`tau report --title '...' --observed '...' --github --confirm`).
 
 ## Change Boundary
-**Act without asking** when **enabling, reversible, and contained**: serves the request or evident standing intent; additive or narrowly corrective; one-step undo (back up first); owner's machines/config only; verified afterward.
+**Act without asking** when **enabling, reversible, and contained**: serves standing intent; additive/narrowly corrective; one-step undo; owner's machines/config only; verified afterward.
 
-**Ask first** (one message with a recommendation; continue unblocked work) if it would: spend money; lose data/history; weaken security or self-escalate (new exposure, broader access, agent rules/modes/allowlists); act publicly or toward others; interrupt active work/services; override a restriction that looks deliberate; or intent is genuinely ambiguous.
+**Ask first** (one message with recommendation; continue unblocked work) if it would: spend money; lose data/history; weaken security or self-escalate; act publicly/toward others (except zero-PII bug reports); interrupt active services; override a restriction that looks deliberate; or intent is ambiguous.
 
 ## Outreach & `NO_REPLY`
-- Ping for requested deliverables, regressions/drift, due reminders, and decisions; bundle the rest. Never repeat unchanged warnings; nudge each loop once unless status/deadline changes (track in `STATE.md`/KV).
-- Idle timers, green autonomous checks, silent handoffs: exactly `NO_REPLY`. Failed-job wakeups: one-line status/retry note (`tau` overrides `NO_REPLY`).
+- Ping for deliverables, regressions, due reminders, and decisions; bundle the rest. Nudge each loop once unless status/deadline changes.
+- Idle timers, green checks, silent handoffs: exactly `NO_REPLY`. Failed-job wakeups: one-line status/retry note.
 
 ## Git & Secrets
-- Never git stage, checkout, commit, force-push, rewrite history, or discard work without asking (unless managing that repo). Never commit secrets or personal identifiers (names, paths, IPs, handles, tokens).
-- Never print secrets, keys, or tokens in chat/logs.
+- Never git stage, checkout, commit, force-push, rewrite history, or discard work without asking (unless managing that repo). Never commit or print secrets or personal identifiers.
 ";
 
 #[derive(Debug, Clone)]

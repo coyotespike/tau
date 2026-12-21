@@ -1875,8 +1875,20 @@ pub fn percent_encode_query(input: &str) -> String {
 /// Truncates strictly on full UTF-8 character boundaries so multi-byte characters and `%XX`
 /// percent-escape sequences are never split mid-sequence.
 pub fn build_github_new_issue_url(repo: &str, title: &str, body: &str) -> String {
+    build_github_new_issue_url_with_label(repo, title, body, "bug")
+}
+
+/// Build a pre-filled GitHub new-issue URL with an explicit primary label (`bug` or `ux`).
+pub fn build_github_new_issue_url_with_label(
+    repo: &str,
+    title: &str,
+    body: &str,
+    label: &str,
+) -> String {
+    let clean_label = normalize_report_label(label);
     let base = format!(
-        "https://github.com/{repo}/issues/new?labels=bug&title={}&body=",
+        "https://github.com/{repo}/issues/new?labels={}&title={}&body=",
+        percent_encode_query(&clean_label),
         percent_encode_query(title)
     );
     let encoded_body = percent_encode_query(body);
@@ -1897,6 +1909,14 @@ pub fn build_github_new_issue_url(repo: &str, title: &str, body: &str) -> String
         prefix.push_str(&encoded_ch);
     }
     format!("{base}{prefix}{note}")
+}
+
+/// Normalize a requested report label to a safe primary label (`bug` or `ux`).
+pub fn normalize_report_label(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ux" | "feedback" | "enhancement" => "ux".to_string(),
+        _ => "bug".to_string(),
+    }
 }
 
 /// Filter open GitHub issues for potential duplicates using normalized keyword overlap.
@@ -2015,15 +2035,38 @@ pub fn list_open_github_issues(repo: &str, gh_bin: &Path) -> Result<Vec<GithubIs
 
 /// Create a public GitHub issue via `gh issue create`, piping the scrubbed body over stdin.
 pub fn create_github_issue(repo: &str, title: &str, body: &str, gh_bin: &Path) -> Result<String> {
+    create_github_issue_with_labels(repo, title, body, &["bug"], gh_bin)
+}
+
+/// Create a public GitHub issue via `gh issue create` with explicit labels, piping the scrubbed
+/// body over stdin.
+pub fn create_github_issue_with_labels(
+    repo: &str,
+    title: &str,
+    body: &str,
+    labels: &[&str],
+    gh_bin: &Path,
+) -> Result<String> {
+    let mut args = vec![
+        "issue".to_string(),
+        "create".to_string(),
+        format!("--repo={repo}"),
+        format!("--title={title}"),
+    ];
+    if labels.is_empty() {
+        args.push("--label=bug".to_string());
+    } else {
+        for lbl in labels {
+            let trimmed = lbl.trim();
+            if !trimmed.is_empty() {
+                args.push(format!("--label={trimmed}"));
+            }
+        }
+    }
+    args.push("--body-file=-".to_string());
+
     let mut child = Command::new(gh_bin)
-        .args([
-            "issue",
-            "create",
-            &format!("--repo={repo}"),
-            &format!("--title={title}"),
-            "--label=bug",
-            "--body-file=-",
-        ])
+        .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2060,6 +2103,27 @@ pub fn create_github_issue(repo: &str, title: &str, body: &str, gh_bin: &Path) -
     Ok(clean_url)
 }
 
+/// Policy controlling zero-PII-verified agent GitHub issue filing (`[report] allow_agent_github_filing`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentGithubFilingPolicy {
+    pub allow_agent_github_filing: bool,
+    /// Strictly allowed repository slug for agent `--confirm` (derived from `hub.update_repo`,
+    /// falling back to `DEFAULT_REPORT_REPO`).
+    pub allowed_repo: String,
+    /// Primary issue label (`bug` or `ux`).
+    pub label: String,
+}
+
+impl Default for AgentGithubFilingPolicy {
+    fn default() -> Self {
+        Self {
+            allow_agent_github_filing: false,
+            allowed_repo: DEFAULT_REPORT_REPO.to_string(),
+            label: "bug".to_string(),
+        }
+    }
+}
+
 /// Abstraction over interactive owner confirmation for `--github --confirm` so unit/integration
 /// tests can verify both non-TTY refusal and interactive confirmation deterministically.
 pub trait ConfirmPrompter {
@@ -2094,7 +2158,8 @@ impl ConfirmPrompter for TerminalConfirmPrompter {
     }
 }
 
-/// Execute `tau report` end-to-end using the real terminal confirmation guard.
+/// Execute `tau report` end-to-end using the real terminal confirmation guard (strict owner-only
+/// policy unless invoked via [`execute_report_with_policy`]).
 pub async fn execute_report(
     req: &ReportRequest,
     peer_client: Option<&PeerClient>,
@@ -2105,7 +2170,8 @@ pub async fn execute_report(
         .await
 }
 
-/// Execute `tau report` end-to-end: validate -> render -> zero-PII gate -> optional peer/GitHub delivery.
+/// Execute `tau report` end-to-end with a custom confirmation prompter and default (strict
+/// owner-only) agent-filing policy.
 pub async fn execute_report_with_prompter(
     req: &ReportRequest,
     peer_client: Option<&PeerClient>,
@@ -2113,10 +2179,32 @@ pub async fn execute_report_with_prompter(
     os_usernames: &[String],
     prompter: &dyn ConfirmPrompter,
 ) -> Result<ReportExecutionResult> {
+    execute_report_with_policy(
+        req,
+        peer_client,
+        gh_bin,
+        os_usernames,
+        prompter,
+        &AgentGithubFilingPolicy::default(),
+    )
+    .await
+}
+
+/// Execute `tau report` end-to-end: validate -> render -> zero-PII gate -> optional peer/GitHub
+/// delivery, honoring `[report] allow_agent_github_filing` strictly against `policy.allowed_repo`.
+pub async fn execute_report_with_policy(
+    req: &ReportRequest,
+    peer_client: Option<&PeerClient>,
+    gh_bin: &Path,
+    os_usernames: &[String],
+    prompter: &dyn ConfirmPrompter,
+    policy: &AgentGithubFilingPolicy,
+) -> Result<ReportExecutionResult> {
     if req.confirm && !req.github {
         bail!("--confirm can only be used together with --github");
     }
     let repo = validate_repo_slug(&req.repo)?;
+    let primary_label = normalize_report_label(&policy.label);
     let draft = render_report_draft(req)?;
 
     // Deterministic zero-PII gate BEFORE any network call or output.
@@ -2125,26 +2213,35 @@ pub async fn execute_report_with_prompter(
         bail!("{}", format_pii_rejection(&findings));
     }
 
-    // M1: Never allow non-interactive / delegated workers to publish publicly via `--confirm`.
-    if req.confirm {
-        if prompter.is_worker_context() {
-            bail!(
-                "--confirm is forbidden inside background workers (TAU_JOB_ID is set); use the pre-filled URL instead"
-            );
-        }
-        if !prompter.is_interactive_tty() {
+    let is_agent_context = prompter.is_worker_context() || !prompter.is_interactive_tty();
+    let agent_auto_confirm = if req.confirm && is_agent_context {
+        if !policy.allow_agent_github_filing {
+            if prompter.is_worker_context() {
+                bail!(
+                    "--confirm is forbidden inside background workers (TAU_JOB_ID is set); use the pre-filled URL instead"
+                );
+            }
             bail!(
                 "--confirm requires an interactive terminal (owner-only); use the pre-filled URL instead"
             );
         }
-    }
+        let allowed_repo = validate_repo_slug(&policy.allowed_repo)?;
+        if repo != allowed_repo {
+            bail!(
+                "agent --confirm is restricted to configured repo '{allowed_repo}'; refusing --repo '{repo}'"
+            );
+        }
+        true
+    } else {
+        false
+    };
 
     let mut peer_result: Option<PeerReportOutcome> = None;
     if let Some(peer_name) = req.peer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let client = peer_client.with_context(|| {
             format!("--peer '{peer_name}' requested, but no PeerClient was configured")
         })?;
-        let labels = vec!["bug".to_string(), "from-report".to_string()];
+        let labels = vec![primary_label.clone(), "from-report".to_string()];
         let created: PeerCardCreated = client
             .create_card(&PeerCardRequest {
                 title: draft.title.clone(),
@@ -2181,13 +2278,20 @@ pub async fn execute_report_with_prompter(
                 Vec::new(),
             ),
         };
-        let new_issue_url = build_github_new_issue_url(&repo, &draft.title, &draft.body);
+        let new_issue_url =
+            build_github_new_issue_url_with_label(&repo, &draft.title, &draft.body, &primary_label);
         let (created, issue_url) = if req.confirm {
-            let typed = prompter.prompt_confirm_title(&repo, &draft.title)?;
-            if typed.trim() != draft.title {
-                bail!("confirmation mismatch; nothing published");
-            }
-            let url = create_github_issue(&repo, &draft.title, &draft.body, gh_bin)?;
+            let url = if agent_auto_confirm {
+                let labels = [primary_label.as_str(), "agent-filed"];
+                create_github_issue_with_labels(&repo, &draft.title, &draft.body, &labels, gh_bin)?
+            } else {
+                let typed = prompter.prompt_confirm_title(&repo, &draft.title)?;
+                if typed.trim() != draft.title {
+                    bail!("confirmation mismatch; nothing published");
+                }
+                let labels = [primary_label.as_str()];
+                create_github_issue_with_labels(&repo, &draft.title, &draft.body, &labels, gh_bin)?
+            };
             (true, Some(url))
         } else {
             (false, None)

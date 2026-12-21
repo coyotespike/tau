@@ -2,9 +2,11 @@
 //!
 //! Task delegation under `tau browser` is not a separate execution engine. It builds a prompt
 //! (standing scope, method, checkout, and report notes, optional configured `[browser].sites`,
-//! and task / url / done-condition fields), picks a Sonnet-class backend by default, and submits
-//! through exactly the same `POST /delegate` (CLI) or `JobManager::submit` (Telegram) path as
-//! `tau delegate` / `/bg`. Token scoping and origin policy are unchanged.
+//! and task / url / done-condition fields), resolves the implicit backend via
+//! `browser_backend -> worker_backend -> primary_backend` (leaving it unpinned so healthy
+//! `fallback_backends` take over if it is on cooldown), and submits through exactly the same
+//! `POST /delegate` (CLI) or `JobManager::submit` (Telegram) path as `tau delegate` / `/bg`.
+//! Token scoping and origin policy are unchanged.
 
 use crate::config::TauConfig;
 
@@ -78,25 +80,16 @@ pub fn build_browser_prompt(
 
 /// Default backend for a `browser` job on `profile`, in order:
 /// 1. the profile's `browser_backend`, if set;
-/// 2. the first configured backend (in config key order, i.e. alphabetical) whose name
-///    contains `"sonnet"` (case-insensitive);
-/// 3. the profile's `worker_backend`.
+/// 2. the profile's `worker_backend`, if set;
+/// 3. the profile's `primary_backend`.
 ///
-/// Returns `None` when none apply (the daemon then falls back to the primary backend,
-/// exactly as for `tau delegate`).
+/// Returns `None` only when `profile` does not exist in `cfg.profiles`.
 pub fn default_browser_backend(cfg: &TauConfig, profile: &str) -> Option<String> {
-    let pcfg = cfg.profiles.get(profile);
-    if let Some(b) = pcfg.and_then(|p| p.browser_backend.clone()) {
-        return Some(b);
-    }
-    if let Some(name) = cfg
-        .backends
-        .keys()
-        .find(|name| name.to_ascii_lowercase().contains("sonnet"))
-    {
-        return Some(name.clone());
-    }
-    pcfg.and_then(|p| p.worker_backend.clone())
+    let pcfg = cfg.profiles.get(profile)?;
+    pcfg.browser_backend
+        .clone()
+        .or_else(|| pcfg.worker_backend.clone())
+        .or_else(|| Some(pcfg.primary_backend.clone()))
 }
 
 #[cfg(test)]
@@ -182,18 +175,36 @@ mod tests {
     }
 
     #[test]
-    fn default_backend_picks_sonnet_from_example_config() {
-        let cfg = example_config();
+    fn default_backend_ignores_sonnet_substring_and_follows_browser_worker_primary() {
+        let mut cfg = example_config();
         let profile = cfg
             .profiles
             .keys()
             .next()
             .expect("example has a profile")
             .clone();
+        // Even with an `agy_claude_sonnet` backend present in config, do NOT silently hijack!
+        assert!(cfg.backends.keys().any(|k| k.contains("sonnet")));
+        {
+            let p = cfg.profiles.get_mut(&profile).unwrap();
+            p.browser_backend = None;
+            p.worker_backend = Some("codex".into());
+            p.primary_backend = "agy_neon_low".into();
+        }
         assert_eq!(
             default_browser_backend(&cfg, &profile).as_deref(),
-            Some("agy_claude_sonnet")
+            Some("codex")
         );
+
+        // When worker_backend is also unset, resolve to primary_backend (not *sonnet*).
+        cfg.profiles.get_mut(&profile).unwrap().worker_backend = None;
+        assert_eq!(
+            default_browser_backend(&cfg, &profile).as_deref(),
+            Some("agy_neon_low")
+        );
+
+        // Unknown profile returns None.
+        assert_eq!(default_browser_backend(&cfg, "nonexistent"), None);
     }
 
     #[test]
@@ -205,19 +216,5 @@ mod tests {
             default_browser_backend(&cfg, &profile).as_deref(),
             Some("claude_pro")
         );
-    }
-
-    #[test]
-    fn default_backend_falls_back_to_worker_backend() {
-        let mut cfg = example_config();
-        cfg.backends.retain(|k, _| !k.contains("sonnet"));
-        let profile = cfg.profiles.keys().next().unwrap().clone();
-        cfg.profiles.get_mut(&profile).unwrap().worker_backend = Some("codex".into());
-        assert_eq!(
-            default_browser_backend(&cfg, &profile).as_deref(),
-            Some("codex")
-        );
-        cfg.profiles.get_mut(&profile).unwrap().worker_backend = None;
-        assert_eq!(default_browser_backend(&cfg, &profile), None);
     }
 }

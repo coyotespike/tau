@@ -302,6 +302,29 @@ impl MemoryStore {
         Ok(rows)
     }
 
+    /// Fetch the most recent recorded turns for a specific chat/topic `turn_key` across ANY
+    /// backend (ordered oldest-first). Filters in Rust so special characters in `turn_key` never
+    /// interact with SQL LIKE patterns.
+    pub fn recent_turns_for_key(
+        &self,
+        profile: &str,
+        turn_key: &str,
+        limit: usize,
+    ) -> Result<Vec<RecentTurnRow>> {
+        let cap = limit.clamp(1, 20);
+        let needle = format!(":{turn_key}:");
+        let all = self.recent_turns(profile, 40)?;
+        let mut matched: Vec<RecentTurnRow> = all
+            .into_iter()
+            .filter(|row| row.path_or_id.contains(&needle))
+            .collect();
+        if matched.len() > cap {
+            let drain = matched.len() - cap;
+            matched.drain(..drain);
+        }
+        Ok(matched)
+    }
+
     /// Incrementally index a profile's workspace Markdown files (`MEMORY.md`, `STATE.md`, `USER.md`,
     /// `LEARNINGS.md`, and `memory/*.md`, explicitly excluding `memory-archive/`).
     pub fn reindex_workspace(&self, profile: &str, workspace: &Path) -> Result<ReindexReport> {

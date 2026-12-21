@@ -134,6 +134,9 @@ pub struct DelegateRequest {
     pub thread_id: Option<i64>,
     pub workspace: Option<PathBuf>,
     pub backend_override: Option<String>,
+    /// `true` ONLY when the caller explicitly pinned `--backend` (disables automatic failover to
+    /// healthy `fallback_backends` when `backend_override` is on cooldown).
+    pub backend_pinned: bool,
     /// Optional model for the chosen backend (`--model`); validated against that backend's catalogue.
     pub model_override: Option<String>,
     pub notify: bool,
@@ -173,6 +176,7 @@ impl Default for DelegateRequest {
             thread_id: None,
             workspace: None,
             backend_override: None,
+            backend_pinned: false,
             model_override: None,
             notify: true,
             origin: "delegate".to_string(),
@@ -546,6 +550,7 @@ pub fn build_worker_prompt_with_browser(
             "{WORKER_PREAMBLE_MARKER} Autonomous background task — never ask the user for confirmation or whether to retry. \
              Persist through soft obstacles: diagnose errors and {distinct_note}. \
              Verify outcomes objectively (exit code, tests, file/state/HTTP inspection) before reporting done; never fabricate verification output. \
+             Proactively notice ways to help, keep handoff notes sharp for the next model, and when you hit a `tau` bug or UX rough edge, file a clean card (`tau board create --title '...' --label bug|ux`), file a zero-PII GitHub issue (`tau report --title '...' --observed '...' --github --confirm`), or append `[FRICTION: <slug> | <detail>]`. \
              Stop early ONLY with an explicit tag at the end of your reply: \
              [NEEDS_HUMAN: spend | reason] (real payment/spend), \
              [NEEDS_HUMAN: destructive | reason] (irreversible/destructive action outside scope), \
@@ -1151,7 +1156,7 @@ impl JobManager {
             None => runner.resolve_effective_workspace(req.chat_id).await?,
         };
 
-        let has_backend_override = req.backend_override.is_some();
+        let backend_pinned = req.backend_pinned;
         let backend_id = req
             .backend_override
             .clone()
@@ -1160,7 +1165,7 @@ impl JobManager {
         if !runner.backends.contains_key(&backend_id) {
             bail!("unknown backend '{backend_id}'");
         }
-        if has_backend_override {
+        if backend_pinned {
             let Some(bcfg) = runner.config.raw.backends.get(&backend_id) else {
                 bail!("unknown backend '{backend_id}'");
             };
@@ -1187,9 +1192,11 @@ impl JobManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        // A pinned model only makes sense on its own backend: never fail over away from it.
+        // Only an explicitly pinned backend (`--backend`), an explicit `--model`, or a warm session
+        // resume disables automatic failover; implicit defaults (including `tau browser` default
+        // `browser_backend`) fall back cleanly across healthy `fallback_backends` when on cooldown.
         let allow_failover =
-            !has_backend_override && model.is_none() && resume_vendor_session_id.is_none();
+            !backend_pinned && model.is_none() && resume_vendor_session_id.is_none();
         // When not user-pinned, if the default worker backend is already in quota cooldown or
         // marked degraded, step cleanly to the first available configured fallback backend.
         let backend_id = if allow_failover {
@@ -2490,6 +2497,7 @@ impl JobManager {
             thread_id: reconciled.thread_id,
             workspace: Some(PathBuf::from(&reconciled.workspace)),
             backend_override: Some(reconciled.backend_id),
+            backend_pinned: true,
             model_override: reconciled.model.clone(),
             notify: req.notify.unwrap_or(reconciled.notify),
             origin: "delegate".to_string(),
@@ -3813,6 +3821,7 @@ impl JobManager {
                                     thread_id: rec.row.thread_id,
                                     workspace: if ws.is_dir() { Some(ws) } else { None },
                                     backend_override: Some(rec.row.backend_id.clone()),
+                                    backend_pinned: true,
                                     model_override: rec.row.model.clone(),
                                     notify: rec.row.notify,
                                     origin: "delegate".to_string(),
@@ -3886,6 +3895,7 @@ impl JobManager {
                                     thread_id: rec.row.thread_id,
                                     workspace: if ws.is_dir() { Some(ws) } else { None },
                                     backend_override: Some(rec.row.backend_id.clone()),
+                                    backend_pinned: true,
                                     model_override: rec.row.model.clone(),
                                     notify: rec.row.notify,
                                     origin: "delegate".to_string(),

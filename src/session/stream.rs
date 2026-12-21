@@ -26,13 +26,15 @@ use crate::backend::{
     AgentBackend, AsyncSessionEvent, ControlEvent, PermissionDecision, PermissionOption,
     PromptInput, RequestId, SessionHandle, SessionOverrides, StopReason, TurnSink, TurnView,
 };
-use crate::chat_update::{collect_known_secrets, scrub_secrets};
+use crate::chat_update::scrub_secrets;
 use crate::config::{AgyPermissionMode, ApprovalPolicy, BackendConfig, BackendKind, DraftPreviewMode};
 use crate::db::{unix_now, PendingPermissionRow, SessionRow, TurnMetricRow, VendorSessionRow};
 use crate::jobs::{
     format_fresh_session_job_context, JobProgressEvent, MAX_JOB_PROGRESS_EVENTS,
 };
 use crate::markdown::truncate_streaming_preview;
+use crate::memory::RecentTurnRow;
+use crate::report::collect_known_secrets;
 use crate::telegram::{InlineButton, TELEGRAM_MAX_MESSAGE_CHARS};
 
 use super::*;
@@ -48,6 +50,197 @@ pub const MAX_ORCHESTRATOR_DENIAL_RECOVERIES: u8 = 2;
 
 /// Maximum automatic silent recovery retries for non-orchestrator permission policy denials.
 pub const MAX_POLICY_DENIAL_RECOVERIES: u8 = 1;
+
+/// Maximum bytes of `MEMORY.md` embedded into the turn-1 `<session-handoff>` capsule (4 KiB).
+pub const HANDOFF_MEMORY_MAX_BYTES: usize = 4 * 1024;
+/// Maximum bytes of `STATE.md` embedded into the turn-1 `<session-handoff>` capsule (3 KiB).
+pub const HANDOFF_STATE_MAX_BYTES: usize = 3 * 1024;
+/// Number of recent cross-backend turns embedded into `<session-handoff>`.
+pub const HANDOFF_RECENT_TURNS_LIMIT: usize = 6;
+/// Maximum bytes allocated to recent cross-backend turns in `<session-handoff>`.
+pub const HANDOFF_TURNS_MAX_BYTES: usize = 2_560;
+
+const HANDOFF_OPEN_TAG: &str = "<session-handoff>";
+const HANDOFF_CLOSE_TAG: &str = "</session-handoff>";
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn read_capped_workspace_file(workspace: &Path, filename: &str, max_bytes: usize) -> Option<String> {
+    let path = workspace.join(filename);
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= max_bytes {
+        Some(trimmed.to_string())
+    } else {
+        let slice = truncate_utf8_bytes(trimmed, max_bytes);
+        Some(format!("{slice}\n...(truncated)"))
+    }
+}
+
+fn collapse_turn_snippet(raw: &str, max_chars: usize) -> String {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        let mut s: String = collapsed.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
+fn parse_recent_turn_fields(content: &str) -> (String, String, String) {
+    let mut backend = String::new();
+    if let Some(first_line) = content.lines().next() {
+        if let Some((_, rest)) = first_line.split_once("Backend:") {
+            backend = rest.trim().to_string();
+        }
+    }
+    let user_part = content
+        .split_once("\n\nUser:\n")
+        .map(|(_, rest)| {
+            rest.split_once("\n\nAssistant:\n")
+                .map(|(u, _)| u)
+                .unwrap_or(rest)
+        })
+        .unwrap_or("");
+    let assistant_part = content
+        .split_once("\n\nAssistant:\n")
+        .map(|(_, a)| a)
+        .unwrap_or("");
+    (
+        backend,
+        collapse_turn_snippet(user_part, 200),
+        collapse_turn_snippet(assistant_part, 240),
+    )
+}
+
+fn dedupe_handoff_lines(input: &str) -> String {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for line in input.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            out.push(line);
+            continue;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(line);
+        }
+    }
+    out.join("\n")
+}
+
+/// Build a compact, ToS-safe, zero-tool-call `<session-handoff>...</session-handoff>` capsule
+/// for turn 1 of a fresh interactive session (`/new`, `/model` swap, `/backend` swap, or cooldown
+/// fallback).
+///
+/// Combines bounded `MEMORY.md` (<= 4 KiB), `STATE.md` (<= 3 KiB), and the last 4–6 turns across
+/// ANY backend from `memory.sqlite`, deduplicates repeated lines, and scrubs known secrets.
+/// Returns `None` when none of those sources have content.
+pub fn build_session_handoff_capsule(
+    workspace: &Path,
+    recent_turns: &[RecentTurnRow],
+    current_backend: &str,
+    known_secrets: &[String],
+) -> Option<String> {
+    let mem_text = read_capped_workspace_file(workspace, "MEMORY.md", HANDOFF_MEMORY_MAX_BYTES);
+    let state_text = read_capped_workspace_file(workspace, "STATE.md", HANDOFF_STATE_MAX_BYTES);
+
+    let mut turn_lines: Vec<String> = Vec::new();
+    let mut prior_backends: Vec<String> = Vec::new();
+    let mut turn_bytes = 0usize;
+    let slice_start = recent_turns.len().saturating_sub(HANDOFF_RECENT_TURNS_LIMIT);
+    for row in &recent_turns[slice_start..] {
+        let (bid, user_s, asst_s) = parse_recent_turn_fields(&row.content);
+        if user_s.is_empty() && asst_s.is_empty() {
+            continue;
+        }
+        if !bid.is_empty() && bid != current_backend && !prior_backends.contains(&bid) {
+            prior_backends.push(bid.clone());
+        }
+        let tag = if bid.is_empty() {
+            "turn".to_string()
+        } else {
+            bid
+        };
+        let entry = if asst_s.is_empty() {
+            format!("- [{tag}] User: {user_s}")
+        } else if user_s.is_empty() {
+            format!("- [{tag}] Assistant: {asst_s}")
+        } else {
+            format!("- [{tag}] User: {user_s} | Assistant: {asst_s}")
+        };
+        if !turn_lines.is_empty() && turn_bytes + entry.len() + 1 > HANDOFF_TURNS_MAX_BYTES {
+            break;
+        }
+        turn_bytes += entry.len() + 1;
+        turn_lines.push(entry);
+    }
+
+    if mem_text.is_none() && state_text.is_none() && turn_lines.is_empty() {
+        return None;
+    }
+
+    let mut sections: Vec<String> = Vec::new();
+    sections.push(
+        "Frozen turn-1 context (already loaded — no need to read MEMORY.md or STATE.md unless editing them):"
+            .to_string(),
+    );
+    if let Some(mem) = mem_text {
+        sections.push(format!("## MEMORY.md\n{mem}"));
+    }
+    if let Some(st) = state_text {
+        sections.push(format!("## STATE.md\n{st}"));
+    }
+    if !turn_lines.is_empty() {
+        let header = if prior_backends.is_empty() {
+            format!("## Recent Turns (last {})", turn_lines.len())
+        } else {
+            format!(
+                "## Recent Cross-Model Turns (last {}; prior backend: {})",
+                turn_lines.len(),
+                prior_backends.join(", ")
+            )
+        };
+        sections.push(format!("{header}\n{}", turn_lines.join("\n")));
+    }
+
+    let combined = sections.join("\n\n");
+    let deduped = dedupe_handoff_lines(&combined);
+    let scrubbed = scrub_secrets(&deduped, known_secrets);
+    let sanitized = scrubbed
+        .replace(HANDOFF_OPEN_TAG, "")
+        .replace(HANDOFF_CLOSE_TAG, "");
+    Some(format!("{HANDOFF_OPEN_TAG}\n{sanitized}\n{HANDOFF_CLOSE_TAG}"))
+}
+
+/// Strip any accidentally echoed `<session-handoff>...</session-handoff>` block from an
+/// assistant reply before sending it to Telegram.
+pub fn strip_session_handoff_echo(text: &str) -> String {
+    let mut out = text.to_string();
+    while let Some(start) = out.find(HANDOFF_OPEN_TAG) {
+        if let Some(rel_end) = out[start..].find(HANDOFF_CLOSE_TAG) {
+            let end = start + rel_end + HANDOFF_CLOSE_TAG.len();
+            out.replace_range(start..end, "");
+        } else {
+            out.replace_range(start..start + HANDOFF_OPEN_TAG.len(), "");
+        }
+    }
+    out.trim().to_string()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeniedToolCall {
@@ -1478,6 +1671,53 @@ impl ProfileRunner {
 
             let mut attempt_input = prompt_input.clone();
             if opened_fresh && opts.inject_fresh_job_context {
+                // Zero-tool-call Cross-Model Handoff Capsule: preload MEMORY.md (<= 4 KiB),
+                // STATE.md (<= 3 KiB), and last 4–6 cross-backend turns from memory.sqlite once
+                // on turn 1 so /new, /model, /backend swaps, and cooldown fallbacks have instant
+                // continuity while preserving prefix cache on subsequent turns.
+                let turn_key_str = match &opts.turn_key {
+                    TurnKey::Interactive(t) => match t.thread_id {
+                        Some(tid) => format!("chat-{}:topic:{tid}", t.chat_id),
+                        None => format!("chat-{}", t.chat_id),
+                    },
+                    TurnKey::Job(jid) => format!("job-{jid}"),
+                };
+                let recent_turns = if let Some(ref mem) = self.memory {
+                    let mem_clone = Arc::clone(mem);
+                    let prof = self.profile_name.clone();
+                    let tkey = turn_key_str.clone();
+                    tokio::task::spawn_blocking(move || {
+                        mem_clone.recent_turns_for_key(&prof, &tkey, HANDOFF_RECENT_TURNS_LIMIT)
+                    })
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let ws_for_handoff = workspace.to_path_buf();
+                let cur_bid = backend_id.clone();
+                let handoff_secrets = if known_secrets.is_empty() {
+                    collect_known_secrets(&self.config)
+                } else {
+                    known_secrets.clone()
+                };
+                if let Some(handoff_block) = tokio::task::spawn_blocking(move || {
+                    build_session_handoff_capsule(
+                        &ws_for_handoff,
+                        &recent_turns,
+                        &cur_bid,
+                        &handoff_secrets,
+                    )
+                })
+                .await
+                .ok()
+                .flatten()
+                {
+                    attempt_input.text = format!("{handoff_block}\n\n{}", attempt_input.text);
+                }
+
                 let now_ctx = unix_now();
                 if let Ok(ctx_rows) = self
                     .db
@@ -3066,6 +3306,11 @@ impl ProfileRunner {
             }
 
             if let Some(reply_text) = final_output {
+                let reply_text = if reply_text.contains(HANDOFF_OPEN_TAG) {
+                    strip_session_handoff_echo(&reply_text)
+                } else {
+                    reply_text
+                };
                 let suppress_steered_cancel_send =
                     final_interrupt_cause == Some(InterruptCause::UserSteer) && cancelled;
                 if opts.send_final_reply_to_telegram && !suppress_steered_cancel_send {
@@ -3792,5 +4037,82 @@ mod tests {
             "I can't do that inline, so I started job-1a2b3c4d via tau delegate."
         ));
         assert!(!looks_like_capability_dead_end("Here is the summary you asked for."));
+    }
+
+    #[test]
+    fn session_handoff_capsule_preloads_memory_state_cross_model_turns_dedupes_and_scrubs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = tmp.path();
+
+        // Empty workspace + no turns -> None (no prompt overhead).
+        assert_eq!(
+            build_session_handoff_capsule(ws, &[], "claude_pro", &[]),
+            None
+        );
+
+        let secret = "sk-live-SUPERSECRETTOKEN1234567890";
+        std::fs::write(
+            ws.join("MEMORY.md"),
+            format!("# Memory\n- Prefer concise mobile replies.\n- Shared durable fact.\n- Token leak {secret}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("STATE.md"),
+            "# Open Loops\n- Shared durable fact.\n- Finish release verification.\n",
+        )
+        .unwrap();
+
+        let turns = vec![
+            RecentTurnRow {
+                id: 1,
+                path_or_id: "turn:1000:chat-123:aaaa111111".into(),
+                title: "Check status".into(),
+                content: "Origin: telegram | Backend: agy_neon_high\n\nUser:\nCheck deployment status\n\nAssistant:\nAll hubs healthy.".into(),
+                updated_at: 1000,
+            },
+            RecentTurnRow {
+                id: 2,
+                path_or_id: "turn:1060:chat-123:bbbb222222".into(),
+                title: "Switch model".into(),
+                content: format!(
+                    "Origin: telegram | Backend: deepseek\n\nUser:\nContinue with key {secret}\n\nAssistant:\nContinuing release check."
+                ),
+                updated_at: 1060,
+            },
+        ];
+
+        let capsule = build_session_handoff_capsule(
+            ws,
+            &turns,
+            "claude_pro",
+            &[secret.to_string()],
+        )
+        .expect("capsule built");
+        assert!(capsule.starts_with("<session-handoff>\n"));
+        assert!(capsule.ends_with("\n</session-handoff>"));
+        assert!(capsule.contains("## MEMORY.md"));
+        assert!(capsule.contains("## STATE.md"));
+        assert!(capsule.contains("prior backend: agy_neon_high, deepseek"));
+        assert!(capsule.contains("[agy_neon_high] User: Check deployment status"));
+        assert!(capsule.contains("[deepseek]"));
+        // Deduplication: "Shared durable fact." appears only once across MEMORY.md + STATE.md.
+        assert_eq!(capsule.matches("Shared durable fact.").count(), 1);
+        // Secret scrubbing: raw secret must NEVER appear anywhere in the capsule.
+        assert!(!capsule.contains(secret));
+        // Compliance lint must accept the handoff capsule as ToS-safe user context.
+        crate::kanban::lint_prompt_is_compliant(&capsule).unwrap();
+
+        // Strip echoed handoff tag cleanly.
+        let echoed = format!("{capsule}\n\nHere is the actual answer.");
+        assert_eq!(strip_session_handoff_echo(&echoed), "Here is the actual answer.");
+
+        // Cap enforcement: > 4 KiB MEMORY.md and > 3 KiB STATE.md are truncated safely.
+        let big_mem = "a".repeat(6000);
+        let big_state = "b".repeat(5000);
+        std::fs::write(ws.join("MEMORY.md"), &big_mem).unwrap();
+        std::fs::write(ws.join("STATE.md"), &big_state).unwrap();
+        let capped = build_session_handoff_capsule(ws, &[], "claude_pro", &[]).unwrap();
+        assert!(capped.len() < 8_000, "capsule should respect 4KiB+3KiB caps, got {}", capped.len());
+        assert!(capped.contains("...(truncated)"));
     }
 }

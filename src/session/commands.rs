@@ -1017,6 +1017,8 @@ impl ProfileRunner {
                     • `/search <query>` — instant 0-LLM search across workspace notes, turns, and board\n\
                     • `/memory` — instant 0-LLM memory index stats and file budgets\n\
                     • `/board [approve <id> [note]]` — instant 0-LLM board summary or owner card approval\n\
+                    • `/bug <text>` — file a Kanban `bug` card immediately (0-LLM)\n\
+                    • `/feedback <text>` — file a Kanban `ux` feedback card immediately (0-LLM)\n\
                     • `/refine [focus]` — run a manual self-review pass on recent work\n\
                     • `/learning` — show self-review counters, skills, and recent updates\n\
                     • `/status` — active backend, session, workspace, policy\n\
@@ -1111,6 +1113,66 @@ impl ProfileRunner {
                 };
                 let _ = tg
                     .send_message_in_thread(chat_id, &text, true, None, thread_id)
+                    .await;
+                true
+            }
+            "/bug" | "/feedback" => {
+                let is_bug = cmd == "/bug";
+                let trimmed = arg.trim();
+                if trimmed.is_empty() {
+                    let usage = if is_bug {
+                        "Usage: `/bug <description>` — file a Kanban `bug` card immediately (0-LLM)."
+                    } else {
+                        "Usage: `/feedback <idea or friction>` — file a Kanban `ux` feedback card immediately (0-LLM)."
+                    };
+                    let _ = tg
+                        .send_message_in_thread(chat_id, usage, true, Some(message_id), thread_id)
+                        .await;
+                    return true;
+                }
+                let board_path = self.resolve_board_db_path();
+                let profile_name = self.profile_name.clone();
+                let actor = format!("telegram:user:{}", from_user_id.unwrap_or(chat_id));
+                let raw_text = trimmed.to_string();
+                let res = tokio::task::spawn_blocking(move || -> Result<String> {
+                    if let Some(parent) = board_path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                    }
+                    let store = BoardStore::open(&board_path)?;
+                    let card = create_quick_feedback_card(
+                        &store,
+                        &profile_name,
+                        &actor,
+                        &raw_text,
+                        is_bug,
+                    )?;
+                    let safe_title = crate::markdown::sanitize_alert_field(&card.title, 120);
+                    let (icon, kind_label) = if is_bug {
+                        ("🐛", "bug")
+                    } else {
+                        ("💡", "ux")
+                    };
+                    Ok(format!(
+                        "{icon} Filed `{kind_label}` card `{}`: {safe_title}",
+                        card.id
+                    ))
+                })
+                .await;
+                let text = match res {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(err)) => format!(
+                        "⚠️ Failed to file card: {}",
+                        crate::markdown::sanitize_alert_field(&err.to_string(), 240)
+                    ),
+                    Err(err) => format!(
+                        "⚠️ Card filing task failed: {}",
+                        crate::markdown::sanitize_alert_field(&err.to_string(), 240)
+                    ),
+                };
+                let _ = tg
+                    .send_message_in_thread(chat_id, &text, true, Some(message_id), thread_id)
                     .await;
                 true
             }
@@ -1210,7 +1272,7 @@ impl ProfileRunner {
                     let _ = tg.send_message(chat_id, usage, true, None).await;
                     return true;
                 }
-                let (prompt, backend_override) = if is_browser {
+                let (prompt, backend_override, backend_pinned) = if is_browser {
                     let (explicit_backend, task) = match parse_browser_command_args(arg) {
                         Ok(parsed) => parsed,
                         Err(msg) => {
@@ -1218,6 +1280,7 @@ impl ProfileRunner {
                             return true;
                         }
                     };
+                    let backend_pinned = explicit_backend.is_some();
                     let backend_override = if let Some(b) = explicit_backend {
                         if !self.config.raw.backends.contains_key(b) {
                             let available = self
@@ -1247,9 +1310,10 @@ impl ProfileRunner {
                     (
                         crate::browser::build_browser_prompt(task, None, None, &sites),
                         backend_override,
+                        backend_pinned,
                     )
                 } else {
-                    (arg.to_string(), None)
+                    (arg.to_string(), None, false)
                 };
                 match self
                     .jobs
@@ -1261,6 +1325,7 @@ impl ProfileRunner {
                         thread_id,
                         workspace: None,
                         backend_override,
+                        backend_pinned,
                         notify: true,
                         origin: "telegram".to_string(),
                         verify_cmd: None,
@@ -4358,8 +4423,92 @@ fn parse_update_rollback_command(arg: &str) -> Option<std::result::Result<(), &'
     Some(Ok(()))
 }
 
+/// Create a 0-LLM Kanban `bug` or `ux` card directly from Telegram `/bug` or `/feedback`.
+pub fn create_quick_feedback_card(
+    store: &BoardStore,
+    profile_name: &str,
+    actor: &str,
+    raw_text: &str,
+    is_bug: bool,
+) -> Result<crate::board::BoardCard> {
+    let trimmed = raw_text.trim();
+    anyhow::ensure!(!trimmed.is_empty(), "card text must not be empty");
+    let first_line = trimmed
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or(trimmed)
+        .trim();
+    let title: String = if first_line.chars().count() > 120 {
+        let mut s: String = first_line.chars().take(119).collect();
+        s.push('…');
+        s
+    } else {
+        first_line.to_string()
+    };
+    let (label, origin) = if is_bug {
+        ("bug", "owner:bug")
+    } else {
+        ("ux", "owner:ux")
+    };
+    let notes = format!("Filed via Telegram (`/{}`) on profile `{profile_name}`:\n\n{trimmed}", if is_bug { "bug" } else { "feedback" });
+    store.create(crate::board::CreateTaskInput {
+        id: None,
+        title,
+        notes,
+        status: Some("ready".to_string()),
+        assignee: String::new(),
+        priority: Some("normal".to_string()),
+        origin: Some(origin.to_string()),
+        idempotency_key: None,
+        scheduled_at: None,
+        deadline_at: None,
+        max_retries: None,
+        created_by_card_id: None,
+        labels: vec![label.to_string()],
+        parent_ids: Vec::new(),
+        actor: Some(actor.to_string()),
+        verify_cmd: None,
+    })
+}
+
 fn is_owner_authorized(from_user_id: Option<i64>, allowed_users: &HashSet<i64>) -> bool {
     from_user_id.is_some_and(|uid| allowed_users.contains(&uid))
+}
+
+#[cfg(test)]
+mod quick_feedback_tests {
+    use super::*;
+
+    #[test]
+    fn quick_bug_and_feedback_cards_create_clean_kanban_entries() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = BoardStore::open(&tmp.path().join("board.sqlite")).unwrap();
+
+        let bug = create_quick_feedback_card(
+            &store,
+            "main",
+            "telegram:user:123456",
+            "Browser job failed in 0s when local backend was on cooldown\nSecond line detail.",
+            true,
+        )
+        .unwrap();
+        assert_eq!(bug.title, "Browser job failed in 0s when local backend was on cooldown");
+        assert!(bug.labels.contains(&"bug".to_string()));
+        assert_eq!(bug.origin.as_deref(), Some("owner:bug"));
+        assert!(bug.notes.contains("Second line detail."));
+
+        let ux = create_quick_feedback_card(
+            &store,
+            "main",
+            "telegram:user:123456",
+            "Keep cross-model handoff capsule compact on /model switches",
+            false,
+        )
+        .unwrap();
+        assert!(ux.labels.contains(&"ux".to_string()));
+        assert_eq!(ux.origin.as_deref(), Some("owner:ux"));
+        assert!(ux.notes.contains("/feedback"));
+    }
 }
 
 #[cfg(test)]

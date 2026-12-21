@@ -44,7 +44,7 @@ use tau::peer::{
     PeerCardRequest, PeerClient, PeerDelegateRequest,
 };
 use tau::report::{
-    collect_current_os_usernames, execute_report, format_report_human, read_observed_file,
+    collect_current_os_usernames, format_report_human, read_observed_file,
     ReportRequest, DEFAULT_REPORT_REPO,
 };
 use tau::schedules::{compute_next_run_unix, resolve_schedule_tz, run_scheduler_loop};
@@ -696,13 +696,16 @@ struct ReportArgs {
     /// Target GitHub repository (OWNER/REPO) for --github mode
     #[arg(long, default_value = DEFAULT_REPORT_REPO)]
     repo: String,
+    /// Primary issue/card label (`bug` or `ux`, default: `bug`)
+    #[arg(long, default_value = "bug")]
+    label: String,
     /// Private fleet mode: file scrubbed report as an idempotent board card on a configured peer
     #[arg(long)]
     peer: Option<String>,
     /// Public OSS mode: check open issues, print scrubbed draft + pre-filled new-issue URL (requires --confirm to create)
     #[arg(long, default_value_t = false)]
     github: bool,
-    /// Confirm public GitHub issue creation via `gh issue create` (only valid with --github; blocked in orchestrator mode)
+    /// Confirm public GitHub issue creation via `gh issue create` (only valid with --github; zero-PII verified)
     #[arg(long, default_value_t = false)]
     confirm: bool,
     /// Emit machine-readable JSON output
@@ -1677,6 +1680,7 @@ async fn main() -> Result<()> {
             impact,
             hypothesis,
             repo,
+            label,
             peer,
             github,
             confirm,
@@ -1691,6 +1695,7 @@ async fn main() -> Result<()> {
             impact,
             hypothesis,
             repo,
+            label,
             peer,
             github,
             confirm,
@@ -2276,6 +2281,7 @@ async fn main() -> Result<()> {
                 token_name,
                 token_env,
             } = *args;
+            let backend_pinned = backend.is_some();
             run_delegate(
                 &cfg,
                 DelegateCall {
@@ -2283,6 +2289,7 @@ async fn main() -> Result<()> {
                     prompt,
                     workspace,
                     backend,
+                    backend_pinned,
                     model,
                     chat_id,
                     notify,
@@ -2323,6 +2330,7 @@ async fn main() -> Result<()> {
             let task = task.context("--task is required for `tau browser` (or use `tau browser setup ...`)")?;
             let sites = configured_browser_sites(&cfg.raw);
             let prompt = build_browser_prompt(&task, url.as_deref(), done.as_deref(), &sites);
+            let backend_pinned = backend.is_some();
             let backend = backend.or_else(|| default_browser_backend(&cfg.raw, &profile));
             run_delegate(
                 &cfg,
@@ -2331,6 +2339,7 @@ async fn main() -> Result<()> {
                     prompt,
                     workspace,
                     backend,
+                    backend_pinned,
                     model,
                     chat_id,
                     notify: notify.unwrap_or(true),
@@ -3901,6 +3910,7 @@ async fn run_report_command(
     impact: Option<String>,
     hypothesis: Option<String>,
     repo: String,
+    label: String,
     peer: Option<String>,
     github: bool,
     confirm: bool,
@@ -3917,13 +3927,42 @@ async fn run_report_command(
         }
     };
 
+    let loaded_cfg = expand_tilde(config_path)
+        .ok()
+        .filter(|p| p.is_file())
+        .and_then(|p| ResolvedConfig::load(&p).ok());
+
     let peer_client = if let Some(ref peer_name) = peer {
-        let cfg_path = expand_tilde(config_path)?;
-        let cfg = ResolvedConfig::load(&cfg_path)?;
+        let cfg = match loaded_cfg.as_ref() {
+            Some(c) => c.clone(),
+            None => {
+                let cfg_path = expand_tilde(config_path)?;
+                ResolvedConfig::load(&cfg_path)?
+            }
+        };
         Some(PeerClient::from_config(&cfg, peer_name)?)
     } else {
         None
     };
+
+    let configured_update_repo = loaded_cfg
+        .as_ref()
+        .and_then(|c| c.raw.hub.update_repo.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let allowed_repo = configured_update_repo
+        .clone()
+        .unwrap_or_else(|| DEFAULT_REPORT_REPO.to_string());
+    let effective_repo = if repo == DEFAULT_REPORT_REPO {
+        configured_update_repo.unwrap_or(repo)
+    } else {
+        repo
+    };
+    let allow_agent_github_filing = loaded_cfg
+        .as_ref()
+        .map(|c| c.raw.report.allow_agent_github_filing)
+        .unwrap_or(true);
 
     let req = ReportRequest {
         title,
@@ -3931,14 +3970,27 @@ async fn run_report_command(
         repro,
         impact,
         hypothesis,
-        repo,
+        repo: effective_repo,
         peer,
         github,
         confirm,
     };
 
+    let policy = tau::report::AgentGithubFilingPolicy {
+        allow_agent_github_filing,
+        allowed_repo,
+        label,
+    };
     let os_usernames = collect_current_os_usernames();
-    let res = execute_report(&req, peer_client.as_ref(), Path::new("gh"), &os_usernames).await?;
+    let res = tau::report::execute_report_with_policy(
+        &req,
+        peer_client.as_ref(),
+        Path::new("gh"),
+        &os_usernames,
+        &tau::report::TerminalConfirmPrompter,
+        &policy,
+    )
+    .await?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&res)?);
     } else {
@@ -3992,6 +4044,7 @@ struct DelegateCall {
     prompt: String,
     workspace: Option<PathBuf>,
     backend: Option<String>,
+    backend_pinned: bool,
     model: Option<String>,
     chat_id: Option<i64>,
     notify: bool,
@@ -4012,6 +4065,7 @@ async fn run_delegate(cfg: &ResolvedConfig, call: DelegateCall) -> Result<()> {
         prompt,
         workspace,
         backend,
+        backend_pinned,
         model,
         chat_id,
         notify,
@@ -4066,6 +4120,7 @@ async fn run_delegate(cfg: &ResolvedConfig, call: DelegateCall) -> Result<()> {
         "prompt": prompt,
         "workspace": workspace_str,
         "backend": backend,
+        "backend_pinned": backend_pinned,
         "model": model,
         "chat_id": chat_id,
         "notify": notify,
@@ -5267,11 +5322,19 @@ async fn run_board_command(
                     bail!("origin '{orig}' is reserved for daemon self-heal and cannot be forged via CLI");
                 }
             }
+            let untrusted_origin = tau::bugs::is_untrusted_card_origin(origin.as_deref());
             if let Some(reason) = tau::update::detect_agent_approval_context(config_path).await {
                 for lbl in &labels {
                     if tau::bugs::is_reserved_self_heal_add_label(lbl) {
                         bail!(
                             "refusing reserved self-heal label '{lbl}' from agent context ({reason})"
+                        );
+                    }
+                    if untrusted_origin
+                        && matches!(lbl.trim().to_ascii_lowercase().as_str(), "bug" | "ux")
+                    {
+                        bail!(
+                            "refusing label '{lbl}' on untrusted origin card from agent context ({reason})"
                         );
                     }
                 }
@@ -5414,10 +5477,21 @@ async fn run_board_command(
                 bail!("specify at least one --add or --rm label");
             }
             if let Some(reason) = tau::update::detect_agent_approval_context(config_path).await {
+                let target_untrusted = store
+                    .show(&id)
+                    .ok()
+                    .is_some_and(|c| tau::bugs::is_untrusted_card_origin(c.origin.as_deref()));
                 for lbl in &add {
                     if tau::bugs::is_reserved_self_heal_add_label(lbl) {
                         bail!(
                             "refusing to add reserved self-heal label '{lbl}' from agent context ({reason})"
+                        );
+                    }
+                    if target_untrusted
+                        && matches!(lbl.trim().to_ascii_lowercase().as_str(), "bug" | "ux")
+                    {
+                        bail!(
+                            "refusing to add label '{lbl}' to untrusted origin card from agent context ({reason})"
                         );
                     }
                 }
@@ -7233,6 +7307,7 @@ token_env = "TG_TOKEN"
                     impact,
                     hypothesis,
                     repo,
+                    label,
                     peer,
                     github,
                     confirm,
@@ -7245,6 +7320,7 @@ token_env = "TG_TOKEN"
                 assert_eq!(impact.as_deref(), Some("Operational only"));
                 assert_eq!(hypothesis.as_deref(), Some("Check outbox flush order"));
                 assert_eq!(repo, "coyotespike/tau");
+                assert_eq!(label, "bug");
                 assert_eq!(peer.as_deref(), Some("alpha"));
                 assert!(github);
                 assert!(confirm);

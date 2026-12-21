@@ -291,6 +291,7 @@ fn dispatcher_gating_enforces_pause_quiet_cooldowns_affected_backend_daily_cap_a
         card_state: None,
         last_fingerprint_attempt_unix: None,
         now_unix: 1_700_000_000,
+        accept_agent_bug_cards: true,
     };
     let _ = base_ctx;
 
@@ -320,6 +321,7 @@ fn dispatcher_gating_enforces_pause_quiet_cooldowns_affected_backend_daily_cap_a
         card_state: None,
         last_fingerprint_attempt_unix: None,
         now_unix: 1_700_000_000,
+        accept_agent_bug_cards: true,
     });
     assert_eq!(
         d_ok,
@@ -358,6 +360,7 @@ fn dispatcher_gating_enforces_pause_quiet_cooldowns_affected_backend_daily_cap_a
             card_state: None,
             last_fingerprint_attempt_unix: None,
             now_unix: 1_700_000_000,
+        accept_agent_bug_cards: true,
         }),
         DispatchDecision::Skip(DispatchBlockReason::ModeDisabled(SelfHealMode::Off))
     );
@@ -386,6 +389,7 @@ fn dispatcher_gating_enforces_pause_quiet_cooldowns_affected_backend_daily_cap_a
             card_state: None,
             last_fingerprint_attempt_unix: None,
             now_unix: 1_700_000_000,
+        accept_agent_bug_cards: true,
         }),
         DispatchDecision::Skip(DispatchBlockReason::HubPaused)
     );
@@ -420,6 +424,7 @@ fn dispatcher_gating_enforces_pause_quiet_cooldowns_affected_backend_daily_cap_a
             card_state: None,
             last_fingerprint_attempt_unix: None,
             now_unix: 1_700_000_000,
+        accept_agent_bug_cards: true,
         }),
         DispatchDecision::Skip(DispatchBlockReason::ActiveTauRepoJob("job-busy".to_string()))
     );
@@ -448,6 +453,7 @@ fn dispatcher_gating_enforces_pause_quiet_cooldowns_affected_backend_daily_cap_a
             card_state: None,
             last_fingerprint_attempt_unix: None,
             now_unix: 1_700_000_000,
+        accept_agent_bug_cards: true,
         }),
         DispatchDecision::Skip(DispatchBlockReason::DailyCapReached { used: 4, max: 4 })
     );
@@ -474,6 +480,7 @@ fn dispatcher_gating_enforces_pause_quiet_cooldowns_affected_backend_daily_cap_a
             card_state: None,
             last_fingerprint_attempt_unix: None,
             now_unix: 1_700_000_000,
+        accept_agent_bug_cards: true,
         }),
         DispatchDecision::Dispatch {
             fixer_backend: "agy_neon_high".to_string(),
@@ -506,6 +513,7 @@ fn dispatcher_gating_enforces_pause_quiet_cooldowns_affected_backend_daily_cap_a
             card_state: None,
             last_fingerprint_attempt_unix: None,
             now_unix: 1_700_000_000,
+        accept_agent_bug_cards: true,
         }),
         DispatchDecision::Skip(DispatchBlockReason::DetectorSignalExcluded)
     );
@@ -536,6 +544,7 @@ fn dispatcher_gating_enforces_pause_quiet_cooldowns_affected_backend_daily_cap_a
             card_state: None,
             last_fingerprint_attempt_unix: None,
             now_unix: 1_700_000_000,
+        accept_agent_bug_cards: true,
         }),
         DispatchDecision::Skip(DispatchBlockReason::NoEligibleFixerBackend)
     );
@@ -564,6 +573,7 @@ fn dispatcher_gating_enforces_pause_quiet_cooldowns_affected_backend_daily_cap_a
             card_state: None,
             last_fingerprint_attempt_unix: None,
             now_unix: 1_700_000_000,
+        accept_agent_bug_cards: true,
         }),
         DispatchDecision::Skip(DispatchBlockReason::BelowQuotaFloor {
             remaining_pct: 18,
@@ -595,6 +605,7 @@ fn dispatcher_gating_enforces_pause_quiet_cooldowns_affected_backend_daily_cap_a
             card_state: None,
             last_fingerprint_attempt_unix: Some(1_700_000_000 - 3600),
             now_unix: 1_700_000_000,
+        accept_agent_bug_cards: true,
         }),
         DispatchDecision::Skip(DispatchBlockReason::FingerprintCooldown { .. })
     ));
@@ -1281,6 +1292,7 @@ async fn h2_forged_agent_cards_are_rejected_and_p0_daily_cap_is_bounded() {
         card_state: None,
         last_fingerprint_attempt_unix: None,
         now_unix: 1_700_000_000,
+        accept_agent_bug_cards: true,
     });
     assert_eq!(
         decision_forged,
@@ -1311,6 +1323,7 @@ async fn h2_forged_agent_cards_are_rejected_and_p0_daily_cap_is_bounded() {
         card_state: None,
         last_fingerprint_attempt_unix: None,
         now_unix: 1_700_000_000,
+        accept_agent_bug_cards: true,
     });
     assert_eq!(
         decision_p0_over_cap,
@@ -1320,16 +1333,159 @@ async fn h2_forged_agent_cards_are_rejected_and_p0_daily_cap_is_bounded() {
         })
     );
 
-    // Reserved origin & label guards
+    // Reserved origin & label guards: `bug` and `ux` are allowed for local agents, while
+    // `self_heal:*` origins, `p0`, `signal:*`, and stop labels remain locked.
     assert!(is_reserved_self_heal_origin("self_heal:worker_failure"));
     assert!(!is_reserved_self_heal_origin("cli"));
     assert!(is_reserved_self_heal_add_label("p0"));
-    assert!(is_reserved_self_heal_add_label("bug"));
+    assert!(!is_reserved_self_heal_add_label("bug"));
+    assert!(!is_reserved_self_heal_add_label("ux"));
     assert!(is_reserved_self_heal_add_label("signal:selftest"));
     assert!(!is_reserved_self_heal_add_label("ops"));
     assert!(is_reserved_self_heal_stop_label("needs-owner"));
     assert!(is_reserved_self_heal_stop_label("heal-reverted"));
     assert!(!is_reserved_self_heal_stop_label("ops"));
+}
+
+#[tokio::test]
+async fn self_heal_rough_edges_quiet_hours_readonly_prompt_quota_scope_doc_diff_and_agent_cards() {
+    let repo = PathBuf::from("/tmp/fake-repo");
+    let wt_root = PathBuf::from("/tmp/fake-wt");
+    let candidates = vec!["agy_neon_high".to_string(), "openrouter_deepseek".to_string()];
+    let no_cd = HashSet::new();
+
+    // (1) Agent-filed `bug` card (non-untrusted) is accepted when accept_agent_bug_cards = true,
+    //     rejected when false; `untrusted:*` card is ALWAYS rejected!
+    let mut agent_bug = make_bug_card("card-agent1", "normal", &["bug"]);
+    agent_bug.origin = Some("cli".to_string());
+    agent_bug.created_by = Some("cli".to_string());
+
+    let mut untrusted_bug = make_bug_card("card-untrusted1", "normal", &["bug"]);
+    untrusted_bug.origin = Some("untrusted:peer:ext".to_string());
+    untrusted_bug.created_by = Some("peer".to_string());
+
+    let ctx_for = |card: &BoardCard, accept_agent: bool, in_quiet_hours: bool, jobs: &[ActiveJobInfo], buckets: &[QuotaBucket], cands: &[String]| {
+        evaluate_dispatch_eligibility(&DispatchContext {
+            effective_mode: SelfHealMode::Fix,
+            hub_paused: false,
+            in_quiet_hours,
+            active_jobs: jobs,
+            active_job_workspaces: &[],
+            repo_path: &repo,
+            worktree_root: &wt_root,
+            active_fix_jobs: 0,
+            max_concurrent_fix_jobs: 1,
+            daily_fix_jobs_today: 0,
+            max_fix_jobs_per_day: 4,
+            per_fingerprint_cooldown_hours: 24,
+            max_attempts_per_bug: 3,
+            quota_floor_pct: 30,
+            quota_buckets: buckets,
+            candidate_backends: cands,
+            cooldown_backends: &no_cd,
+            card,
+            card_state: None,
+            last_fingerprint_attempt_unix: None,
+            now_unix: 1_700_000_000,
+            accept_agent_bug_cards: accept_agent,
+        })
+    };
+
+    assert!(matches!(
+        ctx_for(&agent_bug, true, false, &[], &[], &candidates),
+        DispatchDecision::Dispatch { .. }
+    ));
+    assert_eq!(
+        ctx_for(&agent_bug, false, false, &[], &[], &candidates),
+        DispatchDecision::Skip(DispatchBlockReason::UntrustedCardOrigin)
+    );
+    assert_eq!(
+        ctx_for(&untrusted_bug, true, false, &[], &[], &candidates),
+        DispatchDecision::Skip(DispatchBlockReason::UntrustedCardOrigin)
+    );
+
+    // (2) Rough edge (a): Read-only job prompt mentioning `/dev/tau` does NOT block isolated worktree fix!
+    let readonly_job = vec![ActiveJobInfo {
+        job_id: "job-audit".to_string(),
+        profile_name: "antigravity".to_string(),
+        status: "running".to_string(),
+        prompt_preview: "Read-only audit of /Users/alice/dev/tau/src/".to_string(),
+    }];
+    assert!(matches!(
+        ctx_for(&agent_bug, true, false, &readonly_job, &[], &candidates),
+        DispatchDecision::Dispatch { .. }
+    ));
+
+    // (3) Rough edge (b): QuietHours does NOT block silent worktree fix+test dispatch!
+    assert!(matches!(
+        ctx_for(&agent_bug, true, true, &[], &[], &candidates),
+        DispatchDecision::Dispatch { .. }
+    ));
+
+    // (4) Rough edge (c): Low quota on an unrelated provider (Claude) must NOT block Gemini/OpenRouter fixer!
+    let claude_low = vec![QuotaBucket {
+        provider: "Claude".to_string(),
+        window: "5-Hour Limit Remaining".to_string(),
+        remaining_pct: 5,
+        resets_at: "in 2h".to_string(),
+    }];
+    assert!(matches!(
+        ctx_for(&agent_bug, true, false, &[], &claude_low, &["agy_neon_high".to_string()]),
+        DispatchDecision::Dispatch { .. }
+    ));
+    assert!(matches!(
+        ctx_for(&agent_bug, true, false, &[], &claude_low, &["openrouter_deepseek".to_string()]),
+        DispatchDecision::Dispatch { .. }
+    ));
+    // Low Claude quota STILL blocks a Claude fixer!
+    assert_eq!(
+        ctx_for(&agent_bug, true, false, &[], &claude_low, &["claude_pro".to_string()]),
+        DispatchDecision::Skip(DispatchBlockReason::BelowQuotaFloor {
+            remaining_pct: 5,
+            floor_pct: 30,
+        })
+    );
+
+    // (5) Rough edge (d): Doc-only `.md` diff skips #[test] compilation requirements in daemon gates!
+    let (tmp, git_repo, base_sha) = init_temp_cargo_git_repo();
+    let doc_wt_root = tmp.path().join("doc-wt");
+    let wt = prepare_fix_worktree(&git_repo, &doc_wt_root, "card-doc1", "Update README", "main")
+        .expect("prepare_fix_worktree");
+    std::fs::write(
+        wt.worktree_path.join("README.md"),
+        "# Sample\n\nClarified CLI usage.\n",
+    )
+    .unwrap();
+    let head_sha = ensure_single_squash_commit(
+        &wt.worktree_path,
+        &base_sha,
+        "card-doc1",
+        "Update README",
+    )
+    .unwrap();
+    let gate_report = run_daemon_verification_gates(
+        &git_repo,
+        &wt.worktree_path,
+        &base_sha,
+        &head_sha,
+        &DaemonGateOptions {
+            run_red_green: true,
+            run_clippy: true,
+            run_full_tests: true,
+            cargo_bin: PathBuf::from("/nonexistent/cargo"), // proves compilation was truly skipped!
+            os_usernames: vec![],
+        },
+    )
+    .unwrap();
+    assert!(
+        gate_report.passed,
+        "doc-only .md diff should pass daemon gates without running cargo: {:?}",
+        gate_report.checks
+    );
+    assert!(gate_report
+        .checks
+        .iter()
+        .any(|c| c.name == "added_tests" && c.passed && c.detail.contains("doc-only")));
 }
 
 #[test]
