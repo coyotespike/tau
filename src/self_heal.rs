@@ -931,13 +931,10 @@ pub fn is_trusted_self_heal_card(card: &BoardCard, accept_agent_bug_cards: bool)
     if crate::bugs::is_untrusted_card_origin(card.origin.as_deref()) {
         return false;
     }
-    if card.labels.iter().any(|l| {
+    !card.labels.iter().any(|l| {
         let lower = l.trim().to_ascii_lowercase();
         lower == "needs-approval" || lower == "quarantined" || lower.starts_with("untrusted:")
-    }) {
-        return false;
-    }
-    true
+    })
 }
 
 pub fn is_dispatchable_bug_card(card: &BoardCard) -> bool {

@@ -62,9 +62,7 @@ pub fn is_reserved_self_heal_add_label(label: &str) -> bool {
 
 /// Returns `true` if `origin` marks an untrusted external origin (`untrusted:*`).
 pub fn is_untrusted_card_origin(origin: Option<&str>) -> bool {
-    origin
-        .map(|o| o.trim().to_ascii_lowercase().starts_with("untrusted:"))
-        .unwrap_or(false)
+    origin.is_some_and(|o| o.trim().to_ascii_lowercase().starts_with("untrusted:"))
 }
 
 /// Normalize a structured `[FRICTION: <slug> | <detail>]` tag into `(Some(slug), detail)`,
