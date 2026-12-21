@@ -37,9 +37,40 @@ pub const FRICTION_WINDOW_SECS: i64 = 7 * 86_400;
 pub const WORKER_RETRYABLE_WINDOW_SECS: i64 = 86_400;
 pub const PERMISSION_FRICTION_WINDOW_SECS: i64 = 7 * 86_400;
 pub const DOCTOR_AUTO_CLOSE_STREAK: u32 = 2;
+pub const REPEAT_COMMENT_COOLDOWN_SECS: i64 = 3600;
+pub const REOPEN_COOLDOWN_SECS: i64 = 6 * 3600;
+pub const BUG_SIGNAL_RETENTION_SECS: i64 = 30 * 86_400;
+
+const BUG_LAST_COMMENT_PREFIX: &str = "self_heal:bug_last_comment:";
+const BUG_LAST_REOPEN_PREFIX: &str = "self_heal:bug_last_reopen:";
+const BUG_LAST_PRUNE_KEY: &str = "self_heal:bug_last_prune_ts";
 
 const MAX_EXCERPT_CHARS: usize = 600;
 const MAX_TITLE_CHARS: usize = 120;
+
+/// Returns `true` if `origin` uses the daemon-reserved `self_heal:*` namespace.
+pub fn is_reserved_self_heal_origin(origin: &str) -> bool {
+    origin.trim().to_ascii_lowercase().starts_with("self_heal:")
+}
+
+/// Returns `true` if `label` is a daemon/owner-reserved self-heal trigger label (`bug`, `p0`, `signal:*`).
+pub fn is_reserved_self_heal_add_label(label: &str) -> bool {
+    let lower = label.trim().to_ascii_lowercase();
+    lower == "bug" || lower == "p0" || lower.starts_with("signal:")
+}
+
+/// Returns `true` if `label` is a self-heal stop/guardrail label that agents must not remove.
+pub fn is_reserved_self_heal_stop_label(label: &str) -> bool {
+    matches!(
+        label.trim().to_ascii_lowercase().as_str(),
+        "needs-owner"
+            | "heal-exhausted"
+            | "heal-reverted"
+            | "self-heal-ready"
+            | "needs-owner-approval"
+            | "signal:detector"
+    )
+}
 
 /// Canonical driver name tracked on every bug signal and card (`driver:<name>`).
 pub fn driver_name_for_backend(backend: &BackendConfig) -> &'static str {
@@ -565,6 +596,21 @@ pub async fn record_bug_signal_and_maybe_file(
         })
         .await?;
 
+    // M5: Periodic bounded retention pruning (>30d bug_signals & expired/old self_heal_approvals).
+    let last_prune = db
+        .get_kv(BUG_LAST_PRUNE_KEY.to_string())
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    if now.saturating_sub(last_prune) >= 86_400 {
+        let cutoff = now - BUG_SIGNAL_RETENTION_SECS;
+        let _ = db.prune_old_bug_signals(cutoff).await;
+        let _ = db.prune_old_self_heal_approvals(cutoff).await;
+        let _ = db.set_kv(BUG_LAST_PRUNE_KEY.to_string(), now.to_string()).await;
+    }
+
     let (occurrences, threshold_met) = match input.kind.as_str() {
         SIGNAL_FRICTION => {
             let distinct = db
@@ -638,22 +684,65 @@ pub async fn record_bug_signal_and_maybe_file(
         if !input.driver.trim().is_empty() {
             let _ = store.add_label(&existing.id, &format!("driver:{}", input.driver.trim()));
         }
+
+        // M5: Rate-limit reopening done/archived cards (and never auto-reopen reverted cards).
         if matches!(existing.status.as_str(), "done" | "archived") {
-            let _ = store.set_status(
-                &existing.id,
-                "ready",
-                "self-heal",
-                Some("Re-opened after signal recurred"),
-            );
+            let is_reverted = existing
+                .labels
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case("heal-reverted"));
+            if !is_reverted {
+                let reopen_key = format!("{BUG_LAST_REOPEN_PREFIX}{}", existing.id);
+                let last_reopen = db
+                    .get_kv(reopen_key.clone())
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.trim().parse::<i64>().ok());
+                let completed_at = store.task_completed_at(&existing.id).ok().flatten();
+                let within_reopen_cooldown = last_reopen
+                    .is_some_and(|ts| now >= ts && now.saturating_sub(ts) < REOPEN_COOLDOWN_SECS);
+                let within_close_cooldown = completed_at
+                    .is_some_and(|ts| now >= ts && now.saturating_sub(ts) < REOPEN_COOLDOWN_SECS);
+                if !within_reopen_cooldown && !within_close_cooldown {
+                    let _ = store.set_status(
+                        &existing.id,
+                        "ready",
+                        "self-heal",
+                        Some("Re-opened after signal recurred"),
+                    );
+                    let _ = db.set_kv(reopen_key, now.to_string()).await;
+                }
+            }
         }
-        let comment = format_repeat_comment(
-            occurrences,
-            &input.backend,
-            &input.driver,
-            &safe_ref,
-            &safe_excerpt,
-        );
-        store.comment(&existing.id, "self-heal", &comment)?;
+
+        // M5: Rate-limit repeat comments on the same card (max 1 per hour).
+        let comment_key = format!("{BUG_LAST_COMMENT_PREFIX}{}", existing.id);
+        let last_comment = db
+            .get_kv(comment_key.clone())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|s| s.trim().parse::<i64>().ok());
+        let allow_comment = match last_comment {
+            Some(ts) => now.saturating_sub(ts) >= REPEAT_COMMENT_COOLDOWN_SECS,
+            None => true,
+        };
+        let card_commented = if allow_comment {
+            let comment = format_repeat_comment(
+                occurrences,
+                &input.backend,
+                &input.driver,
+                &safe_ref,
+                &safe_excerpt,
+            );
+            store.comment(&existing.id, "self-heal", &comment)?;
+            let _ = db.set_kv(comment_key, now.to_string()).await;
+            true
+        } else {
+            false
+        };
+
         return Ok(BugSignalOutcome {
             signal_id,
             fingerprint,
@@ -661,7 +750,7 @@ pub async fn record_bug_signal_and_maybe_file(
             threshold_met: true,
             card_id: Some(existing.id),
             card_created: false,
-            card_commented: true,
+            card_commented,
         });
     }
 
@@ -689,13 +778,22 @@ pub async fn record_bug_signal_and_maybe_file(
     }
     for extra in &input.extra_labels {
         let trimmed = extra.trim();
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty()
+            && scan_text_for_pii(trimmed, "bug_label", os_usernames).is_empty()
+        {
             label_set.insert(trimmed.to_string());
         }
     }
 
     let title = build_safe_card_title(&input, os_usernames);
-    let notes = build_safe_card_notes(&input, &fingerprint, &safe_ref, &safe_excerpt, risk_tier);
+    let notes = build_safe_card_notes(
+        &input,
+        &fingerprint,
+        &safe_ref,
+        &safe_excerpt,
+        risk_tier,
+        os_usernames,
+    );
 
     let card = store.create(CreateTaskInput {
         title,
@@ -721,10 +819,25 @@ pub async fn record_bug_signal_and_maybe_file(
     })
 }
 
+fn scrub_inline_field(val: &str, os_usernames: &[String]) -> String {
+    let cleaned = strip_ansi_and_control(val, 160);
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    if scan_text_for_pii(&cleaned, "bug_field", os_usernames).is_empty() {
+        cleaned
+    } else {
+        "<redacted>".to_string()
+    }
+}
+
 fn build_safe_card_title(input: &BugSignalInput, os_usernames: &[String]) -> String {
     let (_, scrubbed_msg) = scrub_evidence_excerpt(&input.message, "", os_usernames);
+    let safe_hint = scrub_inline_field(&input.source_hint, os_usernames);
+    let safe_driver = scrub_inline_field(&input.driver, os_usernames);
+    let safe_backend = scrub_inline_field(&input.backend, os_usernames);
     let summary_part = if scrubbed_msg.is_empty() || scrubbed_msg.starts_with("<redacted") {
-        input.source_hint.trim().to_string()
+        safe_hint.clone()
     } else {
         scrubbed_msg
             .lines()
@@ -736,10 +849,10 @@ fn build_safe_card_title(input: &BugSignalInput, os_usernames: &[String]) -> Str
     let raw = format!(
         "[bug/{}] {}: {}",
         input.kind,
-        if input.backend.is_empty() {
-            &input.driver
+        if safe_backend.is_empty() {
+            &safe_driver
         } else {
-            &input.backend
+            &safe_backend
         },
         summary_part
     );
@@ -747,10 +860,7 @@ fn build_safe_card_title(input: &BugSignalInput, os_usernames: &[String]) -> Str
     if scan_text_for_pii(&truncated, "bug_title", os_usernames).is_empty() {
         truncated
     } else {
-        format!(
-            "[bug/{}] {} ({})",
-            input.kind, input.driver, input.source_hint
-        )
+        format!("[bug/{}] {} ({})", input.kind, safe_driver, safe_hint)
     }
 }
 
@@ -760,17 +870,23 @@ fn build_safe_card_notes(
     safe_ref: &str,
     safe_excerpt: &str,
     risk_tier: &str,
+    os_usernames: &[String],
 ) -> String {
+    let safe_driver = scrub_inline_field(&input.driver, os_usernames);
+    let safe_backend = scrub_inline_field(&input.backend, os_usernames);
+    let safe_profile = scrub_inline_field(&input.profile, os_usernames);
+    let safe_hint = scrub_inline_field(&input.source_hint, os_usernames);
+    let safe_cli_ver = scrub_inline_field(&input.cli_version, os_usernames);
     let mut lines = vec![
         format!("fingerprint: `{fingerprint}`"),
-        format!("kind: `{}` | driver: `{}` | backend: `{}` | profile: `{}`", input.kind, input.driver, input.backend, input.profile),
-        format!("source_hint: `{}` | risk: `{risk_tier}` | tau_version: `{}`", input.source_hint, input.tau_version),
+        format!("kind: `{}` | driver: `{safe_driver}` | backend: `{safe_backend}` | profile: `{safe_profile}`", input.kind),
+        format!("source_hint: `{safe_hint}` | risk: `{risk_tier}` | tau_version: `{}`", input.tau_version),
     ];
     if !input.perms_hash.trim().is_empty() {
         lines.push(format!("perms_hash: `{}`", input.perms_hash.trim()));
     }
-    if !input.cli_version.trim().is_empty() {
-        lines.push(format!("cli_version: `{}`", input.cli_version.trim()));
+    if !safe_cli_ver.is_empty() {
+        lines.push(format!("cli_version: `{safe_cli_ver}`"));
     }
     if !safe_ref.is_empty() {
         lines.push(format!("evidence: `{safe_ref}`"));
@@ -1042,5 +1158,92 @@ Finished the check.
             .await
             .unwrap();
         assert_eq!(board.show(&cid).unwrap().status, "done");
+    }
+
+    #[tokio::test]
+    async fn repeat_comments_and_reopenings_are_rate_limited_and_old_rows_pruned() {
+        let dir = TempDir::new().unwrap();
+        let db = Db::open(&dir.path().join("tau.sqlite")).unwrap();
+        let board = BoardStore::open(&dir.path().join("board.sqlite")).unwrap();
+
+        let t0 = unix_now();
+        let make_sig = |ts: i64| {
+            let mut input = BugSignalInput::new(
+                SIGNAL_DOCTOR,
+                "hub",
+                "hub",
+                "hub",
+                "managed block drift",
+                "doctor:drift",
+            );
+            input.fingerprint_override = Some("doctor:drift".to_string());
+            input.ts_override = Some(ts);
+            input
+        };
+
+        // 1. Initial filing creates card (0 comments)
+        let r1 = record_bug_signal_and_maybe_file(&db, Some(&board), make_sig(t0), &[])
+            .await
+            .unwrap();
+        assert!(r1.card_created);
+        let cid = r1.card_id.unwrap();
+        assert_eq!(board.show(&cid).unwrap().created_by.as_deref(), Some("self-heal"));
+
+        // 2. First repeat posts comment #1
+        let r2 = record_bug_signal_and_maybe_file(&db, Some(&board), make_sig(t0 + 60), &[])
+            .await
+            .unwrap();
+        assert!(r2.card_commented);
+        assert_eq!(board.show(&cid).unwrap().comments.len(), 1);
+
+        // 3. Immediate second repeat within 1h is rate-limited (no comment spam)
+        let r3 = record_bug_signal_and_maybe_file(&db, Some(&board), make_sig(t0 + 120), &[])
+            .await
+            .unwrap();
+        assert!(!r3.card_commented);
+        assert_eq!(board.show(&cid).unwrap().comments.len(), 1);
+
+        // 4. Repeat after >1h posts comment #2
+        let r4 = record_bug_signal_and_maybe_file(
+            &db,
+            Some(&board),
+            make_sig(t0 + REPEAT_COMMENT_COOLDOWN_SECS + 120),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(r4.card_commented);
+        assert_eq!(board.show(&cid).unwrap().comments.len(), 2);
+
+        // 5. Close card -> immediate recurrence within reopen cooldown does NOT reopen it!
+        board.set_status(&cid, "done", "owner", Some("fixed")).unwrap();
+        let _ = record_bug_signal_and_maybe_file(&db, Some(&board), make_sig(t0 + 200), &[])
+            .await
+            .unwrap();
+        assert_eq!(board.show(&cid).unwrap().status, "done");
+
+        // 6. Recurrence well after reopen cooldown (>6h) reopens it cleanly
+        let _ = record_bug_signal_and_maybe_file(
+            &db,
+            Some(&board),
+            make_sig(t0 + REOPEN_COOLDOWN_SECS + 500),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(board.show(&cid).unwrap().status, "ready");
+
+        // 7. Retention pruning deletes >30d bug_signals while keeping recent rows
+        let old_ts = t0 - BUG_SIGNAL_RETENTION_SECS - 100;
+        let mut old_sig = make_sig(old_ts);
+        old_sig.fingerprint_override = Some("doctor:ancient".to_string());
+        let _ = record_bug_signal_and_maybe_file(&db, None, old_sig, &[])
+            .await
+            .unwrap();
+        let pruned = db
+            .prune_old_bug_signals(t0 - BUG_SIGNAL_RETENTION_SECS)
+            .await
+            .unwrap();
+        assert_eq!(pruned, 1);
     }
 }

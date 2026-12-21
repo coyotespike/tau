@@ -643,6 +643,17 @@ impl Db {
         .await
     }
 
+    pub async fn prune_old_bug_signals(&self, older_than_ts: i64) -> Result<usize> {
+        self.exec(move |conn| {
+            let deleted = conn.execute(
+                "DELETE FROM bug_signals WHERE ts < ?1",
+                params![older_than_ts],
+            )?;
+            Ok(deleted)
+        })
+        .await
+    }
+
     pub async fn get_vendor_session(
         &self,
         profile: String,
@@ -2523,6 +2534,54 @@ impl Db {
                 params![merge_commit_sha, token],
             )?;
             Ok(())
+        })
+        .await
+    }
+
+    pub async fn mark_self_heal_approval_merged(
+        &self,
+        token: String,
+        merge_commit_sha: String,
+        resolved_at: i64,
+    ) -> Result<()> {
+        self.exec(move |conn| {
+            conn.execute(
+                "UPDATE self_heal_approvals
+                 SET status = 'approved', merge_commit_sha = ?1, resolved_at = ?2
+                 WHERE token = ?3",
+                params![merge_commit_sha, resolved_at, token],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn mark_self_heal_approval_merge_failed(
+        &self,
+        token: String,
+        resolved_at: i64,
+    ) -> Result<()> {
+        self.exec(move |conn| {
+            conn.execute(
+                "UPDATE self_heal_approvals
+                 SET status = 'merge_failed', resolved_at = ?1
+                 WHERE token = ?2",
+                params![resolved_at, token],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn prune_old_self_heal_approvals(&self, older_than_ts: i64) -> Result<usize> {
+        self.exec(move |conn| {
+            let deleted = conn.execute(
+                "DELETE FROM self_heal_approvals
+                 WHERE (status != 'pending' AND COALESCE(resolved_at, created_at) < ?1)
+                    OR (status = 'pending' AND expires_at < ?1)",
+                params![older_than_ts],
+            )?;
+            Ok(deleted)
         })
         .await
     }

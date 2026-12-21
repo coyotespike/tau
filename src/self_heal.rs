@@ -13,10 +13,11 @@
 //! - Merging a fix branch NEVER tags, pushes, runs `tau update`, or restarts the daemon.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Utc};
@@ -45,12 +46,41 @@ pub const SELF_HEAL_CARD_STATE_PREFIX: &str = "self_heal:card_state:";
 pub const SELF_HEAL_ACTIVE_CARDS_KEY: &str = "self_heal:active_cards";
 pub const SELF_HEAL_DAILY_COUNT_PREFIX: &str = "self_heal:daily_count:";
 pub const SELF_HEAL_REVERTED_TIMESTAMPS_KEY: &str = "self_heal:reverted_merges";
+pub const SELF_HEAL_LAST_PRUNE_KEY: &str = "self_heal:last_prune_ts";
 
 pub const SELF_HEAL_APPROVAL_TTL_SECS: i64 = 7 * 86_400;
+pub const SELF_HEAL_RETENTION_SECS: i64 = 30 * 86_400;
+pub const P0_DAILY_CAP_BONUS: usize = 2;
+pub const CARGO_GATE_TIMEOUT_SECS: u64 = 600;
+pub const GIT_CMD_TIMEOUT_SECS: u64 = 60;
+pub const DAEMON_GATE_TOTAL_TIMEOUT_SECS: u64 = 1200;
 pub const MAX_DIFF_LINES: usize = 400;
 pub const MAX_DIFF_FILES: usize = 6;
 pub const AUTO_MERGE_MAX_DIFF_LINES: usize = 150;
 pub const CALLBACK_SHA_PREFIX_LEN: usize = 12;
+
+pub const SAFE_CARGO_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "LANG",
+    "USER",
+];
+
+pub const SAFE_GIT_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_AUTHOR_DATE",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "GIT_COMMITTER_DATE",
+    "LANG",
+];
 
 // ============================================================================
 // 1. Deterministic Risk Classifier (`self_heal::risk`)
@@ -112,12 +142,13 @@ pub mod risk {
             return Some("modifies bugs.rs (no self-escalation)");
         }
 
-        // Security, permissions, approval, HTTP, update, config, firewall, and scrubber paths.
+        // Security, permissions, approval, HTTP, Telegram/command, update, config, firewall, and scrubber paths.
         match file_name {
             "claude_perms.rs" => return Some("modifies claude_perms.rs"),
             "agy_perms.rs" => return Some("modifies agy_perms.rs"),
             "approval.rs" => return Some("modifies approval.rs"),
             "http.rs" => return Some("modifies http.rs"),
+            "telegram.rs" => return Some("modifies telegram.rs"),
             "update.rs" => return Some("modifies update.rs"),
             "config.rs" => return Some("modifies config.rs"),
             "kanban.rs" => return Some("modifies kanban.rs"),
@@ -129,6 +160,15 @@ pub mod risk {
             _ => {}
         }
 
+        if lower == "src/session/commands.rs" || lower.ends_with("/session/commands.rs") {
+            return Some("modifies src/session/commands.rs");
+        }
+        if lower.starts_with("assets/") || lower.contains("/assets/") {
+            return Some("modifies assets/** (compiled-in instructions/assets)");
+        }
+        if lower.starts_with("skills/") || lower.contains("/skills/") {
+            return Some("modifies skills/** (bundled agent skills)");
+        }
         if lower.starts_with("deploy/") || lower.contains("/deploy/") {
             return Some("modifies deploy/**");
         }
@@ -149,7 +189,7 @@ pub mod risk {
         let lower = norm.to_ascii_lowercase();
         let file_name = lower.rsplit('/').next().unwrap_or(lower.as_str());
 
-        if lower.ends_with(".md") {
+        if matches!(lower.as_str(), "readme.md" | "changelog.md") {
             return true;
         }
         if lower.starts_with("docs/") {
@@ -161,7 +201,7 @@ pub mod risk {
         if file_name == "workspace_docs.rs" || file_name == "doctor.rs" {
             return true;
         }
-        if file_name.contains("parser") || lower.contains("/parsers/") {
+        if lower.starts_with("src/parsers/") {
             return true;
         }
         false
@@ -672,6 +712,7 @@ pub enum DispatchBlockReason {
     ActiveTauRepoJob(String),
     ConcurrencyCapReached { active: usize, max: usize },
     DailyCapReached { used: usize, max: usize },
+    UntrustedCardOrigin,
     NotBugCard,
     DetectorSignalExcluded,
     CardAlreadyEscalated(String),
@@ -693,6 +734,9 @@ impl std::fmt::Display for DispatchBlockReason {
                 write!(f, "concurrent fix cap reached ({active}/{max})")
             }
             Self::DailyCapReached { used, max } => write!(f, "daily fix cap reached ({used}/{max})"),
+            Self::UntrustedCardOrigin => {
+                write!(f, "card was not created by daemon self-heal (untrusted origin/actor)")
+            }
             Self::NotBugCard => write!(f, "card does not carry 'bug' label"),
             Self::DetectorSignalExcluded => write!(f, "signal:detector cards are never auto-fixed"),
             Self::CardAlreadyEscalated(lbl) => write!(f, "card carries stop label '{lbl}'"),
@@ -786,7 +830,32 @@ pub fn extract_affected_drivers(card: &BoardCard) -> Vec<String> {
         .collect()
 }
 
+/// Returns `true` ONLY for cards created authoritatively by the daemon self-heal pipeline
+/// (`origin` starting with `self_heal:` AND immutable creation actor `created_by == "self-heal"`).
+/// Prevents agents from forging cards via `tau board create` into the self-heal fix pipeline.
+pub fn is_authoritative_self_heal_card(card: &BoardCard) -> bool {
+    let origin_ok = card
+        .origin
+        .as_deref()
+        .map(|o| o.trim().starts_with("self_heal:"))
+        .unwrap_or(false);
+    let actor_ok = card
+        .created_by
+        .as_deref()
+        .map(|a| a.trim() == "self-heal")
+        .unwrap_or(false);
+    origin_ok && actor_ok
+}
+
+pub fn is_dispatchable_bug_card(card: &BoardCard) -> bool {
+    is_authoritative_self_heal_card(card)
+        && card.labels.iter().any(|l| l.eq_ignore_ascii_case("bug"))
+}
+
 pub fn is_p0_bug_card(card: &BoardCard) -> bool {
+    if !is_authoritative_self_heal_card(card) {
+        return false;
+    }
     card.priority.eq_ignore_ascii_case("urgent")
         || card.priority.eq_ignore_ascii_case("p0")
         || card.labels.iter().any(|l| {
@@ -937,6 +1006,10 @@ pub fn evaluate_dispatch_eligibility(ctx: &DispatchContext<'_>) -> DispatchDecis
         });
     }
 
+    if !is_authoritative_self_heal_card(ctx.card) {
+        return DispatchDecision::Skip(DispatchBlockReason::UntrustedCardOrigin);
+    }
+
     let has_bug = ctx
         .card
         .labels
@@ -972,10 +1045,15 @@ pub fn evaluate_dispatch_eligibility(ctx: &DispatchContext<'_>) -> DispatchDecis
     }
 
     let is_p0 = is_p0_bug_card(ctx.card);
-    if !is_p0 && ctx.daily_fix_jobs_today >= ctx.max_fix_jobs_per_day {
+    let effective_daily_cap = if is_p0 {
+        ctx.max_fix_jobs_per_day.saturating_add(P0_DAILY_CAP_BONUS)
+    } else {
+        ctx.max_fix_jobs_per_day
+    };
+    if ctx.daily_fix_jobs_today >= effective_daily_cap {
         return DispatchDecision::Skip(DispatchBlockReason::DailyCapReached {
             used: ctx.daily_fix_jobs_today,
-            max: ctx.max_fix_jobs_per_day,
+            max: effective_daily_cap,
         });
     }
 
@@ -1150,28 +1228,321 @@ pub fn sanitize_git_ref_component(raw: &str) -> Result<String> {
     Ok(clean)
 }
 
-fn run_git_sync(cwd: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .args(args)
+/// Filter an environment iterator down to strictly allowlisted keys.
+/// Ensures ZERO daemon secrets (`TAU_*`, `TELEGRAM_*`, `OPENROUTER_*`, `OP_*`, etc.) leak into
+/// daemon-spawned git or cargo verification subprocesses.
+pub fn filter_safe_env<I, K, V>(vars: I, allowed_keys: &[&str]) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: Into<String>,
+    V: Into<String>,
+{
+    let mut out = BTreeMap::new();
+    for (k, v) in vars {
+        let ks = k.into();
+        if allowed_keys.iter().any(|allowed| *allowed == ks) {
+            out.insert(ks, v.into());
+        }
+    }
+    out
+}
+
+pub fn build_safe_cargo_env() -> BTreeMap<String, String> {
+    filter_safe_env(std::env::vars(), SAFE_CARGO_ENV_KEYS)
+}
+
+pub fn build_safe_git_env() -> BTreeMap<String, String> {
+    filter_safe_env(std::env::vars(), SAFE_GIT_ENV_KEYS)
+}
+
+/// Prepend security-hardening config flags to every daemon git invocation so a tampered worktree
+/// or repository config can never execute hooks or fsmonitor helpers as the daemon user.
+pub fn build_hardened_git_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut out = Vec::with_capacity(args.len() + 4);
+    out.push("-c");
+    out.push("core.fsmonitor=false");
+    out.push("-c");
+    out.push("core.hooksPath=/dev/null");
+    out.extend_from_slice(args);
+    out
+}
+
+/// Verify that `cwd/.git` has not been tampered with before running git as the daemon:
+/// - Rejects symlinks on `cwd/.git`.
+/// - If `cwd/.git` is a regular directory (main repo checkout), allows it.
+/// - If `cwd/.git` is a regular file (git worktree pointer), parses `gitdir: <path>`, rejects
+///   path traversal (`..`) or symlink targets, canonicalizes it, and verifies it points strictly
+///   inside `<expected_repo_path>/.git/worktrees/` (when `expected_repo_path` is provided) or
+///   under a `<repo>/.git/worktrees/<name>` directory.
+pub fn verify_worktree_git_pointer(cwd: &Path, expected_repo_path: Option<&Path>) -> Result<()> {
+    let dot_git = cwd.join(".git");
+    let meta = match std::fs::symlink_metadata(&dot_git) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if expected_repo_path.is_some() {
+                bail!("refusing git in {}: missing .git worktree pointer", cwd.display());
+            }
+            return Ok(());
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed inspecting {}", dot_git.display()));
+        }
+    };
+
+    if meta.file_type().is_symlink() {
+        bail!(
+            "refusing git in {}: .git is a symlink (tampered worktree)",
+            cwd.display()
+        );
+    }
+    if meta.is_dir() {
+        return Ok(());
+    }
+    if !meta.is_file() {
+        bail!(
+            "refusing git in {}: .git is neither a directory nor a regular file",
+            cwd.display()
+        );
+    }
+
+    let raw = std::fs::read_to_string(&dot_git)
+        .with_context(|| format!("failed reading {}", dot_git.display()))?;
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("gitdir:") else {
+        bail!(
+            "refusing git in {}: .git file does not start with 'gitdir:'",
+            cwd.display()
+        );
+    };
+    let target_str = rest.trim();
+    if target_str.is_empty() || target_str.contains('\n') || target_str.contains('\r') {
+        bail!(
+            "refusing git in {}: malformed gitdir pointer in .git",
+            cwd.display()
+        );
+    }
+    let raw_target = Path::new(target_str);
+    if raw_target
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        bail!(
+            "refusing git in {}: .git gitdir pointer contains parent traversal ('..')",
+            cwd.display()
+        );
+    }
+    let resolved = if raw_target.is_absolute() {
+        raw_target.to_path_buf()
+    } else {
+        cwd.join(raw_target)
+    };
+    let target_meta = std::fs::symlink_metadata(&resolved).with_context(|| {
+        format!(
+            "refusing git in {}: gitdir target '{}' does not exist",
+            cwd.display(),
+            resolved.display()
+        )
+    })?;
+    if target_meta.file_type().is_symlink() || !target_meta.is_dir() {
+        bail!(
+            "refusing git in {}: gitdir target '{}' must be a real directory (not symlink)",
+            cwd.display(),
+            resolved.display()
+        );
+    }
+
+    let canon_target = std::fs::canonicalize(&resolved).with_context(|| {
+        format!(
+            "refusing git in {}: failed canonicalizing gitdir '{}'",
+            cwd.display(),
+            resolved.display()
+        )
+    })?;
+
+    if let Some(repo) = expected_repo_path {
+        let expected_worktrees = std::fs::canonicalize(repo.join(".git").join("worktrees"))
+            .with_context(|| {
+                format!(
+                    "refusing git in {}: repo '{}' has no canonical .git/worktrees directory",
+                    cwd.display(),
+                    repo.display()
+                )
+            })?;
+        if !canon_target.starts_with(&expected_worktrees) || canon_target == expected_worktrees {
+            bail!(
+                "refusing git in {}: .git pointer '{}' escapes repo worktrees dir '{}'",
+                cwd.display(),
+                canon_target.display(),
+                expected_worktrees.display()
+            );
+        }
+    } else {
+        let parent_ok = canon_target
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            == Some("worktrees");
+        let grandparent_ok = canon_target
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            == Some(".git");
+        if !(parent_ok && grandparent_ok) {
+            bail!(
+                "refusing git in {}: .git pointer '{}' is not under a .git/worktrees directory",
+                cwd.display(),
+                canon_target.display()
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[derive(Debug)]
+struct SubprocessOutput {
+    success: bool,
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+#[cfg(unix)]
+fn terminate_process_group(pid: u32) {
+    use nix::sys::signal::{killpg, Signal};
+    use nix::unistd::Pid;
+    let pgid = Pid::from_raw(pid as i32);
+    let _ = killpg(pgid, Signal::SIGTERM);
+    std::thread::sleep(Duration::from_millis(200));
+    let _ = killpg(pgid, Signal::SIGKILL);
+}
+
+fn run_command_with_timeout(
+    program: &Path,
+    args: &[&str],
+    cwd: &Path,
+    safe_env: &BTreeMap<String, String>,
+    timeout: Duration,
+) -> Result<SubprocessOutput> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .current_dir(cwd)
-        .output()
-        .with_context(|| format!("failed spawning git {:?} in {}", args, cwd.display()))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_clear()
+        .envs(safe_env);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed spawning {} {:?} in {}", program.display(), args, cwd.display()))?;
+    let pid = child.id();
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    #[cfg(unix)]
+                    terminate_process_group(pid);
+                    #[cfg(not(unix))]
+                    {
+                        let _ = child.kill();
+                    }
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    bail!(
+                        "command {} {:?} timed out after {}s (process group reaped)",
+                        program.display(),
+                        args,
+                        timeout.as_secs()
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                #[cfg(unix)]
+                terminate_process_group(pid);
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(err).context("failed polling subprocess status");
+            }
+        }
+    };
+
+    let stdout_bytes = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
+    Ok(SubprocessOutput {
+        success: status.success(),
+        exit_code: status.code(),
+        stdout: String::from_utf8_lossy(&stdout_bytes).to_string(),
+        stderr: String::from_utf8_lossy(&stderr_bytes).to_string(),
+    })
+}
+
+fn run_git_sync_checked(
+    cwd: &Path,
+    expected_repo_path: Option<&Path>,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String> {
+    verify_worktree_git_pointer(cwd, expected_repo_path)?;
+    let hardened_args = build_hardened_git_args(args);
+    let safe_env = build_safe_git_env();
+    let output = run_command_with_timeout(Path::new("git"), &hardened_args, cwd, &safe_env, timeout)?;
+    if !output.success {
         bail!(
             "git {:?} failed (exit {:?}): {}{}",
             args,
-            output.status.code(),
-            stderr.trim(),
-            if stdout.trim().is_empty() {
+            output.exit_code,
+            output.stderr.trim(),
+            if output.stdout.trim().is_empty() {
                 String::new()
             } else {
-                format!(" | stdout: {}", stdout.trim())
+                format!(" | stdout: {}", output.stdout.trim())
             }
         );
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(output.stdout.trim().to_string())
+}
+
+fn run_git_sync(cwd: &Path, args: &[&str]) -> Result<String> {
+    run_git_sync_checked(cwd, None, args, Duration::from_secs(GIT_CMD_TIMEOUT_SECS))
+}
+
+fn run_git_sync_in_worktree(repo_path: &Path, worktree_path: &Path, args: &[&str]) -> Result<String> {
+    run_git_sync_checked(
+        worktree_path,
+        Some(repo_path),
+        args,
+        Duration::from_secs(GIT_CMD_TIMEOUT_SECS),
+    )
 }
 
 /// Resolve the base ref SHA (`origin/main` preferred, falling back to `main` or `HEAD`).
@@ -1245,11 +1616,39 @@ pub fn ensure_single_squash_commit(
     card_id: &str,
     card_title: &str,
 ) -> Result<String> {
+    ensure_single_squash_commit_checked(None, worktree_path, base_sha, card_id, card_title)
+}
+
+pub fn ensure_single_squash_commit_in_repo(
+    repo_path: &Path,
+    worktree_path: &Path,
+    base_sha: &str,
+    card_id: &str,
+    card_title: &str,
+) -> Result<String> {
+    ensure_single_squash_commit_checked(Some(repo_path), worktree_path, base_sha, card_id, card_title)
+}
+
+fn ensure_single_squash_commit_checked(
+    expected_repo_path: Option<&Path>,
+    worktree_path: &Path,
+    base_sha: &str,
+    card_id: &str,
+    card_title: &str,
+) -> Result<String> {
+    let run_wt_git = |args: &[&str]| -> Result<String> {
+        run_git_sync_checked(
+            worktree_path,
+            expected_repo_path,
+            args,
+            Duration::from_secs(GIT_CMD_TIMEOUT_SECS),
+        )
+    };
     let trailer = format!("Self-Heal: {card_id}");
     // Stage any uncommitted edits left by the worker.
-    let status = run_git_sync(worktree_path, &["status", "--porcelain"])?;
+    let status = run_wt_git(&["status", "--porcelain"])?;
     let range = format!("{base_sha}..HEAD");
-    let commit_count: usize = run_git_sync(worktree_path, &["rev-list", "--count", &range])?
+    let commit_count: usize = run_wt_git(&["rev-list", "--count", &range])?
         .parse()
         .unwrap_or(0);
 
@@ -1258,21 +1657,21 @@ pub fn ensure_single_squash_commit(
     }
 
     if status.is_empty() && commit_count == 1 {
-        let msg = run_git_sync(worktree_path, &["log", "-1", "--pretty=%B"])?;
-        if msg.contains(&trailer) {
-            return run_git_sync(worktree_path, &["rev-parse", "HEAD"]);
+        let msg = run_wt_git(&["log", "-1", "--pretty=%B"])?;
+        if msg.lines().any(|l| l.trim() == trailer) {
+            return run_wt_git(&["rev-parse", "HEAD"]);
         }
         let amended = format!("{}\n\n{trailer}", msg.trim());
-        run_git_sync(worktree_path, &["commit", "--amend", "-m", &amended])?;
-        return run_git_sync(worktree_path, &["rev-parse", "HEAD"]);
+        run_wt_git(&["commit", "--no-verify", "--amend", "-m", &amended])?;
+        return run_wt_git(&["rev-parse", "HEAD"]);
     }
 
     // Soft-reset to base_sha, stage everything, and commit a single clean squash commit.
     if commit_count > 0 {
-        run_git_sync(worktree_path, &["reset", "--soft", base_sha])?;
+        run_wt_git(&["reset", "--soft", base_sha])?;
     }
-    run_git_sync(worktree_path, &["add", "-A"])?;
-    let staged = run_git_sync(worktree_path, &["diff", "--cached", "--name-only"])?;
+    run_wt_git(&["add", "-A"])?;
+    let staged = run_wt_git(&["diff", "--cached", "--name-only"])?;
     if staged.is_empty() {
         bail!("fixer produced empty diff after squashing");
     }
@@ -1285,8 +1684,8 @@ pub fn ensure_single_squash_commit(
         .take(72)
         .collect();
     let msg = format!("fix(self-heal): {clean_title}\n\n{trailer}");
-    run_git_sync(worktree_path, &["commit", "-m", &msg])?;
-    run_git_sync(worktree_path, &["rev-parse", "HEAD"])
+    run_wt_git(&["commit", "--no-verify", "-m", &msg])?;
+    run_wt_git(&["rev-parse", "HEAD"])
 }
 
 /// Extract names of newly added `#[test]` / `#[tokio::test]` functions from a unified diff.
@@ -1724,26 +2123,106 @@ impl Drop for EphemeralWorktreeGuard {
     }
 }
 
+/// Run a cargo command with cleared environment (minimal safe keys only) and a bounded timeout,
+/// reaping the entire process group via `killpg` on timeout. Returns `(success, stdout, stderr)`.
+pub fn run_cargo_cmd_with_timeout(
+    cargo_bin: &Path,
+    cwd: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<(bool, String, String)> {
+    let safe_env = build_safe_cargo_env();
+    let out = run_command_with_timeout(cargo_bin, args, cwd, &safe_env, timeout)?;
+    Ok((out.success, out.stdout, out.stderr))
+}
+
+fn run_cargo_cmd_full(cargo_bin: &Path, cwd: &Path, args: &[&str]) -> Result<(bool, String, String)> {
+    run_cargo_cmd_with_timeout(
+        cargo_bin,
+        cwd,
+        args,
+        Duration::from_secs(CARGO_GATE_TIMEOUT_SECS),
+    )
+}
+
 fn run_cargo_cmd(cargo_bin: &Path, cwd: &Path, args: &[&str]) -> Result<(bool, String)> {
-    let output = Command::new(cargo_bin)
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .with_context(|| format!("failed spawning {} {:?}", cargo_bin.display(), args))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let (ok, stdout, stderr) = run_cargo_cmd_full(cargo_bin, cwd, args)?;
     let combined = format!("{}\n{}", stdout.trim(), stderr.trim())
         .trim()
         .to_string();
-    let snippet: String = combined.chars().rev().take(600).collect::<String>().chars().rev().collect();
-    Ok((output.status.success(), snippet))
+    let snippet: String = combined
+        .chars()
+        .rev()
+        .take(600)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    Ok((ok, snippet))
+}
+
+/// Match bare added test function names (from unified diff) against full test paths produced by
+/// `cargo test -- --list` (e.g. `foo::tests::my_test: test` or `integration_fn: test`).
+pub fn parse_cargo_test_list_matches(list_stdout: &str, added_tests: &[String]) -> Vec<String> {
+    let mut matches: BTreeSet<String> = BTreeSet::new();
+    for raw_line in list_stdout.lines() {
+        let trimmed = raw_line.trim();
+        let Some(full_path) = trimmed.strip_suffix(": test") else {
+            continue;
+        };
+        let full_path = full_path.trim();
+        if full_path.is_empty() {
+            continue;
+        }
+        for bare in added_tests {
+            let bare = bare.trim();
+            if bare.is_empty() {
+                continue;
+            }
+            if full_path == bare || full_path.ends_with(&format!("::{bare}")) {
+                matches.insert(full_path.to_string());
+            }
+        }
+    }
+    matches.into_iter().collect()
+}
+
+/// Parse `test result: ... N passed; M failed; ...` summary lines from `cargo test` output.
+/// Returns `(total_passed, total_failed)` summed across all test binaries executed.
+pub fn parse_cargo_test_summary(output: &str) -> (usize, usize) {
+    let mut total_passed = 0usize;
+    let mut total_failed = 0usize;
+    for raw_line in output.lines() {
+        let trimmed = raw_line.trim();
+        if !trimmed.starts_with("test result:") {
+            continue;
+        }
+        // Format: `test result: ok. 1 passed; 0 failed; 0 ignored; ...`
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        for w in tokens.windows(2) {
+            let count_str = w[0].trim_matches(|c: char| !c.is_ascii_digit());
+            let label = w[1].trim_matches(|c: char| !c.is_ascii_alphabetic());
+            if let Ok(n) = count_str.parse::<usize>() {
+                if label == "passed" {
+                    total_passed = total_passed.saturating_add(n);
+                } else if label == "failed" {
+                    total_failed = total_failed.saturating_add(n);
+                }
+            }
+        }
+    }
+    (total_passed, total_failed)
 }
 
 /// Real red/green test verification:
 /// 1. Checks out `base_sha` in an ephemeral detached worktree.
 /// 2. Applies ONLY the test-only patch via `git apply`.
-/// 3. Runs `cargo test --locked <test_name>` and requires RED (non-zero exit).
-/// 4. Cleans up ephemeral worktree, then runs the same test(s) on `head_sha` and requires GREEN (exit 0).
+/// 3. Resolves exact full test paths via `cargo test --locked -- --list` (or accepts compile
+///    failure on base as genuine RED when the test references newly added/fixed symbols).
+/// 4. Runs each resolved full test path with `-- --exact`, parses `test result: N passed; M failed`,
+///    and requires genuine RED (test failed with `failed >= 1`, or base test patch failed to compile).
+/// 5. Cleans up ephemeral worktree, then resolves full test paths on `head_worktree_path`, runs
+///    each resolved test with `-- --exact`, and REQUIRES `passed >= 1` and `failed == 0` (`ran >= 1`)!
 pub fn verify_red_green(
     repo_path: &Path,
     head_worktree_path: &Path,
@@ -1757,6 +2236,14 @@ pub fn verify_red_green(
             name: "red_green".to_string(),
             passed: false,
             detail: "no added test names to verify".to_string(),
+        };
+    }
+
+    if let Err(err) = verify_worktree_git_pointer(head_worktree_path, Some(repo_path)) {
+        return GateCheckResult {
+            name: "red_green".to_string(),
+            passed: false,
+            detail: format!("head worktree .git verification failed: {err}"),
         };
     }
 
@@ -1801,7 +2288,8 @@ pub fn verify_red_green(
         };
     }
     let patch_str = patch_file.to_string_lossy().to_string();
-    let apply_res = run_git_sync(&tmp_dir, &["apply", "--whitespace=nowarn", &patch_str]);
+    let apply_res =
+        run_git_sync_in_worktree(repo_path, &tmp_dir, &["apply", "--whitespace=nowarn", &patch_str]);
     let _ = std::fs::remove_file(&patch_file);
     if let Err(err) = apply_res {
         return GateCheckResult {
@@ -1811,24 +2299,67 @@ pub fn verify_red_green(
         };
     }
 
-    // Run each added test on base + test-only patch -> MUST FAIL (RED)!
+    // Step A (RED): discover full test paths on base + test-only patch.
     let mut red_confirmed = false;
-    for test_name in added_tests {
-        let args = ["test", "--locked", test_name.as_str(), "--", "--exact"];
-        match run_cargo_cmd(cargo_bin, &tmp_dir, &args) {
-            Ok((true, _)) => {
-                // Keep checking remaining tests, though if ALL pass on base it's not red.
-            }
-            Ok((false, _)) => {
-                red_confirmed = true;
-                break;
-            }
-            Err(err) => {
-                return GateCheckResult {
-                    name: "red_green".to_string(),
-                    passed: false,
-                    detail: format!("failed executing cargo test on base worktree: {err}"),
-                };
+    let base_list = match run_cargo_cmd_full(cargo_bin, &tmp_dir, &["test", "--locked", "--", "--list"]) {
+        Ok(res) => res,
+        Err(err) => {
+            return GateCheckResult {
+                name: "red_green".to_string(),
+                passed: false,
+                detail: format!("failed listing tests on base worktree: {err}"),
+            };
+        }
+    };
+
+    if !base_list.0 {
+        // Test patch failed to compile against base commit (e.g. calls new helper/fix API):
+        // genuine RED as long as GREEN compiles and runs >= 1 test on head!
+        red_confirmed = true;
+    } else {
+        let base_full_paths = parse_cargo_test_list_matches(&base_list.1, added_tests);
+        if base_full_paths.is_empty() {
+            return GateCheckResult {
+                name: "red_green".to_string(),
+                passed: false,
+                detail: format!(
+                    "added test(s) {} not found in `cargo test -- --list` on base commit",
+                    added_tests.join(", ")
+                ),
+            };
+        }
+        for full_path in &base_full_paths {
+            let args = ["test", "--locked", full_path.as_str(), "--", "--exact"];
+            match run_cargo_cmd_full(cargo_bin, &tmp_dir, &args) {
+                Ok((ok, stdout, stderr)) => {
+                    let combined = format!("{stdout}\n{stderr}");
+                    let (passed, failed) = parse_cargo_test_summary(&combined);
+                    if !ok && failed >= 1 {
+                        red_confirmed = true;
+                        break;
+                    }
+                    if passed + failed == 0 {
+                        if !ok {
+                            // Compilation or harness failure on base counts as RED.
+                            red_confirmed = true;
+                            break;
+                        }
+                        return GateCheckResult {
+                            name: "red_green".to_string(),
+                            passed: false,
+                            detail: format!(
+                                "cargo test ran 0 tests for '{full_path}' on base commit (invalid RED check)"
+                            ),
+                        };
+                    }
+                }
+                Err(err) => {
+                    return GateCheckResult {
+                        name: "red_green".to_string(),
+                        passed: false,
+                        detail: format!("failed executing cargo test on base worktree: {err}"),
+                    };
+                }
             }
         }
     }
@@ -1847,17 +2378,89 @@ pub fn verify_red_green(
     // Drop ephemeral worktree before running GREEN on head worktree.
     drop(_guard);
 
-    // Run added tests on head worktree -> MUST PASS (GREEN)!
-    for test_name in added_tests {
-        let args = ["test", "--locked", test_name.as_str(), "--", "--exact"];
-        match run_cargo_cmd(cargo_bin, head_worktree_path, &args) {
-            Ok((true, _)) => {}
-            Ok((false, snippet)) => {
-                return GateCheckResult {
-                    name: "red_green".to_string(),
-                    passed: false,
-                    detail: format!("test '{test_name}' failed on head commit (GREEN check): {snippet}"),
-                };
+    // Step B (GREEN): list full test paths on head worktree and require EVERY added test to exist
+    // and execute with `passed >= 1` and `failed == 0`!
+    let head_list = match run_cargo_cmd_full(
+        cargo_bin,
+        head_worktree_path,
+        &["test", "--locked", "--", "--list"],
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            return GateCheckResult {
+                name: "red_green".to_string(),
+                passed: false,
+                detail: format!("failed listing tests on head worktree: {err}"),
+            };
+        }
+    };
+    if !head_list.0 {
+        let snippet: String = format!("{}\n{}", head_list.1.trim(), head_list.2.trim())
+            .chars()
+            .rev()
+            .take(500)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        return GateCheckResult {
+            name: "red_green".to_string(),
+            passed: false,
+            detail: format!("cargo test -- --list failed on head worktree (GREEN check): {snippet}"),
+        };
+    }
+
+    let head_full_paths = parse_cargo_test_list_matches(&head_list.1, added_tests);
+    for bare in added_tests {
+        let found = head_full_paths
+            .iter()
+            .any(|fp| fp == bare || fp.ends_with(&format!("::{bare}")));
+        if !found {
+            return GateCheckResult {
+                name: "red_green".to_string(),
+                passed: false,
+                detail: format!(
+                    "added test '{bare}' not found in `cargo test -- --list` on head commit (GREEN check)"
+                ),
+            };
+        }
+    }
+
+    let mut total_green_ran = 0usize;
+    for full_path in &head_full_paths {
+        let args = ["test", "--locked", full_path.as_str(), "--", "--exact"];
+        match run_cargo_cmd_full(cargo_bin, head_worktree_path, &args) {
+            Ok((ok, stdout, stderr)) => {
+                let combined = format!("{stdout}\n{stderr}");
+                let (passed, failed) = parse_cargo_test_summary(&combined);
+                if !ok || failed > 0 {
+                    let snippet: String = combined
+                        .trim()
+                        .chars()
+                        .rev()
+                        .take(500)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect();
+                    return GateCheckResult {
+                        name: "red_green".to_string(),
+                        passed: false,
+                        detail: format!(
+                            "test '{full_path}' failed on head commit (GREEN check): {snippet}"
+                        ),
+                    };
+                }
+                if passed + failed == 0 {
+                    return GateCheckResult {
+                        name: "red_green".to_string(),
+                        passed: false,
+                        detail: format!(
+                            "test '{full_path}' ran 0 tests on head commit (GREEN requires passed + failed >= 1)"
+                        ),
+                    };
+                }
+                total_green_ran = total_green_ran.saturating_add(passed);
             }
             Err(err) => {
                 return GateCheckResult {
@@ -1869,14 +2472,22 @@ pub fn verify_red_green(
         }
     }
 
+    if total_green_ran == 0 {
+        return GateCheckResult {
+            name: "red_green".to_string(),
+            passed: false,
+            detail: "GREEN check ran 0 tests across all added test names".to_string(),
+        };
+    }
+
     GateCheckResult {
         name: "red_green".to_string(),
         passed: true,
         detail: format!(
-            "verified RED on base {} and GREEN on head for {} test(s): {}",
+            "verified RED on base {} and GREEN on head ({} test run(s)): {}",
             &base_sha[..base_sha.len().min(8)],
-            added_tests.len(),
-            added_tests.join(", ")
+            total_green_ran,
+            head_full_paths.join(", ")
         ),
     }
 }
@@ -1890,8 +2501,10 @@ pub fn run_daemon_verification_gates(
     opts: &DaemonGateOptions,
 ) -> Result<GateReport> {
     let range = format!("{base_sha}..{head_sha}");
-    let diff_text = run_git_sync(worktree_path, &["diff", "--unified=3", &range])?;
-    let changed_files_raw = run_git_sync(worktree_path, &["diff", "--name-only", &range])?;
+    let diff_text =
+        run_git_sync_in_worktree(repo_path, worktree_path, &["diff", "--unified=3", &range])?;
+    let changed_files_raw =
+        run_git_sync_in_worktree(repo_path, worktree_path, &["diff", "--name-only", &range])?;
     let changed_files: Vec<String> = changed_files_raw
         .lines()
         .map(str::trim)
@@ -2544,15 +3157,34 @@ pub async fn resolve_and_execute_heal_callback(
         )));
     }
 
-    // Re-verify live git branch HEAD matches the exact approved `head_sha` before CAS + merge!
-    let live_sha = run_git_sync(repo_path, &["rev-parse", "--verify", &existing.branch_name])
-        .with_context(|| {
-            format!(
-                "failed verifying branch '{}' in {}",
-                existing.branch_name,
-                repo_path.display()
-            )
-        })?;
+    // L4: Enforce self-heal kill switch on Telegram merge callbacks (rejecting remains allowed).
+    let kill_switch_kv = db.get_kv(SELF_HEAL_KILL_SWITCH_KEY.to_string()).await?;
+    if resolve_effective_mode_from_kv(SelfHealMode::Fix, kill_switch_kv.as_deref())
+        == SelfHealMode::Off
+    {
+        return Ok(HealCallbackOutcome::InvalidOrExpired(
+            "Self-heal kill switch is OFF; refusing merge. Clear with `/heal on` first.".to_string(),
+        ));
+    }
+
+    // Re-verify live git branch HEAD matches the exact approved `head_sha` (offloaded off async runtime).
+    let repo_for_verify = repo_path.to_path_buf();
+    let branch_for_verify = existing.branch_name.clone();
+    let live_sha = tokio::task::spawn_blocking(move || {
+        run_git_sync(
+            &repo_for_verify,
+            &["rev-parse", "--verify", &branch_for_verify],
+        )
+    })
+    .await
+    .context("git branch verification task panicked")?
+    .with_context(|| {
+        format!(
+            "failed verifying branch '{}' in {}",
+            existing.branch_name,
+            repo_path.display()
+        )
+    })?;
     if live_sha != existing.head_sha {
         return Ok(HealCallbackOutcome::InvalidOrExpired(format!(
             "Refusing merge: branch '{}' moved from {} to {} after review.",
@@ -2562,12 +3194,14 @@ pub async fn resolve_and_execute_heal_callback(
         )));
     }
 
+    // M4: Atomically transition `pending -> merging` BEFORE running git merge; only mark
+    // `approved` after the isolated worktree merge succeeds, or `merge_failed` on error!
     let Some(won) = db
         .resolve_self_heal_approval_cas(
             token.to_string(),
             existing.head_sha.clone(),
             chat_id,
-            "approved".to_string(),
+            "merging".to_string(),
             now_unix,
         )
         .await?
@@ -2577,15 +3211,47 @@ pub async fn resolve_and_execute_heal_callback(
         ));
     };
 
-    let merge_commit_sha = squash_merge_approved_head(
-        repo_path,
-        &won.card_id,
-        &won.branch_name,
-        Path::new(&won.worktree_path),
-        &won.head_sha,
-    )?;
+    let repo_for_merge = repo_path.to_path_buf();
+    let card_id_for_merge = won.card_id.clone();
+    let branch_for_merge = won.branch_name.clone();
+    let wt_for_merge = PathBuf::from(&won.worktree_path);
+    let head_for_merge = won.head_sha.clone();
 
-    db.record_self_heal_merge_commit(won.token.clone(), merge_commit_sha.clone())
+    let merge_res = tokio::task::spawn_blocking(move || {
+        squash_merge_approved_head(
+            &repo_for_merge,
+            &card_id_for_merge,
+            &branch_for_merge,
+            &wt_for_merge,
+            &head_for_merge,
+        )
+    })
+    .await
+    .context("self-heal squash merge task panicked")?;
+
+    let merge_commit_sha = match merge_res {
+        Ok(sha) => sha,
+        Err(err) => {
+            let _ = db
+                .mark_self_heal_approval_merge_failed(won.token.clone(), now_unix)
+                .await;
+            if let Ok(Some(mut st)) = load_card_heal_state(db, &won.card_id).await {
+                st.status = "merge_failed".to_string();
+                st.updated_at = now_unix;
+                let _ = save_card_heal_state(db, &st).await;
+            }
+            if let Some(store) = board {
+                let _ = store.comment(
+                    &won.card_id,
+                    "self-heal",
+                    &format!("Squash-merge failed for branch `{}`: {err}", won.branch_name),
+                );
+            }
+            return Err(err);
+        }
+    };
+
+    db.mark_self_heal_approval_merged(won.token.clone(), merge_commit_sha.clone(), now_unix)
         .await?;
 
     if let Ok(Some(mut st)) = load_card_heal_state(db, &won.card_id).await {
@@ -2613,8 +3279,9 @@ pub async fn resolve_and_execute_heal_callback(
     })
 }
 
-/// Squash-merge an approved `head_sha` into `main` in `repo_path`.
-/// Never tags, pushes, runs `tau update`, or restarts any service.
+/// Squash-merge an approved `head_sha` into `main` inside an isolated ephemeral worktree.
+/// NEVER runs `git checkout main` in `repo_path`, aborts cleanly on conflict, and never tags,
+/// pushes, runs `tau update`, or restarts any service.
 pub fn squash_merge_approved_head(
     repo_path: &Path,
     card_id: &str,
@@ -2622,18 +3289,13 @@ pub fn squash_merge_approved_head(
     worktree_path: &Path,
     expected_head_sha: &str,
 ) -> Result<String> {
-    // Ensure main working tree is clean.
+    let current_branch = run_git_sync(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])?;
     let dirty = run_git_sync(repo_path, &["status", "--porcelain"])?;
-    if !dirty.is_empty() {
+    if current_branch == "main" && !dirty.is_empty() {
         bail!(
-            "refusing to squash-merge into dirty repo at {}",
+            "refusing to squash-merge while checked-out 'main' worktree at {} has uncommitted changes",
             repo_path.display()
         );
-    }
-
-    let current_branch = run_git_sync(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])?;
-    if current_branch != "main" {
-        run_git_sync(repo_path, &["checkout", "main"])?;
     }
 
     let live_sha = run_git_sync(repo_path, &["rev-parse", "--verify", branch_name])?;
@@ -2643,14 +3305,64 @@ pub fn squash_merge_approved_head(
         );
     }
 
+    let main_sha = run_git_sync(repo_path, &["rev-parse", "--verify", "refs/heads/main"])?;
     let subject = run_git_sync(repo_path, &["log", "-1", "--pretty=%s", expected_head_sha])
         .unwrap_or_else(|_| format!("fix(self-heal): {card_id}"));
-    run_git_sync(repo_path, &["merge", "--squash", expected_head_sha])?;
+
+    // Perform the squash merge inside a dedicated ephemeral detached worktree so the owner's
+    // working checkout is NEVER switched or left mid-merge on conflict.
+    let tmp_merge_wt = std::env::temp_dir().join(format!(
+        "tau-heal-merge-{}",
+        &Uuid::new_v4().simple().to_string()[..12]
+    ));
+    let tmp_str = tmp_merge_wt.to_string_lossy().to_string();
+    run_git_sync(
+        repo_path,
+        &["worktree", "add", "--detach", &tmp_str, &main_sha],
+    )?;
+    let merge_guard = EphemeralWorktreeGuard {
+        repo_path: repo_path.to_path_buf(),
+        worktree_path: tmp_merge_wt.clone(),
+    };
+
+    if let Err(err) = run_git_sync_in_worktree(
+        repo_path,
+        &tmp_merge_wt,
+        &["merge", "--squash", expected_head_sha],
+    ) {
+        let _ = run_git_sync_in_worktree(repo_path, &tmp_merge_wt, &["merge", "--abort"]);
+        let _ = run_git_sync_in_worktree(repo_path, &tmp_merge_wt, &["reset", "--hard", &main_sha]);
+        drop(merge_guard);
+        bail!("squash merge conflicted or failed cleanly (aborted in isolated worktree): {err}");
+    }
+
     let commit_msg = format!(
         "{subject}\n\nSelf-Heal: {card_id}\nSelf-Heal-Approved-Head: {expected_head_sha}"
     );
-    run_git_sync(repo_path, &["commit", "-m", &commit_msg])?;
-    let merge_sha = run_git_sync(repo_path, &["rev-parse", "HEAD"])?;
+    if let Err(err) = run_git_sync_in_worktree(
+        repo_path,
+        &tmp_merge_wt,
+        &["commit", "--no-verify", "-m", &commit_msg],
+    ) {
+        let _ = run_git_sync_in_worktree(repo_path, &tmp_merge_wt, &["reset", "--hard", &main_sha]);
+        drop(merge_guard);
+        bail!("failed committing squash merge in isolated worktree: {err}");
+    }
+
+    let merge_sha = run_git_sync_in_worktree(repo_path, &tmp_merge_wt, &["rev-parse", "HEAD"])?;
+    drop(merge_guard);
+
+    // Compare-and-swap update `refs/heads/main` from `main_sha` to `merge_sha`.
+    run_git_sync(
+        repo_path,
+        &["update-ref", "refs/heads/main", &merge_sha, &main_sha],
+    )?;
+
+    // Only if `repo_path` was already cleanly checked out on `main`, fast-forward its working tree
+    // to match the newly advanced `refs/heads/main` (never runs `git checkout main`).
+    if current_branch == "main" {
+        run_git_sync(repo_path, &["reset", "--hard", &merge_sha])?;
+    }
 
     // Best-effort cleanup of the merged worktree and local branch.
     if worktree_path.exists() {
@@ -2670,6 +3382,50 @@ pub struct RevertOutcome {
     pub revert_commit_sha: String,
 }
 
+/// Find the exact squash/merge commit for `card_id` by matching the exact line trailer
+/// `Self-Heal: <card_id>` while skipping any `Revert "..."` commits.
+pub fn find_exact_self_heal_commit_in_history(
+    repo_path: &Path,
+    card_id: &str,
+) -> Result<Option<String>> {
+    let expected_trailer = format!("Self-Heal: {card_id}");
+    let grep_arg = format!("--grep={expected_trailer}");
+    let Ok(raw) = run_git_sync(
+        repo_path,
+        &["log", "-n", "50", "--fixed-strings", "--format=%H", &grep_arg],
+    ) else {
+        return Ok(None);
+    };
+    for sha in raw.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        let subject = run_git_sync(repo_path, &["log", "-1", "--pretty=%s", sha])
+            .unwrap_or_default();
+        if subject.trim_start().starts_with("Revert \"")
+            || subject.trim_start().starts_with("Revert '")
+        {
+            continue;
+        }
+        let body = run_git_sync(repo_path, &["log", "-1", "--pretty=%B", sha])
+            .unwrap_or_default();
+        if body.lines().any(|line| line.trim() == expected_trailer) {
+            return Ok(Some(sha.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+/// Check if `commit_sha` already has a `This reverts commit <commit_sha>` commit in history.
+fn is_commit_already_reverted_in_history(repo_path: &Path, commit_sha: &str) -> bool {
+    let needle = format!("This reverts commit {commit_sha}");
+    let grep_arg = format!("--grep={needle}");
+    let Ok(raw) = run_git_sync(
+        repo_path,
+        &["log", "-n", "20", "--fixed-strings", "--format=%H", &grep_arg],
+    ) else {
+        return false;
+    };
+    !raw.trim().is_empty()
+}
+
 /// Run `git revert --no-edit <commit>` on the recorded squash/merge commit for `card_id`.
 pub async fn revert_self_heal_card(
     db: &Db,
@@ -2683,29 +3439,44 @@ pub async fn revert_self_heal_card(
         .get_latest_self_heal_approval_for_card(card_id.to_string())
         .await?
     {
+        if row.status == "reverted" {
+            bail!("card '{card_id}' was already reverted");
+        }
         target_sha = row.merge_commit_sha;
     }
-    if target_sha.is_none() {
-        if let Some(st) = load_card_heal_state(db, card_id).await? {
+    if let Some(st) = load_card_heal_state(db, card_id).await? {
+        if st.reverted || st.status == "reverted" {
+            bail!("card '{card_id}' was already reverted");
+        }
+        if target_sha.is_none() {
             target_sha = st.merged_commit_sha.or(st.squash_commit_sha);
         }
     }
-    // Fallback: search git log for `Self-Heal: <card_id>` trailer on HEAD history.
-    if target_sha.is_none() {
-        let grep_arg = format!("--grep=Self-Heal: {card_id}");
-        if let Ok(found) = run_git_sync(
-            repo_path,
-            &["log", "-n", "1", "--format=%H", &grep_arg],
-        ) {
-            if !found.is_empty() {
-                target_sha = Some(found);
+    if let Some(store) = board {
+        if let Ok(card) = store.show(card_id) {
+            if card
+                .labels
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case("heal-reverted"))
+            {
+                bail!("card '{card_id}' is already marked 'heal-reverted'");
             }
         }
+    }
+
+    // L2 Fallback: search git log with `--fixed-strings` and exact trailer verification,
+    // skipping `Revert "..."` commits.
+    if target_sha.is_none() {
+        target_sha = find_exact_self_heal_commit_in_history(repo_path, card_id)?;
     }
 
     let commit_sha = target_sha.ok_or_else(|| {
         anyhow!("no recorded self-heal squash/merge commit found for card '{card_id}'")
     })?;
+
+    if is_commit_already_reverted_in_history(repo_path, &commit_sha) {
+        bail!("commit '{commit_sha}' for card '{card_id}' was already reverted in git history");
+    }
 
     let dirty = run_git_sync(repo_path, &["status", "--porcelain"])?;
     if !dirty.is_empty() {
@@ -2874,6 +3645,26 @@ impl SelfHealDispatcher {
     /// cross-model review -> convergence mode -> proofs + Telegram SHA-bound approval card),
     /// then consume new Kanban board events after `hub_kv["self_heal:notifier_cursor"]`.
     pub async fn poll_once(&self) -> Result<Option<String>> {
+        // M5: Periodically prune >30d bug_signals and resolved/expired self_heal_approvals.
+        let now_prune = unix_now();
+        let last_prune = self
+            .db
+            .get_kv(SELF_HEAL_LAST_PRUNE_KEY.to_string())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(0);
+        if now_prune.saturating_sub(last_prune) >= 86_400 {
+            let cutoff = now_prune - SELF_HEAL_RETENTION_SECS;
+            let _ = self.db.prune_old_bug_signals(cutoff).await;
+            let _ = self.db.prune_old_self_heal_approvals(cutoff).await;
+            let _ = self
+                .db
+                .set_kv(SELF_HEAL_LAST_PRUNE_KEY.to_string(), now_prune.to_string())
+                .await;
+        }
+
         let effective = effective_self_heal_mode(&self.cfg, &self.db).await?;
         if !effective.fix_enabled() {
             return Ok(None);
@@ -3168,6 +3959,14 @@ impl SelfHealDispatcher {
             .collect();
 
         for card_id in active_ids {
+            // M3: Re-check kill switch before processing each active card.
+            if !effective_self_heal_mode(&self.cfg, &self.db)
+                .await
+                .map(|m| m.fix_enabled())
+                .unwrap_or(false)
+            {
+                break;
+            }
             let Some(mut st) = load_card_heal_state(&self.db, &card_id).await? else {
                 let _ = untrack_active_heal_card(&self.db, &card_id).await;
                 continue;
@@ -3229,14 +4028,24 @@ impl SelfHealDispatcher {
                         let _ = untrack_active_heal_card(&self.db, &card_id).await;
                         continue;
                     };
+                    // M3: Re-check kill switch right before launching daemon gates.
+                    if !effective_self_heal_mode(&self.cfg, &self.db)
+                        .await
+                        .map(|m| m.fix_enabled())
+                        .unwrap_or(false)
+                    {
+                        break;
+                    }
+
                     let wt_path = PathBuf::from(&wt_str);
                     let repo_clone = repo_path.clone();
                     let base_clone = base_sha.clone();
                     let cid_clone = card.id.clone();
                     let title_clone = card.title.clone();
 
-                    let gate_res = tokio::task::spawn_blocking(move || -> Result<(String, String, GateReport)> {
-                        let head_sha = ensure_single_squash_commit(
+                    let gate_future = tokio::task::spawn_blocking(move || -> Result<(String, String, GateReport)> {
+                        let head_sha = ensure_single_squash_commit_in_repo(
+                            &repo_clone,
                             &wt_path,
                             &base_clone,
                             &cid_clone,
@@ -3250,11 +4059,34 @@ impl SelfHealDispatcher {
                             &DaemonGateOptions::default(),
                         )?;
                         let range = format!("{base_clone}..{head_sha}");
-                        let diff = run_git_sync(&wt_path, &["diff", "--unified=3", &range])?;
+                        let diff = run_git_sync_in_worktree(
+                            &repo_clone,
+                            &wt_path,
+                            &["diff", "--unified=3", &range],
+                        )?;
                         Ok((head_sha, diff, report))
-                    })
+                    });
+
+                    let gate_res = match tokio::time::timeout(
+                        Duration::from_secs(DAEMON_GATE_TOTAL_TIMEOUT_SECS),
+                        gate_future,
+                    )
                     .await
-                    .context("self-heal daemon gate task panicked")?;
+                    {
+                        Ok(joined) => joined.context("self-heal daemon gate task panicked")?,
+                        Err(_) => Err(anyhow!(
+                            "daemon verification gates timed out after {DAEMON_GATE_TOTAL_TIMEOUT_SECS}s"
+                        )),
+                    };
+
+                    // M3: Re-check kill switch right after daemon gates complete before spawning reviewer.
+                    if !effective_self_heal_mode(&self.cfg, &self.db)
+                        .await
+                        .map(|m| m.fix_enabled())
+                        .unwrap_or(false)
+                    {
+                        break;
+                    }
 
                     match gate_res {
                         Ok((head_sha, diff_text, report)) if report.passed => {

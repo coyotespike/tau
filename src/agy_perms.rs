@@ -1716,6 +1716,101 @@ fn build_plan_from_sources(
     })
 }
 
+/// Build a strictly read-only, `Locked` `ManagedAgyPlan` for `tau consult` on an ACP (`agy`)
+/// backend so consult NEVER inherits `Trusted` / `--dangerously-skip-permissions` or permissive
+/// workspace/command allowlists.
+pub fn resolve_read_only_consult_plan(
+    cfg: &ResolvedConfig,
+    profile_name: &str,
+    profile: &ProfileConfig,
+    backend_id: &str,
+    backend: &BackendConfig,
+    gemini_dir_override: Option<&Path>,
+) -> Result<ManagedAgyPlan> {
+    let cli_dir_name = format!("tau-{}-consult", sanitize_cli_dir_component(profile_name));
+    validate_cli_dir_name(
+        &format!("profile '{profile_name}[consult]' / backend '{backend_id}'"),
+        &cli_dir_name,
+    )?;
+
+    let target_home = resolve_target_home(profile.run_as_user.as_deref());
+    let process_home = resolve_process_home();
+
+    let mut deny_rules = vec![
+        "command(*)".to_string(),
+        "write_file(*)".to_string(),
+        "edit_file(*)".to_string(),
+    ];
+    for home in [target_home.as_deref(), process_home.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        for rel in [
+            ".ssh",
+            ".gemini",
+            ".claude",
+            ".config/tau",
+            ".aws",
+            ".config/gh",
+            ".docker",
+            ".kube",
+        ] {
+            let sensitive = home.join(rel);
+            push_unique(&mut deny_rules, format!("read_file({})", sensitive.display()));
+            push_unique(&mut deny_rules, format!("write_file({})", sensitive.display()));
+        }
+    }
+    if let Some(state_dir) = cfg.state_db_path.parent() {
+        if !state_dir.as_os_str().is_empty() && state_dir.is_absolute() {
+            push_unique(&mut deny_rules, format!("read_file({})", state_dir.display()));
+            push_unique(&mut deny_rules, format!("write_file({})", state_dir.display()));
+        }
+    }
+
+    let settings_path = resolve_settings_path(
+        &backend.args,
+        &cli_dir_name,
+        target_home.as_deref(),
+        gemini_dir_override,
+        profile.run_as_user.as_deref(),
+    );
+
+    Ok(ManagedAgyPlan {
+        profile_name: profile_name.to_string(),
+        backend_id: backend_id.to_string(),
+        is_worker: false,
+        mode: AgyPermissionMode::Locked,
+        cli_dir_name,
+        run_as_user: profile.run_as_user.clone(),
+        settings_path,
+        extra_dirs: Vec::new(),
+        allow_rules: Vec::new(),
+        ask_rules: Vec::new(),
+        deny_rules,
+        strict_orchestrator_settings: true,
+        enable_terminal_sandbox: true,
+    })
+}
+
+/// Best-effort sync of a single `ManagedAgyPlan`'s `settings.json` (used for ephemeral consult profiles).
+pub fn sync_single_managed_plan(plan: &ManagedAgyPlan) -> Result<()> {
+    let Some(ref path) = plan.settings_path else {
+        return Ok(());
+    };
+    match sync_settings_file_with_options(
+        path,
+        &plan.allow_rules,
+        &plan.ask_rules,
+        &plan.deny_rules,
+        plan.strict_orchestrator_settings,
+        plan.enable_terminal_sandbox,
+    ) {
+        Ok(()) => Ok(()),
+        Err(err) if plan.run_as_user.is_some() && is_permission_denied(&err) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 /// Sync all managed `agy` `settings.json` files for enabled profiles.
 /// Runs on daemon startup (before spawning any `agy acp` process) and via `tau init`.
 pub fn sync_all_managed_permissions(

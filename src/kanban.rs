@@ -202,6 +202,8 @@ pub struct BoardCard {
     #[serde(default)]
     pub origin: Option<String>,
     #[serde(default)]
+    pub created_by: Option<String>,
+    #[serde(default)]
     pub labels: Vec<String>,
     #[serde(default)]
     pub comments: Vec<String>,

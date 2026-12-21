@@ -2862,7 +2862,9 @@ async fn main() -> Result<()> {
             let effective_repo = repo.or_else(|| cfg.raw.hub.update_repo.clone());
             let gh_bin = Path::new("gh");
             let target_run_id = match run_id {
-                Some(id) if !id.trim().is_empty() => id.trim().to_string(),
+                Some(id) if !id.trim().is_empty() => {
+                    tau::ci_watch::validate_run_id(&id)?.to_string()
+                }
                 _ => tau::ci_watch::resolve_latest_run_id(
                     gh_bin,
                     effective_repo.as_deref(),
@@ -2884,12 +2886,11 @@ async fn main() -> Result<()> {
                 }
                 tokio::time::sleep(Duration::from_secs(poll_secs)).await;
             };
-            let has_failed_job = view.jobs.iter().any(|j| {
-                j.conclusion
-                    .as_deref()
-                    .map(|c| c.trim().eq_ignore_ascii_case("failure"))
-                    .unwrap_or(false)
-            });
+            let has_failed_job = tau::ci_watch::is_failure_conclusion(view.conclusion.as_deref())
+                || view
+                    .jobs
+                    .iter()
+                    .any(|j| tau::ci_watch::is_failure_conclusion(j.conclusion.as_deref()));
             let log_failed = if has_failed_job {
                 Some(tau::ci_watch::fetch_run_log_failed(
                     gh_bin,
@@ -4839,6 +4840,20 @@ async fn run_board_command(
             verify_cmd,
             json: as_json,
         } => {
+            if let Some(ref orig) = origin {
+                if tau::bugs::is_reserved_self_heal_origin(orig) {
+                    bail!("origin '{orig}' is reserved for daemon self-heal and cannot be forged via CLI");
+                }
+            }
+            if let Some(reason) = tau::update::detect_agent_approval_context(config_path).await {
+                for lbl in &labels {
+                    if tau::bugs::is_reserved_self_heal_add_label(lbl) {
+                        bail!(
+                            "refusing reserved self-heal label '{lbl}' from agent context ({reason})"
+                        );
+                    }
+                }
+            }
             let scheduled_at = match schedule.as_deref() {
                 Some(raw) => Some(parse_timestamp_arg(raw)?),
                 None => None,
@@ -4970,6 +4985,22 @@ async fn run_board_command(
         } => {
             if add.is_empty() && rm.is_empty() {
                 bail!("specify at least one --add or --rm label");
+            }
+            if let Some(reason) = tau::update::detect_agent_approval_context(config_path).await {
+                for lbl in &add {
+                    if tau::bugs::is_reserved_self_heal_add_label(lbl) {
+                        bail!(
+                            "refusing to add reserved self-heal label '{lbl}' from agent context ({reason})"
+                        );
+                    }
+                }
+                for lbl in &rm {
+                    if tau::bugs::is_reserved_self_heal_stop_label(lbl) {
+                        bail!(
+                            "refusing to remove self-heal stop label '{lbl}' from agent context ({reason})"
+                        );
+                    }
+                }
             }
             for lbl in &add {
                 store.add_label(&id, lbl)?;

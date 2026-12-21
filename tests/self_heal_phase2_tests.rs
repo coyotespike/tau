@@ -17,18 +17,27 @@ use tau::agy_perms::{
     check_orchestrator_tau_command_line, OrchestratorCommandCheck, ORCHESTRATOR_TAU_SUBCOMMANDS,
 };
 use tau::board::{BoardCard, BoardStore, CreateTaskInput};
+use tau::bugs::{
+    is_reserved_self_heal_add_label, is_reserved_self_heal_origin,
+    is_reserved_self_heal_stop_label, record_bug_signal_and_maybe_file, BugSignalInput,
+    SIGNAL_WORKER_FAILURE,
+};
 use tau::config::SelfHealMode;
 use tau::db::{unix_now, Db};
 use tau::self_heal::risk::{classify_diff, classify_paths_and_diff, RiskDecision};
 use tau::self_heal::{
-    build_fixer_prompt, clear_kill_switch, create_pending_approval_card, decide_after_rejection,
-    decode_heal_callback_data, ensure_single_squash_commit, evaluate_dispatch_eligibility,
-    load_base_review_criteria, parse_convergence_decision,
-    parse_review_verdict, prepare_fix_worktree, record_review_proofs_and_move_to_review,
-    resolve_and_execute_heal_callback, resolve_effective_mode_from_kv, revert_self_heal_card,
-    run_daemon_verification_gates, set_kill_switch_off, CardHealState, ConvergenceAction,
-    DaemonGateOptions, DispatchBlockReason, DispatchContext, DispatchDecision, HealCallbackOutcome,
-    NextReviewStep, ReviewVerdict, ReviewVerdictPayload, SELF_HEAL_APPROVAL_TTL_SECS,
+    build_fixer_prompt, build_hardened_git_args, clear_kill_switch, create_pending_approval_card,
+    decide_after_rejection, decode_heal_callback_data, ensure_single_squash_commit,
+    evaluate_dispatch_eligibility, filter_safe_env, find_exact_self_heal_commit_in_history,
+    is_authoritative_self_heal_card, is_dispatchable_bug_card, is_p0_bug_card,
+    load_base_review_criteria, parse_cargo_test_list_matches, parse_cargo_test_summary,
+    parse_convergence_decision, parse_review_verdict, prepare_fix_worktree,
+    record_review_proofs_and_move_to_review, resolve_and_execute_heal_callback,
+    resolve_effective_mode_from_kv, revert_self_heal_card, run_cargo_cmd_with_timeout,
+    run_daemon_verification_gates, set_kill_switch_off, verify_worktree_git_pointer,
+    CardHealState, ConvergenceAction, DaemonGateOptions, DispatchBlockReason, DispatchContext,
+    DispatchDecision, HealCallbackOutcome, NextReviewStep, ReviewVerdict, ReviewVerdictPayload,
+    P0_DAILY_CAP_BONUS, SAFE_CARGO_ENV_KEYS, SAFE_GIT_ENV_KEYS, SELF_HEAL_APPROVAL_TTL_SECS,
     SELF_HEAL_KILL_SWITCH_KEY,
 };
 use tau::update::ActiveJobInfo;
@@ -137,6 +146,7 @@ fn make_bug_card(id: &str, priority: &str, labels: &[&str]) -> BoardCard {
         status: "ready".to_string(),
         priority: priority.to_string(),
         origin: Some("self_heal:worker_failure".to_string()),
+        created_by: Some("self-heal".to_string()),
         labels: labels.iter().map(|s| s.to_string()).collect(),
         comments: Vec::new(),
         deadline_at: None,
@@ -1070,4 +1080,606 @@ fn convergence_parser_and_orchestrator_heal_permissions_are_strict() {
         summary: "ok".into(),
         blockers: vec![],
     };
+}
+
+// ============================================================================
+// Opus Adversarial Audit Regression Tests (H1, H2, M2, M4, M5, L2, L3, L4)
+// ============================================================================
+
+#[test]
+fn h1_env_isolation_git_hardening_flags_and_worktree_dot_git_verification() {
+    // 1. Cleared env strips all daemon secrets while keeping minimal safe keys.
+    let fake_env = vec![
+        ("PATH", "/usr/bin:/bin"),
+        ("HOME", "/home/bob"),
+        ("TMPDIR", "/tmp"),
+        ("CARGO_HOME", "/home/bob/.cargo"),
+        ("RUSTUP_HOME", "/home/bob/.rustup"),
+        ("LANG", "en_US.UTF-8"),
+        ("USER", "bob"),
+        ("TAU_SECRET_TOKEN", "should_not_leak"),
+        ("TELEGRAM_BOT_TOKEN", "should_not_leak"),
+        ("OPENROUTER_API_KEY", "should_not_leak"),
+        ("OP_SERVICE_ACCOUNT_TOKEN", "should_not_leak"),
+        ("ANTHROPIC_API_KEY", "should_not_leak"),
+        ("GIT_CONFIG_PARAMETERS", "'core.fsmonitor=evil'"),
+    ];
+    let cargo_env = filter_safe_env(fake_env.clone(), SAFE_CARGO_ENV_KEYS);
+    assert!(cargo_env.contains_key("PATH"));
+    assert!(cargo_env.contains_key("CARGO_HOME"));
+    assert!(!cargo_env.contains_key("TAU_SECRET_TOKEN"));
+    assert!(!cargo_env.contains_key("TELEGRAM_BOT_TOKEN"));
+    assert!(!cargo_env.contains_key("OPENROUTER_API_KEY"));
+    assert!(!cargo_env.contains_key("OP_SERVICE_ACCOUNT_TOKEN"));
+    assert!(!cargo_env.contains_key("ANTHROPIC_API_KEY"));
+    assert!(!cargo_env.contains_key("GIT_CONFIG_PARAMETERS"));
+
+    let git_env = filter_safe_env(fake_env, SAFE_GIT_ENV_KEYS);
+    assert!(git_env.contains_key("PATH"));
+    assert!(!git_env.contains_key("TAU_SECRET_TOKEN"));
+    assert!(!git_env.contains_key("TELEGRAM_BOT_TOKEN"));
+    assert!(!git_env.contains_key("GIT_CONFIG_PARAMETERS"));
+
+    // 2. Hardened git args disable fsmonitor and hooks on every call.
+    let args = build_hardened_git_args(&["status", "--porcelain"]);
+    assert_eq!(
+        args,
+        vec![
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "status",
+            "--porcelain"
+        ]
+    );
+
+    // 3. Worktree `.git` verification accepts valid worktree and rejects tampered/symlink `.git`!
+    let (tmp, repo, _base_sha) = init_temp_cargo_git_repo();
+    let wt_root = tmp.path().join("wt");
+    let wt = prepare_fix_worktree(&repo, &wt_root, "card-h1", "H1 test", "main").unwrap();
+    verify_worktree_git_pointer(&wt.worktree_path, Some(&repo))
+        .expect("valid worktree .git must pass");
+
+    // Tamper .git to point to an attacker-controlled directory outside repo/.git/worktrees
+    let evil_gitdir = tmp.path().join("evil-gitdir");
+    std::fs::create_dir_all(&evil_gitdir).unwrap();
+    std::fs::write(
+        wt.worktree_path.join(".git"),
+        format!("gitdir: {}\n", evil_gitdir.display()),
+    )
+    .unwrap();
+    assert!(
+        verify_worktree_git_pointer(&wt.worktree_path, Some(&repo)).is_err(),
+        "tampered .git pointing outside repo/.git/worktrees MUST be rejected"
+    );
+    assert!(
+        verify_worktree_git_pointer(&wt.worktree_path, None).is_err(),
+        "tampered .git outside any .git/worktrees MUST be rejected"
+    );
+
+    // Even a fake `<evil>/.git/worktrees/x` outside `repo` MUST be rejected when `Some(&repo)` is passed!
+    let fake_repo_wt = tmp.path().join("fake-repo/.git/worktrees/x");
+    std::fs::create_dir_all(&fake_repo_wt).unwrap();
+    std::fs::write(
+        wt.worktree_path.join(".git"),
+        format!("gitdir: {}\n", fake_repo_wt.display()),
+    )
+    .unwrap();
+    assert!(
+        verify_worktree_git_pointer(&wt.worktree_path, Some(&repo)).is_err(),
+        "fake .git/worktrees outside real repo MUST be rejected"
+    );
+
+    // Symlink `.git` MUST be rejected
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(wt.worktree_path.join(".git")).unwrap();
+        std::os::unix::fs::symlink(&evil_gitdir, wt.worktree_path.join(".git")).unwrap();
+        assert!(
+            verify_worktree_git_pointer(&wt.worktree_path, Some(&repo)).is_err(),
+            "symlink .git MUST be rejected"
+        );
+    }
+
+    // 4. Bounded subprocess timeout reaps a hung command cleanly
+    #[cfg(unix)]
+    {
+        let err = run_cargo_cmd_with_timeout(
+            Path::new("/bin/sh"),
+            tmp.path(),
+            &["-c", "sleep 30"],
+            std::time::Duration::from_millis(250),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "unexpected error: {err}");
+    }
+}
+
+#[tokio::test]
+async fn h2_forged_agent_cards_are_rejected_and_p0_daily_cap_is_bounded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Db::open(&tmp.path().join("tau.sqlite")).unwrap();
+    let board = BoardStore::open(&tmp.path().join("board.sqlite")).unwrap();
+
+    // Agent-created card via CLI (actor="cli", even if labels include bug + p0!)
+    let forged_cli = board
+        .create(CreateTaskInput {
+            title: "Forged P0 bug".to_string(),
+            notes: "fingerprint: `forged-unique-1`".to_string(),
+            status: Some("ready".to_string()),
+            priority: Some("urgent".to_string()),
+            origin: Some("cli".to_string()),
+            labels: vec!["bug".to_string(), "p0".to_string()],
+            actor: Some("cli".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!is_authoritative_self_heal_card(&forged_cli));
+    assert!(!is_dispatchable_bug_card(&forged_cli));
+    assert!(!is_p0_bug_card(&forged_cli));
+
+    // Even if origin were somehow set to `self_heal:selftest`, non-"self-heal" actor is rejected!
+    let forged_origin = board
+        .create(CreateTaskInput {
+            title: "Forged origin bug".to_string(),
+            notes: "fingerprint: `forged-unique-2`".to_string(),
+            status: Some("ready".to_string()),
+            priority: Some("urgent".to_string()),
+            origin: Some("self_heal:selftest".to_string()),
+            labels: vec!["bug".to_string(), "p0".to_string()],
+            actor: Some("cli".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!is_authoritative_self_heal_card(&forged_origin));
+    assert!(!is_p0_bug_card(&forged_origin));
+
+    // Genuine daemon-filed card via `record_bug_signal_and_maybe_file` IS accepted!
+    let mut sig = BugSignalInput::new(
+        SIGNAL_WORKER_FAILURE,
+        "main",
+        "claude_pro",
+        "claude_stream_json",
+        "exit 143",
+        "exit_143",
+    );
+    sig.non_retryable = true;
+    sig.priority_override = Some("urgent".to_string());
+    let outcome = record_bug_signal_and_maybe_file(&db, Some(&board), sig, &[])
+        .await
+        .unwrap();
+    let genuine = board.show(&outcome.card_id.unwrap()).unwrap();
+    assert!(is_authoritative_self_heal_card(&genuine));
+    assert!(is_dispatchable_bug_card(&genuine));
+    assert!(is_p0_bug_card(&genuine));
+
+    // Dispatcher rejects forged cards with UntrustedCardOrigin
+    let repo = PathBuf::from("/tmp/fake-repo");
+    let wt_root = PathBuf::from("/tmp/fake-wt");
+    let candidates = vec!["agy_neon_high".to_string()];
+    let no_cd = HashSet::new();
+    let decision_forged = evaluate_dispatch_eligibility(&DispatchContext {
+        effective_mode: SelfHealMode::Fix,
+        hub_paused: false,
+        in_quiet_hours: false,
+        active_jobs: &[],
+        active_job_workspaces: &[],
+        repo_path: &repo,
+        worktree_root: &wt_root,
+        active_fix_jobs: 0,
+        max_concurrent_fix_jobs: 1,
+        daily_fix_jobs_today: 0,
+        max_fix_jobs_per_day: 4,
+        per_fingerprint_cooldown_hours: 24,
+        max_attempts_per_bug: 3,
+        quota_floor_pct: 30,
+        quota_buckets: &[],
+        candidate_backends: &candidates,
+        cooldown_backends: &no_cd,
+        card: &forged_origin,
+        card_state: None,
+        last_fingerprint_attempt_unix: None,
+        now_unix: 1_700_000_000,
+    });
+    assert_eq!(
+        decision_forged,
+        DispatchDecision::Skip(DispatchBlockReason::UntrustedCardOrigin)
+    );
+
+    // P0 cap is bounded at `max_fix_jobs_per_day + P0_DAILY_CAP_BONUS` (never unlimited!)
+    let p0_cap = 4 + P0_DAILY_CAP_BONUS;
+    let decision_p0_over_cap = evaluate_dispatch_eligibility(&DispatchContext {
+        effective_mode: SelfHealMode::Fix,
+        hub_paused: false,
+        in_quiet_hours: false,
+        active_jobs: &[],
+        active_job_workspaces: &[],
+        repo_path: &repo,
+        worktree_root: &wt_root,
+        active_fix_jobs: 0,
+        max_concurrent_fix_jobs: 1,
+        daily_fix_jobs_today: p0_cap,
+        max_fix_jobs_per_day: 4,
+        per_fingerprint_cooldown_hours: 24,
+        max_attempts_per_bug: 3,
+        quota_floor_pct: 30,
+        quota_buckets: &[],
+        candidate_backends: &candidates,
+        cooldown_backends: &no_cd,
+        card: &genuine,
+        card_state: None,
+        last_fingerprint_attempt_unix: None,
+        now_unix: 1_700_000_000,
+    });
+    assert_eq!(
+        decision_p0_over_cap,
+        DispatchDecision::Skip(DispatchBlockReason::DailyCapReached {
+            used: p0_cap,
+            max: p0_cap,
+        })
+    );
+
+    // Reserved origin & label guards
+    assert!(is_reserved_self_heal_origin("self_heal:worker_failure"));
+    assert!(!is_reserved_self_heal_origin("cli"));
+    assert!(is_reserved_self_heal_add_label("p0"));
+    assert!(is_reserved_self_heal_add_label("bug"));
+    assert!(is_reserved_self_heal_add_label("signal:selftest"));
+    assert!(!is_reserved_self_heal_add_label("ops"));
+    assert!(is_reserved_self_heal_stop_label("needs-owner"));
+    assert!(is_reserved_self_heal_stop_label("heal-reverted"));
+    assert!(!is_reserved_self_heal_stop_label("ops"));
+}
+
+#[test]
+fn m2_red_green_resolves_tests_inside_mod_tests_and_requires_non_zero_runs() {
+    // Pure parser verification
+    let list = "tests::existing_zero_identity: test\nfoo::tests::regression_inside_mod_tests: test\nbench_it: benchmark\n";
+    assert_eq!(
+        parse_cargo_test_list_matches(list, &["regression_inside_mod_tests".to_string()]),
+        vec!["foo::tests::regression_inside_mod_tests".to_string()]
+    );
+    let summary = "test result: ok. 0 passed; 0 failed; 0 ignored;\ntest result: ok. 2 passed; 1 failed; 0 ignored;\n";
+    assert_eq!(parse_cargo_test_summary(summary), (2, 1));
+
+    let (tmp, repo, base_sha) = init_temp_cargo_git_repo();
+    let wt_root = tmp.path().join("wt-m2");
+    let cargo_bin = find_cargo_bin();
+
+    // 1. Unit test INSIDE `mod tests` in `src/lib.rs` reproducing the bug -> MUST PASS red_green
+    //    with the full path `tests::regression_add_inside_mod_tests`!
+    let wt = prepare_fix_worktree(&repo, &wt_root, "card-m2-ok", "Fix inside mod tests", "main")
+        .unwrap();
+    std::fs::write(
+        wt.worktree_path.join("src/lib.rs"),
+        r#"pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_zero_identity() {
+        assert_eq!(add(5, 0), 5);
+    }
+
+    #[test]
+    fn regression_add_inside_mod_tests() {
+        assert_eq!(add(2, 3), 5);
+    }
+}
+"#,
+    )
+    .unwrap();
+    let head_sha = ensure_single_squash_commit(
+        &wt.worktree_path,
+        &base_sha,
+        "card-m2-ok",
+        "Fix inside mod tests",
+    )
+    .unwrap();
+    let report = run_daemon_verification_gates(
+        &repo,
+        &wt.worktree_path,
+        &base_sha,
+        &head_sha,
+        &DaemonGateOptions {
+            run_red_green: true,
+            run_clippy: false,
+            run_full_tests: false,
+            cargo_bin: cargo_bin.clone(),
+            os_usernames: vec![],
+        },
+    )
+    .unwrap();
+    assert!(report.passed, "expected mod tests red_green PASS:\n{}", report.concise_log());
+    let rg = report.checks.iter().find(|c| c.name == "red_green").unwrap();
+    assert!(
+        rg.detail.contains("tests::regression_add_inside_mod_tests"),
+        "expected full test path in detail: {}",
+        rg.detail
+    );
+
+    // 2. Tautology unit test INSIDE `mod tests` (passes on base) -> MUST FAIL red_green!
+    let wt_taut = prepare_fix_worktree(&repo, &wt_root, "card-m2-taut", "Taut mod tests", "main")
+        .unwrap();
+    std::fs::write(
+        wt_taut.worktree_path.join("src/lib.rs"),
+        r#"pub fn add(a: i32, b: i32) -> i32 {
+    a - b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_zero_identity() {
+        assert_eq!(add(5, 0), 5);
+    }
+
+    #[test]
+    fn tautology_inside_mod_tests() {
+        assert_eq!(add(5, 0), 5);
+    }
+}
+"#,
+    )
+    .unwrap();
+    let taut_sha = ensure_single_squash_commit(
+        &wt_taut.worktree_path,
+        &base_sha,
+        "card-m2-taut",
+        "Taut mod tests",
+    )
+    .unwrap();
+    let taut_report = run_daemon_verification_gates(
+        &repo,
+        &wt_taut.worktree_path,
+        &base_sha,
+        &taut_sha,
+        &DaemonGateOptions {
+            run_red_green: true,
+            run_clippy: false,
+            run_full_tests: false,
+            cargo_bin,
+            os_usernames: vec![],
+        },
+    )
+    .unwrap();
+    assert!(!taut_report.passed);
+    assert!(
+        taut_report
+            .checks
+            .iter()
+            .any(|c| c.name == "red_green" && !c.passed && c.detail.contains("already PASSED")),
+        "expected RED failure on tautology inside mod tests: {}",
+        taut_report.concise_log()
+    );
+}
+
+#[tokio::test]
+async fn m4_and_l4_isolated_worktree_merge_conflict_merge_failed_and_kill_switch_check() {
+    let (tmp, repo, base_sha) = init_temp_cargo_git_repo();
+    let wt_root = tmp.path().join("wt-m4");
+    let db = Db::open(&tmp.path().join("state.sqlite")).unwrap();
+    let board = BoardStore::open(&tmp.path().join("board.sqlite")).unwrap();
+
+    // Create a fix branch
+    let wt = prepare_fix_worktree(&repo, &wt_root, "card-m4-1", "Fix add", "main").unwrap();
+    std::fs::write(
+        wt.worktree_path.join("src/lib.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
+    )
+    .unwrap();
+    let head_sha =
+        ensure_single_squash_commit(&wt.worktree_path, &base_sha, "card-m4-1", "Fix add").unwrap();
+    let gate = run_daemon_verification_gates(
+        &repo,
+        &wt.worktree_path,
+        &base_sha,
+        &head_sha,
+        &DaemonGateOptions {
+            run_red_green: false,
+            run_clippy: false,
+            run_full_tests: false,
+            cargo_bin: find_cargo_bin(),
+            os_usernames: vec![],
+        },
+    )
+    .unwrap();
+    let verdict = ReviewVerdictPayload {
+        verdict: ReviewVerdict::Approve,
+        head_sha: head_sha.clone(),
+        summary: "ok".to_string(),
+        blockers: vec![],
+    };
+
+    let now = unix_now();
+    let (row, _html, buttons) = create_pending_approval_card(
+        &db,
+        "card-m4-1",
+        "antigravity",
+        12345,
+        &wt.branch_name,
+        &wt.worktree_path,
+        "main",
+        &gate,
+        "reviewer",
+        &verdict,
+        now,
+    )
+    .await
+    .unwrap();
+    let (tok, sha12, _) = decode_heal_callback_data(&buttons[0].callback_data).unwrap();
+
+    // L4: Kill switch OFF blocks merge callback without changing approval row!
+    set_kill_switch_off(&db).await.unwrap();
+    let blocked = resolve_and_execute_heal_callback(
+        &db,
+        Some(&board),
+        &repo,
+        tok,
+        sha12,
+        "merge",
+        12345,
+        now + 5,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(blocked, HealCallbackOutcome::InvalidOrExpired(ref s) if s.contains("kill switch")),
+        "expected kill switch block, got {blocked:?}"
+    );
+    assert_eq!(db.get_self_heal_approval(row.token.clone()).await.unwrap().unwrap().status, "pending");
+    clear_kill_switch(&db).await.unwrap();
+
+    // M4 (a): Switch owner's working checkout to `feature/owner-wip` with dirty edits ->
+    // merge MUST succeed in isolated ephemeral worktree WITHOUT touching owner's branch or files!
+    git(&repo, &["checkout", "-b", "feature/owner-wip"]);
+    std::fs::write(repo.join("OWNER_NOTES.txt"), "uncommitted wip\n").unwrap();
+
+    let merged = resolve_and_execute_heal_callback(
+        &db,
+        Some(&board),
+        &repo,
+        tok,
+        sha12,
+        "merge",
+        12345,
+        now + 10,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(merged, HealCallbackOutcome::Merged { .. }));
+    assert_eq!(git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]), "feature/owner-wip");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("OWNER_NOTES.txt")).unwrap(),
+        "uncommitted wip\n"
+    );
+    assert!(git(&repo, &["show", "refs/heads/main:src/lib.rs"]).contains("a + b"));
+    assert_eq!(db.get_self_heal_approval(row.token.clone()).await.unwrap().unwrap().status, "approved");
+
+    // M4 (b): Conflicting merge -> marks approval row `merge_failed` and leaves owner repo untouched!
+    let wt_conflict =
+        prepare_fix_worktree(&repo, &wt_root, "card-m4-conflict", "Conflict", &base_sha).unwrap();
+    std::fs::write(
+        wt_conflict.worktree_path.join("src/lib.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 {\n    a * b + 999\n}\n",
+    )
+    .unwrap();
+    let conflict_sha = ensure_single_squash_commit(
+        &wt_conflict.worktree_path,
+        &base_sha,
+        "card-m4-conflict",
+        "Conflict",
+    )
+    .unwrap();
+    let conflict_gate = run_daemon_verification_gates(
+        &repo,
+        &wt_conflict.worktree_path,
+        &base_sha,
+        &conflict_sha,
+        &DaemonGateOptions {
+            run_red_green: false,
+            run_clippy: false,
+            run_full_tests: false,
+            cargo_bin: find_cargo_bin(),
+            os_usernames: vec![],
+        },
+    )
+    .unwrap();
+    let conflict_verdict = ReviewVerdictPayload {
+        verdict: ReviewVerdict::Approve,
+        head_sha: conflict_sha.clone(),
+        summary: "ok".to_string(),
+        blockers: vec![],
+    };
+    let (row_c, _html_c, btns_c) = create_pending_approval_card(
+        &db,
+        "card-m4-conflict",
+        "antigravity",
+        12345,
+        &wt_conflict.branch_name,
+        &wt_conflict.worktree_path,
+        "main",
+        &conflict_gate,
+        "reviewer",
+        &conflict_verdict,
+        now + 20,
+    )
+    .await
+    .unwrap();
+    let (tok_c, sha12_c, _) = decode_heal_callback_data(&btns_c[0].callback_data).unwrap();
+    let err = resolve_and_execute_heal_callback(
+        &db,
+        Some(&board),
+        &repo,
+        tok_c,
+        sha12_c,
+        "merge",
+        12345,
+        now + 25,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("conflict") || err.to_string().contains("aborted"));
+    assert_eq!(
+        db.get_self_heal_approval(row_c.token.clone()).await.unwrap().unwrap().status,
+        "merge_failed"
+    );
+    assert_eq!(git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]), "feature/owner-wip");
+    assert!(!repo.join(".git/MERGE_HEAD").exists());
+}
+
+#[tokio::test]
+async fn l2_and_l3_exact_trailer_revert_guard_and_tightened_risk_classifier() {
+    // L3: assets/**, skills/**, telegram.rs, session/commands.rs -> NeedsOwnerApproval (high)
+    for path in [
+        "assets/browser_local/browser-instructions.md",
+        "skills/tau-dev/SKILL.md",
+        "src/telegram.rs",
+        "src/session/commands.rs",
+    ] {
+        let r = classify_paths_and_diff(&[path.to_string()], "");
+        assert_eq!(r.decision, RiskDecision::NeedsOwnerApproval, "path={path}");
+        assert_eq!(r.tier, "high", "path={path}");
+    }
+    // Arbitrary `*parser*` file outside `src/parsers/` is NOT low-risk auto-merge eligible
+    let parser_r = classify_paths_and_diff(&["src/auth_parser.rs".to_string()], "");
+    assert_eq!(parser_r.decision, RiskDecision::NeedsOwnerApproval);
+
+    // L2: Exact trailer match never confuses `card-1` with `card-10`, skips Revert commits,
+    // and refuses double-revert!
+    let (tmp, repo, _base_sha) = init_temp_cargo_git_repo();
+    let db = Db::open(&tmp.path().join("state.sqlite")).unwrap();
+
+    std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+    git(&repo, &["add", "a.txt"]);
+    git(&repo, &["commit", "-m", "fix(self-heal): card 10\n\nSelf-Heal: card-10"]);
+
+    // Searching for `card-1` MUST NOT match `Self-Heal: card-10`!
+    assert_eq!(
+        find_exact_self_heal_commit_in_history(&repo, "card-1").unwrap(),
+        None
+    );
+    let found_10 = find_exact_self_heal_commit_in_history(&repo, "card-10")
+        .unwrap()
+        .expect("must find exact card-10 commit");
+
+    // Revert card-10 once -> succeeds
+    let rev = revert_self_heal_card(&db, None, &repo, "card-10").await.unwrap();
+    assert_eq!(rev.reverted_commit_sha, found_10);
+
+    // Second revert attempt MUST be refused as already reverted!
+    let err = revert_self_heal_card(&db, None, &repo, "card-10")
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("already reverted"),
+        "expected already reverted error, got: {err}"
+    );
 }

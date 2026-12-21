@@ -860,23 +860,128 @@ pub struct PersistedSelftestState {
     pub checked_at: i64,
 }
 
-/// Best-effort read of `<command> --version` (single-line, trimmed, zero network).
-pub fn detect_backend_cli_version(backend: &BackendConfig) -> String {
-    let cmd = backend.command.trim();
-    if cmd.is_empty() {
+/// Default short timeout for probing `<backend_cli> --version` at startup (never blocks daemon boot).
+pub const CLI_VERSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Best-effort async read of `<command> --version` with a strict bounded timeout and process-group
+/// cleanup so a hung CLI binary can NEVER block daemon startup.
+pub async fn detect_backend_cli_version_async(
+    backend: &BackendConfig,
+    timeout: std::time::Duration,
+) -> String {
+    let cmd_str = backend.command.trim();
+    if cmd_str.is_empty() {
         return String::new();
     }
-    let Ok(out) = Command::new(cmd)
-        .arg("--version")
+    let mut cmd = tokio::process::Command::new(cmd_str);
+    cmd.arg("--version")
         .stdin(std::process::Stdio::null())
-        .output()
-    else {
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    let Ok(child) = cmd.spawn() else {
+        return String::new();
+    };
+    let pid = child.id();
+    let Ok(Ok(out)) = tokio::time::timeout(timeout, child.wait_with_output()).await else {
+        #[cfg(unix)]
+        if let Some(p) = pid {
+            use nix::sys::signal::{killpg, Signal};
+            use nix::unistd::Pid;
+            let _ = killpg(Pid::from_raw(p as i32), Signal::SIGKILL);
+        }
         return String::new();
     };
     if !out.status.success() {
         return String::new();
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(80)
+        .collect()
+}
+
+/// Best-effort synchronous read of `<command> --version` with a strict 3s timeout (zero network).
+pub fn detect_backend_cli_version(backend: &BackendConfig) -> String {
+    detect_backend_cli_version_with_timeout(backend, CLI_VERSION_TIMEOUT)
+}
+
+pub fn detect_backend_cli_version_with_timeout(
+    backend: &BackendConfig,
+    timeout: std::time::Duration,
+) -> String {
+    use std::io::Read;
+    let cmd_str = backend.command.trim();
+    if cmd_str.is_empty() {
+        return String::new();
+    }
+    let mut cmd = Command::new(cmd_str);
+    cmd.arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return String::new();
+    };
+    let pid = child.id();
+    let mut stdout_pipe = child.stdout.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    #[cfg(unix)]
+                    {
+                        use nix::sys::signal::{killpg, Signal};
+                        use nix::unistd::Pid;
+                        let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = child.kill();
+                    }
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let bytes = out_handle.join().unwrap_or_default();
+    let Some(st) = status else {
+        return String::new();
+    };
+    if !st.success() {
+        return String::new();
+    }
+    let stdout = String::from_utf8_lossy(&bytes);
     stdout
         .lines()
         .map(str::trim)
@@ -1348,7 +1453,39 @@ pub async fn apply_startup_selftest(
     db: &Db,
     runners: &HashMap<String, Arc<crate::session::ProfileRunner>>,
 ) -> SelftestReport {
-    let report = run_full_selftest(cfg, None);
+    let cfg_clone = cfg.clone();
+    let report = match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        tokio::task::spawn_blocking(move || run_full_selftest(&cfg_clone, None)),
+    )
+    .await
+    {
+        Ok(Ok(rep)) => rep,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "startup selftest task panicked");
+            SelftestReport {
+                ok: true,
+                tau_version: env!("CARGO_PKG_VERSION").to_string(),
+                checked_pairs: 0,
+                failed_pairs: 0,
+                warn_count: 1,
+                results: Vec::new(),
+                substitutions: BTreeMap::new(),
+            }
+        }
+        Err(_) => {
+            tracing::warn!("startup selftest timed out after 30s; continuing daemon startup");
+            SelftestReport {
+                ok: true,
+                tau_version: env!("CARGO_PKG_VERSION").to_string(),
+                checked_pairs: 0,
+                failed_pairs: 0,
+                warn_count: 1,
+                results: Vec::new(),
+                substitutions: BTreeMap::new(),
+            }
+        }
+    };
     let now = unix_now();
     let mut degraded_by_profile: BTreeMap<String, HashSet<String>> = BTreeMap::new();
 
@@ -1692,5 +1829,31 @@ mod tests {
             detail: "y".to_string(),
         };
         assert!(format_selfcheck_session_warning(std::slice::from_ref(&info)).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_version_detection_times_out_cleanly_on_hung_binary() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let hung = tmp.path().join("hung-cli.sh");
+        std::fs::write(&hung, "#!/bin/sh\nsleep 30\n").unwrap();
+        let mut perms = std::fs::metadata(&hung).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&hung, perms).unwrap();
+
+        let bcfg: BackendConfig = toml::from_str(&format!(
+            "kind = \"headless_cli\"\ncommand = \"{}\"\n",
+            hung.display()
+        ))
+        .unwrap();
+        let started = std::time::Instant::now();
+        let ver = detect_backend_cli_version_async(&bcfg, std::time::Duration::from_millis(250)).await;
+        assert!(ver.is_empty());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "hung CLI must time out promptly, elapsed={:?}",
+            started.elapsed()
+        );
     }
 }

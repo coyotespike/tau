@@ -64,29 +64,76 @@ pub struct CiWatchVerdict {
     pub filed_card_id: Option<String>,
 }
 
-/// Pure two-read evaluator: returns `confirmed_failure = true` ONLY when BOTH:
-/// (1) at least one job has `conclusion == Some("failure")`, AND
-/// (2) `log_failed` is non-empty after trimming whitespace.
+/// Strictly validate that a GitHub Actions run ID consists solely of ASCII digits so it can
+/// never be interpreted as a `gh` CLI flag (e.g. `-R` / `--repo`).
+pub fn validate_run_id(run_id: &str) -> Result<&str> {
+    let trimmed = run_id.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("invalid GitHub Actions run ID '{run_id}': must be non-empty ASCII digits");
+    }
+    Ok(trimmed)
+}
+
+/// Returns `true` for actionable GitHub Actions failure conclusions (`failure`, `timed_out`,
+/// `startup_failure`).
+pub fn is_failure_conclusion(conclusion: Option<&str>) -> bool {
+    conclusion
+        .map(|c| {
+            let trimmed = c.trim();
+            trimmed.eq_ignore_ascii_case("failure")
+                || trimmed.eq_ignore_ascii_case("timed_out")
+                || trimmed.eq_ignore_ascii_case("startup_failure")
+        })
+        .unwrap_or(false)
+}
+
+/// Pure two-read evaluator:
+/// - For standard `"failure"` jobs: returns `confirmed_failure = true` ONLY when BOTH a failed job
+///   exists AND `log_failed` is non-empty after trimming whitespace.
+/// - For `"timed_out"`: confirms failure when logs are present OR when run-level and job-level
+///   (or empty-job run) both report `"timed_out"`.
+/// - For `"startup_failure"`: confirms failure when run-level or job-level reports `"startup_failure"`
+///   (GitHub does not produce job logs when workflow startup fails).
 pub fn evaluate_ci_run(
     run_id: &str,
     view: &GhRunView,
     log_failed: Option<&str>,
 ) -> CiWatchVerdict {
-    let failed_jobs: Vec<String> = view
+    let mut failed_jobs: Vec<String> = view
         .jobs
         .iter()
-        .filter(|j| {
-            j.conclusion
-                .as_deref()
-                .map(|c| c.trim().eq_ignore_ascii_case("failure"))
-                .unwrap_or(false)
-        })
+        .filter(|j| is_failure_conclusion(j.conclusion.as_deref()))
         .map(|j| j.name.clone())
         .collect();
 
+    let run_conclusion = view
+        .conclusion
+        .as_deref()
+        .map(|c| c.trim().to_ascii_lowercase());
+    let is_startup_failure = run_conclusion.as_deref() == Some("startup_failure")
+        || view.jobs.iter().any(|j| {
+            j.conclusion
+                .as_deref()
+                .is_some_and(|c| c.trim().eq_ignore_ascii_case("startup_failure"))
+        });
+    let is_timed_out_agreed = run_conclusion.as_deref() == Some("timed_out")
+        && (view.jobs.is_empty()
+            || view.jobs.iter().any(|j| {
+                j.conclusion
+                    .as_deref()
+                    .is_some_and(|c| c.trim().eq_ignore_ascii_case("timed_out"))
+            }));
+
+    if failed_jobs.is_empty() && is_startup_failure {
+        failed_jobs.push(format!("{} (startup_failure)", view.workflow_name));
+    } else if failed_jobs.is_empty() && is_timed_out_agreed {
+        failed_jobs.push(format!("{} (timed_out)", view.workflow_name));
+    }
+
     let log_trimmed = log_failed.map(str::trim).unwrap_or("");
     let has_failed_logs = !log_trimmed.is_empty();
-    let confirmed_failure = !failed_jobs.is_empty() && has_failed_logs;
+    let confirmed_failure =
+        (!failed_jobs.is_empty() && has_failed_logs) || is_startup_failure || is_timed_out_agreed;
 
     let conclusion = view
         .conclusion
@@ -94,12 +141,22 @@ pub fn evaluate_ci_run(
         .unwrap_or_else(|| "pending".to_string());
 
     let summary = if confirmed_failure {
-        format!(
-            "CI FAILURE confirmed on run {} ({}): failed job(s) [{}] with non-empty --log-failed",
-            run_id,
-            view.workflow_name,
-            failed_jobs.join(", ")
-        )
+        if has_failed_logs {
+            format!(
+                "CI FAILURE confirmed on run {} ({}): failed job(s) [{}] with non-empty --log-failed",
+                run_id,
+                view.workflow_name,
+                failed_jobs.join(", ")
+            )
+        } else {
+            format!(
+                "CI FAILURE confirmed on run {} ({}) conclusion={}: [{}]",
+                run_id,
+                view.workflow_name,
+                conclusion,
+                failed_jobs.join(", ")
+            )
+        }
     } else if !failed_jobs.is_empty() && !has_failed_logs {
         format!(
             "CI run {} ({}) reported failed job(s) [{}] but --log-failed was empty; suppressing unverified failure signal",
@@ -204,6 +261,7 @@ pub fn resolve_latest_run_id(
 
 /// Fetch workflow run JSON (`gh run view <id> --json ...`).
 pub fn fetch_run_view(gh_bin: &Path, repo: Option<&str>, run_id: &str) -> Result<GhRunView> {
+    let run_id = validate_run_id(run_id)?;
     let mut cmd = Command::new(gh_bin);
     cmd.args([
         "run",
@@ -230,6 +288,7 @@ pub fn fetch_run_view(gh_bin: &Path, repo: Option<&str>, run_id: &str) -> Result
 
 /// Fetch failed logs (`gh run view <id> --log-failed`).
 pub fn fetch_run_log_failed(gh_bin: &Path, repo: Option<&str>, run_id: &str) -> Result<String> {
+    let run_id = validate_run_id(run_id)?;
     let mut cmd = Command::new(gh_bin);
     cmd.args(["run", "view", run_id, "--log-failed"]);
     if let Some(r) = repo.map(str::trim).filter(|s| !s.is_empty()) {
@@ -388,5 +447,36 @@ mod tests {
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].priority, "high");
         assert!(cards[0].labels.contains(&"signal:ci_failure".to_string()));
+    }
+
+    #[test]
+    fn non_numeric_run_id_is_rejected_before_invoking_gh() {
+        for bad in ["", "  ", "-R", "--repo=owner/repo", "123abc", "123 456", "-123"] {
+            assert!(validate_run_id(bad).is_err(), "expected error for '{bad}'");
+            assert!(fetch_run_view(Path::new("gh"), None, bad).is_err());
+            assert!(fetch_run_log_failed(Path::new("gh"), None, bad).is_err());
+        }
+        assert_eq!(validate_run_id(" 123456789 ").unwrap(), "123456789");
+    }
+
+    #[test]
+    fn timed_out_and_startup_failure_conclusions_are_confirmed() {
+        let timed_out = sample_run_with_jobs(
+            Some("timed_out"),
+            vec![GhRunJob {
+                name: "Test Suite".to_string(),
+                status: "completed".to_string(),
+                conclusion: Some("timed_out".to_string()),
+                url: None,
+            }],
+        );
+        let v_to = evaluate_ci_run("999", &timed_out, None);
+        assert!(v_to.confirmed_failure);
+        assert_eq!(v_to.failed_jobs, vec!["Test Suite".to_string()]);
+
+        let startup_fail = sample_run_with_jobs(Some("startup_failure"), vec![]);
+        let v_sf = evaluate_ci_run("1000", &startup_fail, None);
+        assert!(v_sf.confirmed_failure);
+        assert!(v_sf.failed_jobs[0].contains("startup_failure"));
     }
 }

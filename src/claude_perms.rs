@@ -355,7 +355,10 @@ pub fn filter_claude_allowlisted_args(args: &[String]) -> Vec<String> {
     let mut i = 0;
     while i < args.len() {
         let tok = args[i].as_str();
-        if matches!(tok, "-p" | "--print" | "--verbose") {
+        if matches!(
+            tok,
+            "-p" | "--print" | "--verbose" | "--no-session-persistence"
+        ) {
             out.push(args[i].clone());
             i += 1;
             continue;
@@ -1056,6 +1059,96 @@ fn push_browser_setup_denies(deny_rules: &mut Vec<String>, tau_bins: &[String]) 
     }
 }
 
+/// Build a strictly read-only, secret-isolated `ManagedClaudePlan` for `tau consult`.
+/// - Scopes `Read`, `Grep`, `Glob` strictly to `workspace` (+ canonical variant), NEVER bare global reads.
+/// - Denies all mutation/shell/network tools AND calls `push_sensitive_denies` (`.ssh`, `.gemini`,
+///   `.claude`, `.config/tau`, `.aws`, `.config/gh`, state dir, board DB dir, `/etc`).
+/// - Disables hooks (`disableAllHooks: true`) and auto-memory (`autoMemoryEnabled: false`).
+pub fn build_read_only_consult_claude_plan(
+    cfg: Option<&ResolvedConfig>,
+    profile_name: &str,
+    profile: Option<&ProfileConfig>,
+    backend_id: &str,
+    workspace: &Path,
+) -> Result<ManagedClaudePlan> {
+    let target_home = resolve_target_home(profile.and_then(|p| p.run_as_user.as_deref()));
+    let process_home = resolve_process_home();
+
+    let mut allow_rules: Vec<String> = Vec::new();
+    push_workspace_read_allows(&mut allow_rules, workspace)?;
+
+    let mut deny_rules: Vec<String> = Vec::new();
+    for tool in [
+        "Bash",
+        "Bash(*)",
+        "Edit",
+        "Edit(*)",
+        "Write",
+        "Write(*)",
+        "MultiEdit",
+        "NotebookEdit",
+        "WebFetch",
+        "WebSearch",
+        "Task",
+    ] {
+        push_unique(&mut deny_rules, tool.to_string());
+    }
+
+    if let Some(resolved_cfg) = cfg {
+        push_sensitive_denies(
+            &mut deny_rules,
+            workspace,
+            resolved_cfg,
+            target_home.as_deref(),
+            process_home.as_deref(),
+        );
+    } else {
+        if let Some(ref home) = target_home {
+            push_sensitive_home_denies(&mut deny_rules, home);
+        }
+        if let Some(ref phome) = process_home {
+            if target_home.as_deref() != Some(phome.as_path()) {
+                push_sensitive_home_denies(&mut deny_rules, phome);
+            }
+        }
+        let etc_path = Path::new("/etc");
+        let ws_variants = path_with_canonical_variant(workspace);
+        if !ws_variants.iter().any(|ws| ws.starts_with(etc_path)) {
+            push_sensitive_dir_deny(&mut deny_rules, etc_path);
+        }
+    }
+
+    let deny_set: HashSet<&str> = deny_rules.iter().map(String::as_str).collect();
+    allow_rules.retain(|r| !deny_set.contains(r.as_str()));
+
+    let settings = json!({
+        "permissions": {
+            "allow": allow_rules,
+            "deny": deny_rules,
+            "defaultMode": "dontAsk"
+        },
+        "disableAllHooks": true,
+        "autoMemoryEnabled": false
+    });
+
+    Ok(ManagedClaudePlan {
+        profile_name: profile_name.to_string(),
+        backend_id: backend_id.to_string(),
+        is_worker: false,
+        mode: AgyPermissionMode::Locked,
+        workspace: workspace.to_path_buf(),
+        extra_dirs: Vec::new(),
+        allow_rules,
+        deny_rules,
+        settings_path: None,
+        settings_json: settings.to_string(),
+        strict_mcp_config: true,
+        restricted: false,
+        instruction_doc_path: None,
+        auto_memory_dir: None,
+    })
+}
+
 fn push_workspace_read_allows(allow_rules: &mut Vec<String>, workspace: &Path) -> Result<()> {
     for ws_variant in path_with_canonical_variant(workspace) {
         let pat = try_claude_abs_path_pattern(&ws_variant)?;
@@ -1613,6 +1706,7 @@ mod tests {
         with_unknown.push("--unknown-widener".to_string());
         with_unknown.push("foo".to_string());
         with_unknown.push("--input-format=stream-json".to_string());
+        with_unknown.push("--no-session-persistence".to_string());
         assert_eq!(
             filter_claude_allowlisted_args(&with_unknown),
             vec![
@@ -1623,6 +1717,7 @@ mod tests {
                 "stream-json",
                 "--verbose",
                 "--input-format=stream-json",
+                "--no-session-persistence",
             ]
         );
     }

@@ -340,12 +340,14 @@ impl BoardStore {
                 id, title, notes, status, assignee, priority, origin, idempotency_key,
                 scheduled_at, deadline_at, claim_worker, claim_expires_at,
                 block_kind, block_recurrences, consecutive_failures, max_retries,
-                created_by_card_id, summary, created_at, updated_at, completed_at, verify_cmd
+                created_by_card_id, summary, created_at, updated_at, completed_at, verify_cmd,
+                created_by_actor
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                 ?9, ?10, NULL, NULL,
                 NULL, 0, 0, ?11,
-                ?12, '', ?13, ?13, ?14, ?15
+                ?12, '', ?13, ?13, ?14, ?15,
+                ?16
              )",
             params![
                 id,
@@ -363,6 +365,7 @@ impl BoardStore {
                 now,
                 completed_at,
                 verify_cmd,
+                actor,
             ],
         )
         .with_context(|| format!("failed to insert task '{id}'"))?;
@@ -1076,6 +1079,19 @@ impl BoardStore {
         record_event(&tx, id, "label_removed", "system", lbl, now)?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn task_completed_at(&self, id: &str) -> Result<Option<i64>> {
+        let conn = self.lock_conn()?;
+        let ts: Option<i64> = conn
+            .query_row(
+                "SELECT completed_at FROM tasks WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(ts)
     }
 
     /// Reschedule a card in-place, setting `status = 'scheduled'` and clearing any active claim.
@@ -1921,6 +1937,22 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
         }
         tx.commit()?;
     }
+    if version < 4 {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx_version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if tx_version < 4 {
+            let cols: HashSet<String> = tx
+                .prepare("PRAGMA table_info(tasks)")?
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            if !cols.contains("created_by_actor") {
+                tx.execute("ALTER TABLE tasks ADD COLUMN created_by_actor TEXT", [])?;
+            }
+            tx.pragma_update(None, "user_version", 4)?;
+        }
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -2333,7 +2365,7 @@ fn recompute_ready(tx: &Transaction<'_>, completed_parent_id: &str, actor: &str,
 fn load_card(conn: &Connection, id: &str) -> Result<BoardCard> {
     let mut card = conn
         .query_row(
-            "SELECT id, title, notes, assignee, status, priority, origin, deadline_at, scheduled_at, verify_cmd, approved_at, approved_by
+            "SELECT id, title, notes, assignee, status, priority, origin, deadline_at, scheduled_at, verify_cmd, approved_at, approved_by, created_by_actor
              FROM tasks WHERE id = ?1",
             params![id],
             |r| {
@@ -2345,6 +2377,7 @@ fn load_card(conn: &Connection, id: &str) -> Result<BoardCard> {
                     status: r.get(4)?,
                     priority: r.get(5)?,
                     origin: r.get(6)?,
+                    created_by: r.get(12)?,
                     labels: Vec::new(),
                     comments: Vec::new(),
                     deadline_at: r.get(7)?,

@@ -616,6 +616,8 @@ pub fn collect_current_os_usernames() -> Vec<String> {
     out
 }
 
+pub use crate::chat_update::collect_known_secrets;
+
 /// Scan both title and rendered report body for PII and secrets.
 pub fn scan_report_for_pii(title: &str, body: &str, os_usernames: &[String]) -> Vec<PiiFinding> {
     let mut findings = scan_text_for_pii(title, "title", os_usernames);

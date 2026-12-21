@@ -920,9 +920,27 @@ pub async fn run_chat_update_with_jobs(
 
 pub fn collect_known_secrets(cfg: &ResolvedConfig) -> Vec<String> {
     let mut secrets: Vec<String> = cfg.gateway_secrets.values().cloned().collect();
-    for var in ["GITHUB_TOKEN", "GH_TOKEN"] {
+    for profile in cfg.raw.profiles.values() {
+        if let Some(ref tg) = profile.telegram {
+            if let Ok(v) = std::env::var(&tg.token_env) {
+                if !v.trim().is_empty() {
+                    secrets.push(v);
+                }
+            }
+        }
+    }
+    for var in [
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "OPENROUTER_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+    ] {
         if let Ok(v) = std::env::var(var) {
-            secrets.push(v);
+            if !v.trim().is_empty() {
+                secrets.push(v);
+            }
         }
     }
     secrets

@@ -25,9 +25,11 @@ use crate::backend::{
     AgentBackend, ControlEvent, PermissionDecision, PromptInput, SessionOverrides, TurnSink,
     TurnView,
 };
-use crate::claude_perms::ManagedClaudePlan;
-use crate::config::{expand_tilde_str, AgyPermissionMode, BackendConfig, ProfileConfig, ResolvedConfig};
+use crate::chat_update::scrub_secrets;
+use crate::claude_perms::{build_read_only_consult_claude_plan, ManagedClaudePlan};
+use crate::config::{expand_tilde_str, BackendConfig, ProfileConfig, ResolvedConfig};
 use crate::models::ModelFamily;
+use crate::report::{collect_current_os_usernames, collect_known_secrets, scan_text_for_pii};
 
 pub const DEFAULT_CONSULT_TIMEOUT_SECS: u64 = 300;
 const MAX_CONSULT_TIMEOUT_SECS: u64 = 1800;
@@ -106,31 +108,90 @@ pub fn consult_chain(cfg: &ResolvedConfig, profile: &ProfileConfig, requested: O
     out
 }
 
-/// Read-only Claude Code plan for consults (only Read/Grep/Glob; everything else denied).
+/// Read-only Claude Code plan for consults:
+/// - Scopes `Read`/`Grep`/`Glob` strictly to `workspace` (+ canonical path), never global reads.
+/// - Denies all mutation/shell/network tools AND all sensitive paths via `push_sensitive_denies`.
 pub fn read_only_claude_plan(profile_name: &str, backend_id: &str, workspace: &Path) -> ManagedClaudePlan {
-    let settings = serde_json::json!({
-        "permissions": {
-            "allow": ["Read", "Grep", "Glob"],
-            "deny": ["Bash", "Edit", "Write", "MultiEdit", "NotebookEdit", "WebFetch", "WebSearch", "Task"],
-            "defaultMode": "dontAsk"
+    build_read_only_consult_claude_plan(None, profile_name, None, backend_id, workspace)
+        .expect("workspace path must be valid for read-only consult plan")
+}
+
+/// Config-aware read-only Claude Code plan for consults (also denies state_db & board_db dirs).
+pub fn read_only_claude_plan_for_config(
+    cfg: &ResolvedConfig,
+    profile_name: &str,
+    profile: &ProfileConfig,
+    backend_id: &str,
+    workspace: &Path,
+) -> Result<ManagedClaudePlan> {
+    build_read_only_consult_claude_plan(Some(cfg), profile_name, Some(profile), backend_id, workspace)
+}
+
+/// Strip `--add-dir` / `--add-dir=...` flags from backend args so consult stays strictly confined
+/// to the profile workspace.
+fn strip_add_dir_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--add-dir" {
+            i += if i + 1 < args.len() { 2 } else { 1 };
+            continue;
         }
-    });
-    ManagedClaudePlan {
-        profile_name: profile_name.to_string(),
-        backend_id: backend_id.to_string(),
-        is_worker: false,
-        mode: AgyPermissionMode::Locked,
-        workspace: workspace.to_path_buf(),
-        extra_dirs: Vec::new(),
-        allow_rules: vec!["Read".into(), "Grep".into(), "Glob".into()],
-        deny_rules: Vec::new(),
-        settings_path: None,
-        settings_json: settings.to_string(),
-        strict_mcp_config: true,
-        restricted: false,
-        instruction_doc_path: None,
-        auto_memory_dir: None,
+        if args[i].starts_with("--add-dir=") {
+            i += 1;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
     }
+    out
+}
+
+/// Scrub a consult reply through `scrub_secrets` (`collect_known_secrets`) and `scan_text_for_pii`,
+/// redacting any secret/PII leakage (including multi-line PEM blocks) and refusing if anything
+/// still triggers the PII/secret scanner after redaction.
+pub fn scrub_consult_reply(
+    reply: &str,
+    known_secrets: &[String],
+    os_usernames: &[String],
+) -> Result<String> {
+    let secret_scrubbed = scrub_secrets(reply, known_secrets);
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_pem_block = false;
+
+    for line in secret_scrubbed.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("-----BEGIN ") && trimmed.contains("PRIVATE KEY-----") {
+            in_pem_block = true;
+            out_lines.push("[REDACTED: private_key]".to_string());
+            continue;
+        }
+        if in_pem_block {
+            if trimmed.contains("-----END ") && trimmed.contains("PRIVATE KEY-----") {
+                in_pem_block = false;
+            }
+            continue;
+        }
+        let findings = scan_text_for_pii(line, "consult_reply", os_usernames);
+        if findings.is_empty() {
+            out_lines.push(line.to_string());
+        } else {
+            let mut cats: Vec<&str> = findings.iter().map(|f| f.category.as_str()).collect();
+            cats.sort_unstable();
+            cats.dedup();
+            out_lines.push(format!("[REDACTED: {}]", cats.join(",")));
+        }
+    }
+
+    let final_text = out_lines.join("\n").trim().to_string();
+    let remaining = scan_text_for_pii(&final_text, "consult_reply", os_usernames);
+    if !remaining.is_empty() {
+        bail!(
+            "consult reply blocked by secret/PII scrubber ({} remaining finding(s))",
+            remaining.len()
+        );
+    }
+    Ok(final_text)
 }
 
 /// Codex args for a read-only, non-persisted consult turn.
@@ -187,7 +248,13 @@ pub fn prepare_consult_turn(
         ModelFamily::Claude | ModelFamily::OpenRouter => {
             let mut b = bcfg.clone();
             b.args.push("--no-session-persistence".to_string());
-            overrides.claude_plan = Some(read_only_claude_plan(profile_name, backend_id, workspace));
+            overrides.claude_plan = Some(read_only_claude_plan_for_config(
+                cfg,
+                profile_name,
+                profile,
+                backend_id,
+                workspace,
+            )?);
             Arc::new(HeadlessCliBackend::new(backend_id.to_string(), b))
         }
         ModelFamily::Codex => {
@@ -196,17 +263,19 @@ pub fn prepare_consult_turn(
             Arc::new(HeadlessCliBackend::new(backend_id.to_string(), b))
         }
         ModelFamily::Acp => {
-            let plan = crate::agy_perms::resolve_effective_plan_for_turn(
+            // M1: Force a Locked, read-only ManagedAgyPlan regardless of the profile's own
+            // mode (never inherit Trusted / --dangerously-skip-permissions or extra_dirs!).
+            let plan = crate::agy_perms::resolve_read_only_consult_plan(
                 cfg,
                 profile_name,
                 profile,
                 backend_id,
                 bcfg,
-                false,
-                None,
                 None,
             )?;
-            overrides.acp_args = plan.map(|p| p.build_effective_args(&bcfg.args));
+            let _ = crate::agy_perms::sync_single_managed_plan(&plan);
+            let stripped_args = strip_add_dir_args(&bcfg.args);
+            overrides.acp_args = Some(plan.build_effective_args(&stripped_args));
             overrides.mode = Some("plan".to_string());
             Arc::new(AcpBackend::new(backend_id.to_string(), bcfg.clone(), 1))
         }
@@ -392,10 +461,13 @@ pub async fn run_consult(cfg: &ResolvedConfig, req: &ConsultRequest) -> Result<C
         };
         match run_one_shot(backend, &req.profile, &workspace, &overrides, &env, &prompt, timeout).await {
             OneShot::Reply { text, .. } if !text.trim().is_empty() => {
+                let known_secrets = collect_known_secrets(cfg);
+                let os_usernames = collect_current_os_usernames();
+                let scrubbed = scrub_consult_reply(text.trim(), &known_secrets, &os_usernames)?;
                 return Ok(ConsultResult {
                     backend: bid.clone(),
                     model: turn_model.or_else(|| crate::models::backend_default_model(bcfg)),
-                    reply: text.trim().to_string(),
+                    reply: scrubbed,
                     fallbacks,
                 });
             }
@@ -420,6 +492,7 @@ pub async fn run_consult(cfg: &ResolvedConfig, req: &ConsultRequest) -> Result<C
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::AgyPermissionMode;
 
     #[test]
     fn quota_errors_are_recognised() {
@@ -430,21 +503,138 @@ mod tests {
     }
 
     #[test]
-    fn read_only_plan_denies_writes_and_shell() {
-        let p = read_only_claude_plan("p", "b", Path::new("/tmp"));
+    fn read_only_plan_denies_writes_and_shell_and_scopes_reads_with_sensitive_denies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let p = read_only_claude_plan("p", "b", &ws);
         assert_eq!(p.mode, AgyPermissionMode::Locked);
         let v: serde_json::Value = serde_json::from_str(&p.settings_json).unwrap();
+        let allow: Vec<&str> = v["permissions"]["allow"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x.as_str())
+            .collect();
         let deny: Vec<&str> = v["permissions"]["deny"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(|x| x.as_str())
             .collect();
+
+        // H3: Never bare whole-filesystem Read/Grep/Glob
+        for bare in ["Read", "Grep", "Glob"] {
+            assert!(!allow.contains(&bare), "bare {bare} must not be allowed");
+        }
+        assert!(allow.iter().any(|r| r.starts_with("Read(//") && r.ends_with("/**)")));
+        assert!(allow.iter().any(|r| r.starts_with("Grep(//") && r.ends_with("/**)")));
+        assert!(allow.iter().any(|r| r.starts_with("Glob(//") && r.ends_with("/**)")));
+
         for t in ["Bash", "Edit", "Write"] {
             assert!(deny.contains(&t), "{t}");
         }
+        // Sensitive home dirs & /etc must be denied
+        assert!(
+            deny.iter().any(|r| r.contains("/.config/tau/**")),
+            "expected .config/tau deny in {deny:?}"
+        );
+        assert!(
+            deny.iter().any(|r| r.contains("/.ssh/**")),
+            "expected .ssh deny in {deny:?}"
+        );
+        assert!(
+            deny.iter().any(|r| r.contains("//etc/**")),
+            "expected /etc deny in {deny:?}"
+        );
+
         let flags = p.build_cli_flags(&p.settings_json);
         assert!(flags.windows(2).any(|w| w == ["--permission-mode", "dontAsk"]));
         assert!(read_only_codex_args().windows(2).any(|w| w == ["--sandbox", "read-only"]));
+    }
+
+    #[test]
+    fn consult_reply_scrubber_redacts_known_secrets_tokens_and_pem_blocks() {
+        let fake_secret = "super_secret_gateway_value_9876543210";
+        let fake_ant = format!("{}{}{}", "sk-", "ant-api03-", "abcdefghijklmnopqrstuvwxyz0123456789");
+        let raw = format!(
+            "Safe architectural answer.\n\
+             Leaked gateway: {fake_secret}\n\
+             Leaked key: {fake_ant}\n\
+             -----BEGIN PRIVATE KEY-----\n\
+             MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC7\n\
+             -----END PRIVATE KEY-----\n\
+             Path: /Users/alice/secrets.env\n\
+             Another safe line."
+        );
+        let scrubbed = scrub_consult_reply(
+            &raw,
+            &[fake_secret.to_string()],
+            &["alice".to_string()],
+        )
+        .expect("scrubber should redact and return safe text");
+        assert!(scrubbed.contains("Safe architectural answer."));
+        assert!(scrubbed.contains("Another safe line."));
+        assert!(!scrubbed.contains(fake_secret));
+        assert!(!scrubbed.contains(&fake_ant));
+        assert!(!scrubbed.contains("MIIEvgIBADAN"));
+        assert!(!scrubbed.contains("/Users/alice"));
+        assert!(scrubbed.contains("[REDACTED"));
+    }
+
+    #[test]
+    fn consult_acp_forces_locked_plan_even_when_profile_is_trusted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let raw_toml = format!(
+            r#"
+[hub]
+name = "test-hub"
+state_db = "{}"
+
+[security]
+allowed_telegram_user_ids = [12345]
+
+[backends.agy_trusted]
+kind = "acp"
+command = "/usr/local/bin/agy"
+args = ["acp", "--stdio", "--dangerously-skip-permissions", "--add-dir", "/tmp/outside"]
+
+[profiles.main]
+primary_backend = "agy_trusted"
+workspace = "{}"
+
+[profiles.main.permissions]
+mode = "trusted"
+extra_dirs = ["/tmp/extra"]
+"#,
+            tmp.path().join("state/tau.sqlite").display(),
+            ws.display()
+        );
+        let raw: crate::config::TauConfig = toml::from_str(&raw_toml).unwrap();
+        let cfg = ResolvedConfig::from_raw(raw).unwrap();
+        let profile = &cfg.raw.profiles["main"];
+
+        let (_backend, overrides, _env) =
+            prepare_consult_turn(&cfg, "main", profile, "agy_trusted", None, &ws).unwrap();
+        let acp_args = overrides.acp_args.expect("acp_args must be set for ACP consult");
+        assert!(
+            !acp_args.iter().any(|a| a == "--dangerously-skip-permissions"),
+            "consult ACP must strip --dangerously-skip-permissions: {acp_args:?}"
+        );
+        assert!(
+            !acp_args.iter().any(|a| a == "--add-dir" || a.starts_with("--add-dir=")),
+            "consult ACP must strip --add-dir: {acp_args:?}"
+        );
+        assert!(
+            acp_args.iter().any(|a| a == "--sandbox"),
+            "consult ACP must enforce --sandbox: {acp_args:?}"
+        );
+        assert!(
+            acp_args.windows(2).any(|w| w == ["--cli_dir_name", "tau-main-consult"]),
+            "consult ACP must isolate cli_dir_name: {acp_args:?}"
+        );
+        assert_eq!(overrides.mode.as_deref(), Some("plan"));
     }
 }
