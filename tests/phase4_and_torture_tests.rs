@@ -32,7 +32,7 @@ use tau::kanban::{
     build_card_prompt, card_priority_rank, lint_prompt_is_compliant, notify_card_completed,
     BoardCard, KanbanDispatcher,
 };
-use tau::session::{ProfileRunner, TriggerRequest};
+use tau::session::{ChatTarget, ProfileRunner, TriggerRequest};
 use tau::telegram::{
     build_multipart_media_body, TelegramClient, TgCallbackQuery, TgChat, TgMessage, TgUser,
 };
@@ -2604,6 +2604,14 @@ async fn isolated_job_timeout_and_cancel_never_kills_interactive_session() {
         ))
         .await;
     tg.wait_for_text("ECHO_PID_OK", Duration::from_secs(5)).await;
+    let idle_dl = Instant::now() + Duration::from_secs(5);
+    while !runner.is_chat_idle(ChatTarget::new(123456789, None)).await {
+        assert!(
+            Instant::now() < idle_dl,
+            "interactive turn 1 did not return chat to idle"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
     let pid1: i32 = std::fs::read_to_string(&pid1_path)
         .unwrap()
         .trim()
@@ -3073,6 +3081,18 @@ async fn http_delegate_endpoint_scoping_and_context_bridge() {
     );
     tg.wait_for_text("what did the background job find?", Duration::from_secs(6))
         .await;
+    // Wait until turn 1 has fully finished (final Telegram edit sent & queue released)
+    // before asserting and clearing mock buffers for turn 2; otherwise turn 1's trailing
+    // edit can land after `clear()` and queue turn 2 behind turn 1.
+    let chat_target = ChatTarget::new(123456789, None);
+    let idle_dl = Instant::now() + Duration::from_secs(6);
+    while !runner.is_chat_idle(chat_target).await {
+        assert!(
+            Instant::now() < idle_dl,
+            "interactive turn 1 did not finish and return chat to idle"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
     let texts_turn1 = tg.all_texts().join("\n");
     assert!(
         texts_turn1.contains(&expected_html) || texts_turn1.contains(&expected_plain),
@@ -3087,6 +3107,14 @@ async fn http_delegate_endpoint_scoping_and_context_bridge() {
         .await;
     tg.wait_for_text("ECHO:second interactive turn", Duration::from_secs(6))
         .await;
+    let idle_dl2 = Instant::now() + Duration::from_secs(6);
+    while !runner.is_chat_idle(chat_target).await {
+        assert!(
+            Instant::now() < idle_dl2,
+            "interactive turn 2 did not finish and return chat to idle"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
     let texts_turn2 = tg.all_texts().join("\n");
     assert!(
         !texts_turn2.contains(&job_id),

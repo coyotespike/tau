@@ -416,6 +416,18 @@ impl ProfileRunner {
         }
     }
 
+    /// Return `true` when no interactive/synthetic turn is running or queued for `target`
+    /// and no inbound burst debounce buffer is pending.
+    pub async fn is_chat_idle(&self, target: ChatTarget) -> bool {
+        let map = self.chat_queues.lock().await;
+        map.get(&target).is_none_or(|entry| {
+            !entry.running
+                && entry.pending.is_none()
+                && entry.pending_synthetic.is_none()
+                && entry.inbound_burst.is_none()
+        })
+    }
+
     /// Override inbound burst-batching timings (primarily for deterministic tests).
     pub fn set_inbound_batch_settings(&self, settings: InboundBatchSettings) {
         if let Ok(mut guard) = self.inbound_batch_override.write() {
