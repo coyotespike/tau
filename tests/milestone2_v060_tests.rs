@@ -1515,6 +1515,7 @@ poll_interval_secs = 60
 max_concurrent_workers = 2
 default_profile = "main"
 notify_on_complete = true
+notify_transitions = true
 "#,
         board_path.display()
     );
@@ -1552,6 +1553,7 @@ notify_on_complete = true
         default_profile: Some("main".into()),
         ignore_assignees: Vec::new(),
         notify_on_complete: true,
+        notify_transitions: true,
     });
     let dispatcher = KanbanDispatcher::new(kb_cfg, db.clone(), Arc::new(runners)).unwrap();
 

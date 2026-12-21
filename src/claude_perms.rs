@@ -25,11 +25,12 @@ use crate::config::{
     ApprovalPolicy, BackendConfig, ProfileConfig, ResolvedConfig,
 };
 
+/// Safe `tau heal` sub-actions allowed in `mode = "orchestrator"` (excludes owner-only `revert`).
+pub const SAFE_ORCHESTRATOR_HEAL_ACTIONS: [&str; 3] = ["status", "off", "on"];
+
 /// Safe `tau board` sub-actions allowed in `mode = "orchestrator"`.
 /// Explicitly excludes owner-only `approve` (and admin `import-hermes`) so bare `tau board *`
 /// is never allowlisted and flag-first evasions like `tau board --db x approve` are rejected.
-pub const SAFE_ORCHESTRATOR_HEAL_ACTIONS: [&str; 2] = ["status", "off"];
-
 pub const SAFE_ORCHESTRATOR_BOARD_ACTIONS: [&str; 16] = [
     "create",
     "list",
@@ -800,8 +801,18 @@ fn build_claude_plan_from_sources(
             if seed_tau_commands {
                 for bin in &tau_bins {
                     for sub in ORCHESTRATOR_TAU_SUBCOMMANDS {
-                        // Never auto-allow unchecked `tau board`, `tau report`, or `tau heal` in Managed mode.
-                        if matches!(sub, "board" | "report" | "heal") {
+                        // Never auto-allow unchecked `tau board` or `tau report` in Managed mode.
+                        if matches!(sub, "board" | "report") {
+                            continue;
+                        }
+                        if sub == "heal" {
+                            for action in SAFE_ORCHESTRATOR_HEAL_ACTIONS {
+                                push_unique(&mut allow_rules, format!("Bash({bin} heal {action})"));
+                                push_unique(
+                                    &mut allow_rules,
+                                    format!("Bash({bin} heal {action} *)"),
+                                );
+                            }
                             continue;
                         }
                         push_unique(&mut allow_rules, format!("Bash({bin} {sub})"));
@@ -1021,8 +1032,8 @@ fn render_claude_settings_json(
 }
 
 /// Shared owner-only `tau` deny rules applied across `Orchestrator`, `Managed`, and `Trusted`
-/// modes so neither interactive sessions nor delegated workers can approve board cards, toggle
-/// self-heal on/revert, or override `tau report --repo`.
+/// modes so neither interactive sessions nor delegated workers can approve board cards, run
+/// `tau heal revert`, or override `tau report --repo`.
 fn push_owner_only_tau_denies(deny_rules: &mut Vec<String>, tau_bins: &[String]) {
     for bin in tau_bins {
         // `--db` is the only option `tau board` takes before its action, so only that form needs
@@ -1035,10 +1046,6 @@ fn push_owner_only_tau_denies(deny_rules: &mut Vec<String>, tau_bins: &[String])
         push_unique(deny_rules, format!("Bash({bin} --config=* board approve*)"));
         push_unique(deny_rules, format!("Bash({bin} report --repo*)"));
         push_unique(deny_rules, format!("Bash({bin} report *--repo*)"));
-        push_unique(deny_rules, format!("Bash({bin} heal on*)"));
-        push_unique(deny_rules, format!("Bash({bin} -c * heal on*)"));
-        push_unique(deny_rules, format!("Bash({bin} --config * heal on*)"));
-        push_unique(deny_rules, format!("Bash({bin} --config=* heal on*)"));
         push_unique(deny_rules, format!("Bash({bin} heal revert*)"));
         push_unique(deny_rules, format!("Bash({bin} -c * heal revert*)"));
         push_unique(deny_rules, format!("Bash({bin} --config * heal revert*)"));

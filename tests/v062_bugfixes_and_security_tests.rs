@@ -2160,3 +2160,149 @@ fn opus_m9_denied_call_signature_hashes_normalized_target_without_leaking_secret
     assert!(sig_huge.starts_with("write_file|"));
     assert_eq!(sig_huge.len(), "write_file|".len() + 16);
 }
+
+#[tokio::test]
+async fn internal_bug_ux_and_self_heal_cards_emit_zero_telegram_spam() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let board_path = tmp.path().join("board.sqlite");
+    let tg = MockTgServer::start().await;
+
+    let kanban_toml = format!(
+        r#"
+[kanban]
+mode = "live"
+board_db = "{}"
+poll_interval_secs = 60
+max_concurrent_workers = 2
+default_profile = "main"
+notify_on_complete = true
+"#,
+        board_path.display()
+    );
+    let (resolved, db) = build_resolved_config(&tmp, &ws, &kanban_toml);
+
+    let backend = Arc::new(CapturingBackend::new());
+    let mut backends: HashMap<String, Arc<dyn AgentBackend>> = HashMap::new();
+    backends.insert("mock_acp".into(), backend);
+
+    let jobs = Arc::new(JobManager::new(db.clone(), 4));
+    let runner = ProfileRunner::new_with_jobs(
+        "main".into(),
+        resolved.raw.profiles["main"].clone(),
+        Arc::clone(&resolved),
+        db.clone(),
+        Arc::new(backends),
+        Some(Arc::clone(&tg.client)),
+        jobs,
+    );
+    let mut runners = HashMap::new();
+    runners.insert("main".to_string(), Arc::clone(&runner));
+    let runners = Arc::new(runners);
+
+    let store = BoardStore::open(&board_path).unwrap();
+    let dispatcher =
+        KanbanDispatcher::new(resolved.raw.kanban.clone().unwrap(), db.clone(), Arc::clone(&runners))
+            .unwrap();
+
+    // 1. Local internal/background cards across all noisy labels & origins:
+    //    creation, review, worker failure, routine block, and completion -> ZERO Telegram spam!
+    let cases: &[(&str, Option<&str>, &[&str])] = &[
+        ("Fix flaky bug", None, &["bug"]),
+        ("Polish UX flow", None, &["ux"]),
+        ("Auto-filed signal", Some("self_heal:worker_failure"), &["auto-filed", "signal:worker_failure"]),
+        ("Parity drift", Some("parity:claude"), &["parity:claude"]),
+        ("Self-heal task", None, &["self_heal:fix"]),
+    ];
+    for (title, origin, labels) in cases {
+        let card = store
+            .create(CreateTaskInput {
+                title: (*title).into(),
+                status: Some("ready".into()),
+                priority: Some("high".into()),
+                origin: origin.map(str::to_string),
+                labels: labels.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            })
+            .unwrap();
+        store.subscribe_task(&card.id, "main", 10001, None).unwrap();
+        store.set_status(&card.id, "review", "self-heal", Some("ready for review")).unwrap();
+        store.record_failure(&card.id, "transient worker exit").unwrap();
+        store.record_block(&card.id, "worker", "waiting on retry").unwrap();
+        store
+            .complete(&card.id, Some("tests pass"), Some("done"), "self-heal")
+            .unwrap();
+    }
+    let sent_local = dispatcher.process_transition_notifications().await.unwrap();
+    assert_eq!(
+        sent_local, 0,
+        "routine bug/ux/signal/self_heal/auto-filed/parity transitions must emit ZERO Telegram spam"
+    );
+
+    // 2. Peer-filed internal `bug` / `ux` / `parity:*` cards (even high priority) -> ZERO Telegram spam!
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(
+        HttpState {
+            config: Arc::clone(&resolved),
+            db: db.clone(),
+            runners: Arc::clone(&runners),
+            allowed_hosts: vec!["127.0.0.1".into(), format!("127.0.0.1:{}", addr.port())],
+            scoped_tokens: vec![(
+                HttpTokenConfig {
+                    name: "peer-gamma".into(),
+                    token_env: "PEER_GAMMA_TOK".into(),
+                    profiles: vec!["main".into()],
+                    targets: vec!["board".into()],
+                    allow_quiet_hours_override: false,
+                    side_effectful: false,
+                },
+                "secret-gamma".into(),
+            )],
+        },
+        65_536,
+    );
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let client = reqwest::Client::new();
+    for payload in [
+        json!({ "title": "Peer bug card", "priority": "high", "labels": ["bug"] }),
+        json!({ "title": "Peer ux card", "priority": "urgent", "labels": ["ux"] }),
+        json!({ "title": "Peer parity card", "priority": "high", "labels": ["parity:acp", "auto-filed"] }),
+    ] {
+        let resp = client
+            .post(format!("http://{addr}/board/cards"))
+            .header("authorization", "Bearer secret-gamma")
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 201);
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        tg.all_texts().is_empty(),
+        "expected ZERO Telegram messages for internal local & peer cards, got: {:?}",
+        tg.all_texts()
+    );
+    srv.abort();
+
+    // 3. Genuine owner-action gate (untrusted quarantine -> `needs-approval`) STILL alerts Telegram!
+    let untrusted = store
+        .create(CreateTaskInput {
+            title: "External untrusted bug payload".into(),
+            status: Some("ready".into()),
+            priority: Some("urgent".into()),
+            origin: Some("untrusted:email".into()),
+            labels: vec!["bug".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    let tick = dispatcher.tick_once().await.unwrap();
+    assert_eq!(tick.quarantined_untrusted, 1);
+    let alert = tg.wait_for_text("needs approval", Duration::from_secs(3)).await;
+    assert!(alert.contains(&untrusted.id));
+    assert_eq!(tg.all_texts().len(), 1);
+}

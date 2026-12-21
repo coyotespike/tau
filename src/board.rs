@@ -402,20 +402,36 @@ impl BoardStore {
         assignee: Option<&str>,
         label: Option<&str>,
     ) -> Result<Vec<BoardCard>> {
+        self.list_with_limit(status, assignee, label, None)
+    }
+
+    /// List tasks optionally filtered by `status`, `assignee`, and/or `label`, bounded by an
+    /// optional maximum row `limit`.
+    /// Sorted by priority rank, then `deadline_at ASC NULLS LAST`, then `created_at ASC`.
+    pub fn list_with_limit(
+        &self,
+        status: Option<&str>,
+        assignee: Option<&str>,
+        label: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<BoardCard>> {
+        if limit == Some(0) {
+            return Ok(Vec::new());
+        }
         let conn = self.lock_conn()?;
         let mut sql = String::from("SELECT t.id FROM tasks t WHERE 1 = 1");
-        let mut bind_vals: Vec<String> = Vec::new();
+        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
 
         if let Some(st) = status.map(str::trim).filter(|s| !s.is_empty()) {
-            bind_vals.push(st.to_string());
+            bind_vals.push(rusqlite::types::Value::Text(st.to_string()));
             sql.push_str(&format!(" AND t.status = ?{}", bind_vals.len()));
         }
         if let Some(asg) = assignee.map(str::trim).filter(|s| !s.is_empty()) {
-            bind_vals.push(asg.to_string());
+            bind_vals.push(rusqlite::types::Value::Text(asg.to_string()));
             sql.push_str(&format!(" AND t.assignee = ?{}", bind_vals.len()));
         }
         if let Some(lbl) = label.map(str::trim).filter(|s| !s.is_empty()) {
-            bind_vals.push(lbl.to_string());
+            bind_vals.push(rusqlite::types::Value::Text(lbl.to_string()));
             sql.push_str(&format!(
                 " AND EXISTS (SELECT 1 FROM task_labels tl WHERE tl.task_id = t.id AND tl.label = ?{})",
                 bind_vals.len()
@@ -435,6 +451,12 @@ impl BoardStore {
                 t.deadline_at ASC,
                 t.created_at ASC",
         );
+
+        if let Some(lim) = limit {
+            let lim_i64 = i64::try_from(lim).unwrap_or(i64::MAX);
+            bind_vals.push(rusqlite::types::Value::Integer(lim_i64));
+            sql.push_str(&format!(" LIMIT ?{}", bind_vals.len()));
+        }
 
         let mut stmt = conn.prepare(&sql)?;
         let ids: Vec<String> = stmt
@@ -3580,5 +3602,74 @@ mod tests {
         )
         .unwrap();
         probe_board_sqlite_schema(&ro).unwrap();
+    }
+
+    #[test]
+    fn list_with_limit_bounds_output_preserving_priority_and_filters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = BoardStore::open(&tmp.path().join("board.sqlite")).unwrap();
+
+        let low = store
+            .create(CreateTaskInput {
+                title: "Low bug".into(),
+                status: Some("ready".into()),
+                priority: Some("low".into()),
+                labels: vec!["bug".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        let urgent = store
+            .create(CreateTaskInput {
+                title: "Urgent bug".into(),
+                status: Some("ready".into()),
+                priority: Some("urgent".into()),
+                labels: vec!["bug".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        let high = store
+            .create(CreateTaskInput {
+                title: "High bug".into(),
+                status: Some("ready".into()),
+                priority: Some("high".into()),
+                labels: vec!["bug".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        let _other = store
+            .create(CreateTaskInput {
+                title: "Other ux".into(),
+                status: Some("todo".into()),
+                priority: Some("urgent".into()),
+                labels: vec!["ux".into()],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let all = store.list(None, None, None).unwrap();
+        assert_eq!(all.len(), 4);
+
+        let top2 = store
+            .list_with_limit(Some("ready"), None, Some("bug"), Some(2))
+            .unwrap();
+        assert_eq!(top2.len(), 2);
+        assert_eq!(top2[0].id, urgent.id);
+        assert_eq!(top2[1].id, high.id);
+
+        let none_lim = store
+            .list_with_limit(Some("ready"), None, Some("bug"), None)
+            .unwrap();
+        assert_eq!(none_lim.len(), 3);
+        assert_eq!(none_lim[2].id, low.id);
+
+        let zero_lim = store
+            .list_with_limit(Some("ready"), None, Some("bug"), Some(0))
+            .unwrap();
+        assert!(zero_lim.is_empty());
+
+        let big_lim = store
+            .list_with_limit(Some("ready"), None, Some("bug"), Some(100))
+            .unwrap();
+        assert_eq!(big_lim.len(), 3);
     }
 }

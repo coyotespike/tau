@@ -315,6 +315,11 @@ pub struct KanbanConfig {
     pub ignore_assignees: Vec<String>,
     #[serde(default)]
     pub notify_on_complete: bool,
+    /// Opt-in Telegram alerts for non-blocking card transitions (`review`, `worker_failure`,
+    /// and routine peer cards when Kanban is `off`). Default `false` so Telegram is only
+    /// notified when owner action is genuinely needed.
+    #[serde(default)]
+    pub notify_transitions: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

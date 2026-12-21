@@ -30,8 +30,7 @@ use crate::memory::{
     MEMORY_MD_WARN_BYTES, STATE_MD_WARN_WORDS,
 };
 use crate::self_heal::{
-    clear_kill_switch, collect_heal_status, decode_heal_callback_data, format_heal_status_text,
-    resolve_and_execute_heal_callback, resolve_self_heal_repo_path, set_kill_switch_off,
+    decode_heal_callback_data, resolve_and_execute_heal_callback, resolve_self_heal_repo_path,
     HealCallbackOutcome,
 };
 use crate::self_review::{
@@ -1036,7 +1035,6 @@ impl ProfileRunner {
                     • `/queue [followup|steer]` — view or switch busy-chat queue mode (`followup` default | `steer`)\n\
                     • `/cancel [job_id|all]` — abort active turn, a specific job, or all\n\
                     • `/pause` / `/resume_hub` — pause or resume background dispatch\n\
-                    • `/heal [status|off|on]` — inspect or toggle self-heal kill switch\n\
                     • `/update [check|force|rollback]` — update tau or restore `.tau.prev` (owner-only rollback; detached restart)",
                     self.profile_name
                 );
@@ -1851,45 +1849,6 @@ impl ProfileRunner {
                 let _ = self.db.set_paused(false).await;
                 let _ = tg
                     .send_message(chat_id, "▶️ tau background dispatch resumed.", false, None)
-                    .await;
-                true
-            }
-            "/heal" => {
-                let sub = arg
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("status")
-                    .to_ascii_lowercase();
-                let is_owner = from_user_id
-                    .is_some_and(|uid| self.config.allowed_users.contains(&uid));
-                let reply = match sub.as_str() {
-                    "status" => match collect_heal_status(&self.config, &self.db).await {
-                        Ok(report) => format!("🩺 **Self-Heal**\n```\n{}\n```", format_heal_status_text(&report)),
-                        Err(err) => format!("⚠️ Failed to collect self-heal status: `{err}`"),
-                    },
-                    "off" => {
-                        if !is_owner {
-                            "⛔ `/heal off` requires an allowlisted owner.".to_string()
-                        } else if let Err(err) = set_kill_switch_off(&self.db).await {
-                            format!("⚠️ Failed setting self-heal kill switch: `{err}`")
-                        } else {
-                            "🛑 Self-heal kill switch engaged (`mode = off` in `hub_kv`). Dispatch halted immediately.".to_string()
-                        }
-                    }
-                    "on" => {
-                        if !is_owner {
-                            "⛔ `/heal on` requires an allowlisted owner.".to_string()
-                        } else if let Err(err) = clear_kill_switch(&self.db).await {
-                            format!("⚠️ Failed clearing self-heal kill switch: `{err}`")
-                        } else {
-                            let mode = self.config.raw.self_heal.mode.as_str();
-                            format!("✅ Self-heal kill switch cleared (effective mode: `{mode}`).")
-                        }
-                    }
-                    _ => "Usage: `/heal [status|off|on]`".to_string(),
-                };
-                let _ = tg
-                    .send_message_in_thread(chat_id, &reply, true, None, thread_id)
                     .await;
                 true
             }

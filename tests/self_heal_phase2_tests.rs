@@ -7,7 +7,7 @@
 //! 4. Base-commit review criteria immutability, SHA-bound reviewer verdicts, convergence mode, proofs.
 //! 5. SHA-bound Telegram approval card (7-day TTL, SHA mismatch, live branch tamper detection, atomic
 //!    CAS squash merge without tagging, and `tau heal revert`).
-//! 6. Orchestrator permission boundaries for `tau heal status|off` vs owner-only `on|revert`.
+//! 6. Orchestrator permission boundaries for `tau heal status|on|off` vs owner-only `revert`.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -1075,7 +1075,7 @@ fn convergence_parser_and_orchestrator_heal_permissions_are_strict() {
     );
     assert_eq!(
         check_orchestrator_tau_command_line("tau heal on", &allowed_exes),
-        OrchestratorCommandCheck::DisallowedTauSubcommand("heal on".to_string())
+        OrchestratorCommandCheck::Allowed
     );
     assert_eq!(
         check_orchestrator_tau_command_line("tau heal revert card-123", &allowed_exes),

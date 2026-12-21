@@ -633,6 +633,7 @@ async fn kanban_in_place_retry_succeeds_with_valid_lease_and_aborts_on_lost_leas
         default_profile: Some("main".into()),
         ignore_assignees: vec![],
         notify_on_complete: false,
+        notify_transitions: false,
     };
 
     let dispatcher_a = KanbanDispatcher::with_native_store(

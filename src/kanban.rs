@@ -142,6 +142,55 @@ pub fn is_transition_event_too_old(
     !still_pending_approval
 }
 
+/// Returns `true` if `card` is an internal/background tracking card (`bug`, `ux`, `auto-filed`,
+/// `signal:*`, `self_heal:*`, `parity:*`) whose routine lifecycle transitions must stay silent
+/// in Telegram unless owner action is genuinely required.
+pub fn is_internal_background_card(card: &BoardCard) -> bool {
+    let label_match = card.labels.iter().any(|raw| {
+        let lower = raw.trim().to_ascii_lowercase();
+        matches!(lower.as_str(), "bug" | "ux" | "auto-filed" | "auto_filed")
+            || lower.starts_with("signal:")
+            || lower.starts_with("self_heal:")
+            || lower.starts_with("self-heal:")
+            || lower.starts_with("parity:")
+    });
+    if label_match {
+        return true;
+    }
+    card.origin.as_deref().is_some_and(|raw| {
+        let lower = raw.trim().to_ascii_lowercase();
+        lower.starts_with("self_heal:")
+            || lower.starts_with("self-heal:")
+            || lower.starts_with("signal:")
+            || lower.starts_with("parity:")
+    })
+}
+
+/// Returns `true` when a Kanban transition of `kind` for `card` should notify Telegram.
+///
+/// Default policy (`notify_transitions = false`, `notify_on_complete = false`):
+/// - Internal/background cards (`bug`, `ux`, `signal:*`, `self_heal:*`, `auto-filed`, `parity:*`):
+///   suppress routine `review`, `worker_failure`, `completed`, and routine `blocked` chatter;
+///   only emit genuine owner-approval / human-escalation gates (`NeedsApproval`). (`self_heal`
+///   sends its own SHA-bound merge approval cards and `needs-owner` escalations directly.)
+/// - User-facing cards: notify when owner action is genuinely needed (`NeedsApproval`, `Blocked`);
+///   suppress `Review`, `WorkerFailure`, and `Completed` unless explicitly enabled via
+///   `notify_transitions` (or `notify_on_complete` for `Completed`).
+pub fn should_notify_kanban_transition(
+    kind: KanbanTransitionKind,
+    card: &BoardCard,
+    cfg: &KanbanConfig,
+) -> bool {
+    if is_internal_background_card(card) {
+        return kind == KanbanTransitionKind::NeedsApproval;
+    }
+    match kind {
+        KanbanTransitionKind::NeedsApproval | KanbanTransitionKind::Blocked => true,
+        KanbanTransitionKind::Review | KanbanTransitionKind::WorkerFailure => cfg.notify_transitions,
+        KanbanTransitionKind::Completed => cfg.notify_on_complete || cfg.notify_transitions,
+    }
+}
+
 /// Format a concise, mobile-first Kanban transition notification suitable for `src/outbox.rs`.
 pub fn format_kanban_transition_notification(
     kind: KanbanTransitionKind,
@@ -1008,16 +1057,20 @@ impl KanbanDispatcher {
                 drop(permit);
                 continue;
             }
-            if let Some(default_cid) = runner
-                .profile_cfg
-                .telegram
-                .as_ref()
-                .and_then(|t| t.default_chat_id)
+            if !is_internal_background_card(&card)
+                && (self.cfg.notify_on_complete || self.cfg.notify_transitions)
             {
-                let _ = self
-                    .board
-                    .subscribe_task(&card.id, &target_profile, default_cid, None)
-                    .await;
+                if let Some(default_cid) = runner
+                    .profile_cfg
+                    .telegram
+                    .as_ref()
+                    .and_then(|t| t.default_chat_id)
+                {
+                    let _ = self
+                        .board
+                        .subscribe_task(&card.id, &target_profile, default_cid, None)
+                        .await;
+                }
             }
 
             summary.dispatched += 1;
@@ -1152,6 +1205,7 @@ impl KanbanDispatcher {
                         );
                     }
                     if notify_on_complete
+                        && !is_internal_background_card(&card_clone)
                         && card_clone.is_from_owner(&owner_label)
                         && after.status == "done"
                     {
@@ -1215,7 +1269,8 @@ impl KanbanDispatcher {
                     == Some(idx);
                 if is_latest_in_batch {
                     if let Ok(card) = self.board.get_card(&ev.task_id).await {
-                        if !is_transition_event_stale(kind, &card, &ev)
+                        if should_notify_kanban_transition(kind, &card, &self.cfg)
+                            && !is_transition_event_stale(kind, &card, &ev)
                             && !is_transition_event_too_old(kind, &card, &ev, now_unix)
                         {
                             // Resolve subscribers from `task_subscriptions`, falling back to target profile's default chat.
@@ -1388,5 +1443,150 @@ mod tests {
         assert!(untrusted_prompt.contains("[EXHAUSTED: summary]"));
         lint_prompt_is_compliant(&untrusted_prompt)
             .expect("untrusted kanban card prompt must pass G1 lint");
+    }
+
+    fn default_test_kanban_cfg() -> KanbanConfig {
+        KanbanConfig {
+            mode: KanbanMode::Live,
+            board_db: None,
+            board_cli: None,
+            poll_interval_secs: 60,
+            max_concurrent_workers: 2,
+            claim_lease_secs: 1800,
+            worker_id_prefix: "tau".into(),
+            owner_label: "from:owner".into(),
+            quarantine_label: "needs-approval".into(),
+            assignee_map: std::collections::BTreeMap::new(),
+            default_profile: Some("main".into()),
+            ignore_assignees: Vec::new(),
+            notify_on_complete: false,
+            notify_transitions: false,
+        }
+    }
+
+    #[test]
+    fn internal_background_cards_suppress_routine_telegram_spam() {
+        let cfg_default = default_test_kanban_cfg();
+        let mut cfg_verbose = default_test_kanban_cfg();
+        cfg_verbose.notify_on_complete = true;
+        cfg_verbose.notify_transitions = true;
+
+        let internal_cases: &[(&str, Option<&str>, &[&str])] = &[
+            ("bug label", None, &["bug"]),
+            ("ux label", None, &["ux"]),
+            ("auto-filed label", None, &["auto-filed"]),
+            ("signal:* label", None, &["signal:worker_failure"]),
+            ("self_heal:* label", None, &["self_heal:fix"]),
+            ("parity:* label", None, &["parity:claude"]),
+            ("self_heal:* origin", Some("self_heal:ci_failure"), &[]),
+            ("signal:* origin", Some("signal:doctor"), &[]),
+            ("parity:* origin", Some("parity:acp"), &[]),
+        ];
+
+        for (desc, origin, labels) in internal_cases {
+            let card = BoardCard {
+                id: "card-bg".into(),
+                title: format!("Internal card ({desc})"),
+                status: "ready".into(),
+                origin: origin.map(str::to_string),
+                labels: labels.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            };
+            assert!(
+                is_internal_background_card(&card),
+                "expected internal background card for {desc}"
+            );
+            for cfg in [&cfg_default, &cfg_verbose] {
+                assert!(
+                    !should_notify_kanban_transition(KanbanTransitionKind::Completed, &card, cfg),
+                    "{desc}: Completed must stay silent"
+                );
+                assert!(
+                    !should_notify_kanban_transition(KanbanTransitionKind::Review, &card, cfg),
+                    "{desc}: Review must stay silent"
+                );
+                assert!(
+                    !should_notify_kanban_transition(
+                        KanbanTransitionKind::WorkerFailure,
+                        &card,
+                        cfg
+                    ),
+                    "{desc}: WorkerFailure must stay silent"
+                );
+                assert!(
+                    !should_notify_kanban_transition(KanbanTransitionKind::Blocked, &card, cfg),
+                    "{desc}: routine Blocked must stay silent"
+                );
+                assert!(
+                    should_notify_kanban_transition(
+                        KanbanTransitionKind::NeedsApproval,
+                        &card,
+                        cfg
+                    ),
+                    "{desc}: explicit NeedsApproval must notify owner"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn user_facing_cards_only_notify_for_owner_action_unless_opted_in() {
+        let cfg_default = default_test_kanban_cfg();
+        let mut cfg_opt_in = default_test_kanban_cfg();
+        cfg_opt_in.notify_transitions = true;
+
+        let card = BoardCard {
+            id: "card-user".into(),
+            title: "Book dentist appointment".into(),
+            status: "ready".into(),
+            origin: Some("owner".into()),
+            labels: vec!["personal".into()],
+            ..Default::default()
+        };
+        assert!(!is_internal_background_card(&card));
+
+        // Default: only genuine owner-action transitions notify Telegram.
+        assert!(should_notify_kanban_transition(
+            KanbanTransitionKind::NeedsApproval,
+            &card,
+            &cfg_default
+        ));
+        assert!(should_notify_kanban_transition(
+            KanbanTransitionKind::Blocked,
+            &card,
+            &cfg_default
+        ));
+        assert!(!should_notify_kanban_transition(
+            KanbanTransitionKind::Review,
+            &card,
+            &cfg_default
+        ));
+        assert!(!should_notify_kanban_transition(
+            KanbanTransitionKind::WorkerFailure,
+            &card,
+            &cfg_default
+        ));
+        assert!(!should_notify_kanban_transition(
+            KanbanTransitionKind::Completed,
+            &card,
+            &cfg_default
+        ));
+
+        // Opt-in `notify_transitions = true` enables review/worker_failure/completed.
+        assert!(should_notify_kanban_transition(
+            KanbanTransitionKind::Review,
+            &card,
+            &cfg_opt_in
+        ));
+        assert!(should_notify_kanban_transition(
+            KanbanTransitionKind::WorkerFailure,
+            &card,
+            &cfg_opt_in
+        ));
+        assert!(should_notify_kanban_transition(
+            KanbanTransitionKind::Completed,
+            &card,
+            &cfg_opt_in
+        ));
     }
 }

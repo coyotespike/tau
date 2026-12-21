@@ -3337,7 +3337,7 @@ pub async fn resolve_and_execute_heal_callback(
         == SelfHealMode::Off
     {
         return Ok(HealCallbackOutcome::InvalidOrExpired(
-            "Self-heal kill switch is OFF; refusing merge. Clear with `/heal on` first.".to_string(),
+            "Self-heal kill switch is OFF; refusing merge. Clear with `tau heal on` first.".to_string(),
         ));
     }
 
@@ -4049,24 +4049,17 @@ impl SelfHealDispatcher {
                                     .await;
                                     let _ = increment_daily_fix_count(&self.db, &ymd).await;
 
-                                    // Inject a crisp 1-line notice to the orchestrator.
-                                    let notice = format!(
-                                        "[self-heal] Dispatched fix attempt {attempt}/{} for `{}` on `{}` via `{fixer_backend}` (job `{}`). Reply `NO_REPLY`.",
-                                        self.cfg.raw.self_heal.max_attempts_per_bug,
-                                        card.id,
-                                        wt.branch_name,
-                                        accepted.job_id,
+                                    // Keep background fix dispatch completely silent in Telegram;
+                                    // only notify Telegram on owner merge approval or `needs-owner`.
+                                    info!(
+                                        card_id = %card.id,
+                                        attempt,
+                                        max_attempts = self.cfg.raw.self_heal.max_attempts_per_bug,
+                                        branch = %wt.branch_name,
+                                        fixer_backend = %fixer_backend,
+                                        job_id = %accepted.job_id,
+                                        "self-heal dispatched background fix attempt"
                                     );
-                                    let rx = runner
-                                        .inject_job_completion_turn(
-                                            accepted.job_id.clone(),
-                                            chat_id,
-                                            None,
-                                            notice.clone(),
-                                            notice,
-                                        )
-                                        .await;
-                                    drop(rx);
 
                                     // Advance cursor and return after dispatching 1 job per tick to respect concurrency cleanly.
                                     self.db
@@ -4093,7 +4086,7 @@ impl SelfHealDispatcher {
                                 reason = %reason,
                                 "self-heal skipped bug card"
                             );
-                            // If paused/quiet/busy/quota-held, do not advance past unprocessed events.
+                            // If paused/quiet/busy/quota-held/cooldown-blocked, do not advance past unprocessed events.
                             if matches!(
                                 reason,
                                 DispatchBlockReason::HubPaused
@@ -4101,6 +4094,7 @@ impl SelfHealDispatcher {
                                     | DispatchBlockReason::ActiveTauRepoJob(_)
                                     | DispatchBlockReason::ConcurrencyCapReached { .. }
                                     | DispatchBlockReason::BelowQuotaFloor { .. }
+                                    | DispatchBlockReason::NoEligibleFixerBackend
                             ) {
                                 return Ok(None);
                             }

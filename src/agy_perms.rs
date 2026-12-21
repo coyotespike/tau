@@ -488,8 +488,8 @@ pub fn check_orchestrator_tau_command_line(
         if sub == "browser" && browser_args_is_setup(&argv[2..]) {
             return OrchestratorCommandCheck::DisallowedTauSubcommand("browser setup".to_string());
         }
-        // `tau heal` in orchestrator mode allows ONLY `status` and `off` (kill switch);
-        // `heal on` and `heal revert` are owner-only (local shell / Telegram `/heal on`).
+        // `tau heal` in orchestrator mode allows `status`, `on`, and `off`;
+        // `heal revert` remains owner-only (local shell).
         if sub == "heal" {
             if let Some(blocked) = heal_disallowed_action(&argv[2..]) {
                 return OrchestratorCommandCheck::DisallowedTauSubcommand(blocked);
@@ -554,15 +554,15 @@ fn report_args_repo_is_default(rest: &[String]) -> bool {
     true
 }
 
-/// Inspect `tau heal ...` arguments: allow ONLY `status` and `off` (plus `--help`/`-h`)
-/// in orchestrator mode; return `Some("heal <action>")` for `on`, `revert`, or any other action.
+/// Inspect `tau heal ...` arguments: allow `status`, `on`, and `off` (plus `--help`/`-h`)
+/// in orchestrator mode; return `Some("heal <action>")` for `revert` or any other action.
 fn heal_disallowed_action(rest: &[String]) -> Option<String> {
     let first = rest
         .iter()
         .find(|t| !t.starts_with('-'))
         .map(|s| s.to_ascii_lowercase());
     match first.as_deref() {
-        Some("status") | Some("off") => None,
+        Some("status") | Some("off") | Some("on") => None,
         Some(other) => Some(format!("heal {other}")),
         None => {
             if rest.iter().any(|t| t == "--help" || t == "-h") {
@@ -716,10 +716,10 @@ pub fn describe_orchestrator_denial_reason(
                     "`tau board approve` is owner-only (P0-2) and cannot be run by an agent; ask the owner to run `/board approve <card_id>` in Telegram or `tau board approve <card_id>` from a local shell".to_string()
                 }
                 OrchestratorCommandCheck::DisallowedTauSubcommand(sub)
-                    if sub == "heal on" || sub == "heal revert" || sub.starts_with("heal ") =>
+                    if sub == "heal revert" || sub.starts_with("heal ") =>
                 {
                     format!(
-                        "`tau {sub}` is owner-only and disallowed for agents; only `tau heal status` and `tau heal off` are allowlisted in orchestrator mode"
+                        "`tau {sub}` is owner-only and disallowed for agents; only `tau heal status`, `tau heal on`, and `tau heal off` are allowlisted in orchestrator mode"
                     )
                 }
                 OrchestratorCommandCheck::DisallowedTauSubcommand(sub)
@@ -1508,9 +1508,19 @@ fn build_plan_from_sources(
             // always hit runtime ACP inspection (`check_orchestrator_tau_command_line`), which
             // auto-approves safe invocations while blocking owner-only actions. Also skip `browser`
             // outside `Trusted` so `Orchestrator` and `Managed` keep `tau browser setup` denied.
+            if *sub == "heal" {
+                for action in ["status", "off", "on"] {
+                    if mode == AgyPermissionMode::Orchestrator {
+                        push_unique(&mut allow_rules, format!("command(tau heal {action})"));
+                        push_unique(&mut allow_rules, format!("unsandboxed(tau heal {action})"));
+                    }
+                    push_unique(&mut allow_rules, format!("command(tau heal {action}*)"));
+                    push_unique(&mut allow_rules, format!("unsandboxed(tau heal {action}*)"));
+                }
+                continue;
+            }
             if *sub == "board"
                 || *sub == "report"
-                || *sub == "heal"
                 || (*sub == "browser" && mode != AgyPermissionMode::Trusted)
             {
                 continue;
@@ -1529,9 +1539,31 @@ fn build_plan_from_sources(
             let exe_str = exe.display().to_string();
             if !exe_str.is_empty() && exe_str != "tau" {
                 for sub in subs {
+                    if *sub == "heal" {
+                        for action in ["status", "off", "on"] {
+                            if mode == AgyPermissionMode::Orchestrator {
+                                push_unique(
+                                    &mut allow_rules,
+                                    format!("command({exe_str} heal {action})"),
+                                );
+                                push_unique(
+                                    &mut allow_rules,
+                                    format!("unsandboxed({exe_str} heal {action})"),
+                                );
+                            }
+                            push_unique(
+                                &mut allow_rules,
+                                format!("command({exe_str} heal {action}*)"),
+                            );
+                            push_unique(
+                                &mut allow_rules,
+                                format!("unsandboxed({exe_str} heal {action}*)"),
+                            );
+                        }
+                        continue;
+                    }
                     if *sub == "board"
                         || *sub == "report"
-                        || *sub == "heal"
                         || (*sub == "browser" && mode != AgyPermissionMode::Trusted)
                     {
                         continue;
@@ -1600,16 +1632,12 @@ fn build_plan_from_sources(
         for cmd in ORCHESTRATOR_DENY_COMMANDS {
             push_unique(&mut deny_rules, format!("command({cmd})"));
         }
-        // P0-2 defense-in-depth: explicitly deny owner-only `tau board approve` and `tau heal on|revert`
+        // P0-2 defense-in-depth: explicitly deny owner-only `tau board approve` and `tau heal revert`
         // statically in addition to omitting `board`/`report`/`heal` from static `tau <sub>*` allow rules.
         push_unique(&mut deny_rules, "command(tau board approve)".to_string());
         push_unique(&mut deny_rules, "command(tau board approve*)".to_string());
         push_unique(&mut deny_rules, "unsandboxed(tau board approve)".to_string());
         push_unique(&mut deny_rules, "unsandboxed(tau board approve*)".to_string());
-        push_unique(&mut deny_rules, "command(tau heal on)".to_string());
-        push_unique(&mut deny_rules, "command(tau heal on*)".to_string());
-        push_unique(&mut deny_rules, "unsandboxed(tau heal on)".to_string());
-        push_unique(&mut deny_rules, "unsandboxed(tau heal on*)".to_string());
         push_unique(&mut deny_rules, "command(tau heal revert)".to_string());
         push_unique(&mut deny_rules, "command(tau heal revert*)".to_string());
         push_unique(&mut deny_rules, "unsandboxed(tau heal revert)".to_string());
@@ -1624,10 +1652,6 @@ fn build_plan_from_sources(
                 push_unique(&mut deny_rules, format!("command({exe_str} board approve*)"));
                 push_unique(&mut deny_rules, format!("unsandboxed({exe_str} board approve)"));
                 push_unique(&mut deny_rules, format!("unsandboxed({exe_str} board approve*)"));
-                push_unique(&mut deny_rules, format!("command({exe_str} heal on)"));
-                push_unique(&mut deny_rules, format!("command({exe_str} heal on*)"));
-                push_unique(&mut deny_rules, format!("unsandboxed({exe_str} heal on)"));
-                push_unique(&mut deny_rules, format!("unsandboxed({exe_str} heal on*)"));
                 push_unique(&mut deny_rules, format!("command({exe_str} heal revert)"));
                 push_unique(&mut deny_rules, format!("command({exe_str} heal revert*)"));
                 push_unique(&mut deny_rules, format!("unsandboxed({exe_str} heal revert)"));

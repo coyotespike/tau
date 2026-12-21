@@ -1660,11 +1660,36 @@ async fn notify_peer_board_card_created(
         .as_ref()
         .map(|k| k.mode == KanbanMode::Off)
         .unwrap_or(true);
+    let notify_transitions = state
+        .config
+        .raw
+        .kanban
+        .as_ref()
+        .map(|k| k.notify_transitions)
+        .unwrap_or(false);
     let high_priority = matches!(
         card.priority.trim().to_ascii_lowercase().as_str(),
         "high" | "urgent"
     );
-    if !kanban_is_off && !high_priority {
+    let needs_owner_action = card.labels.iter().any(|l| {
+        matches!(
+            l.trim().to_ascii_lowercase().as_str(),
+            "needs-owner"
+                | "needs_owner"
+                | "needs-approval"
+                | "needs_approval"
+                | "needs-human"
+                | "needs_human"
+        )
+    });
+    // Suppress Telegram spam for internal/background cards (`bug`, `ux`, `signal:*`,
+    // `self_heal:*`, `auto-filed`, `parity:*`) unless they explicitly request owner action.
+    if crate::kanban::is_internal_background_card(card) && !needs_owner_action {
+        return false;
+    }
+    // Only notify for high/urgent user-facing cards, explicit owner-action requests, or
+    // routine cards when Kanban is off and `notify_transitions` is explicitly enabled.
+    if !(high_priority || needs_owner_action || (kanban_is_off && notify_transitions)) {
         return false;
     }
 

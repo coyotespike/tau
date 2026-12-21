@@ -990,6 +990,7 @@ primary_backend = "mock_kb"
         default_profile: None,
         ignore_assignees: Vec::new(),
         notify_on_complete: false,
+        notify_transitions: false,
     };
     let dry_dispatcher =
         KanbanDispatcher::new(dry_cfg, db.clone(), Arc::clone(&runners)).unwrap();
@@ -1020,6 +1021,7 @@ primary_backend = "mock_kb"
         default_profile: None,
         ignore_assignees: Vec::new(),
         notify_on_complete: false,
+        notify_transitions: false,
     };
     let live_dispatcher =
         KanbanDispatcher::new(live_cfg, db.clone(), Arc::clone(&runners)).unwrap();
@@ -1428,6 +1430,7 @@ default_chat_id = 123456789
         default_profile: None,
         ignore_assignees: vec!["external-human".into()],
         notify_on_complete: false,
+        notify_transitions: false,
     };
     let dispatcher =
         KanbanDispatcher::new(live_cfg.clone(), db.clone(), Arc::clone(&runners)).unwrap();
@@ -2085,6 +2088,7 @@ default_chat_id = 123456789
         default_profile: None,
         ignore_assignees: vec![],
         notify_on_complete: true,
+        notify_transitions: false,
     };
 
     let dispatcher = KanbanDispatcher::with_native_store(
