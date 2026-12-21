@@ -3250,10 +3250,7 @@ fn schema_needs_repair(conn: &Connection) -> Result<bool> {
             return Ok(true);
         }
     }
-    if !table_exists(conn, "bug_signals")? || !table_exists(conn, "self_heal_approvals")? {
-        return Ok(true);
-    }
-    Ok(false)
+    Ok(!table_exists(conn, "bug_signals")? || !table_exists(conn, "self_heal_approvals")?)
 }
 
 /// Idempotently add any missing columns/tables on existing databases (including databases that
