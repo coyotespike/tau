@@ -3094,6 +3094,36 @@ impl Db {
         .await
     }
 
+    /// List all currently eligible (enabled, profile-scoped, unexpired, below `max_fires`,
+    /// off cooldown) standing intents for deterministic <1 ms in-memory matching against both
+    /// user prompts and streaming tool-call arguments (zero LLM calls).
+    pub async fn list_eligible_standing_intents(
+        &self,
+        profile_name: String,
+        now: i64,
+    ) -> Result<Vec<StandingIntentRow>> {
+        self.exec(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, profile_name, trigger_terms, action_note, max_fires,
+                        fire_count, cooldown_secs, last_fired_at, created_at,
+                        expires_at, enabled
+                 FROM standing_intents
+                 WHERE enabled = 1
+                   AND (profile_name = ?1 OR profile_name = '*')
+                   AND (expires_at = 0 OR expires_at > ?2)
+                   AND (max_fires = 0 OR fire_count < max_fires)
+                   AND (last_fired_at = 0 OR (?2 - last_fired_at) >= cooldown_secs)
+                 ORDER BY created_at DESC
+                 LIMIT 256",
+            )?;
+            let rows = stmt
+                .query_map(params![profile_name, now], map_standing_intent_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
     /// Record fire timestamp and increment `fire_count` for injected standing intent IDs.
     pub async fn record_standing_intent_fires(&self, ids: Vec<String>, now: i64) -> Result<()> {
         if ids.is_empty() {

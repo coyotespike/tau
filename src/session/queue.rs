@@ -739,6 +739,7 @@ impl ProfileRunner {
                     inject_fresh_job_context: false,
                     already_bridged_job_ids: Vec::new(),
                     watchdog_pivoted: None,
+                    already_injected_intent_ids: None,
                 },
                 PromptInput {
                     text: item.text.clone(),
@@ -1042,21 +1043,35 @@ impl ProfileRunner {
                 .db
                 .delete_all_vendor_sessions_for_chat(scope_key.clone(), chat_id)
                 .await;
+            self.clear_session_intent_state(&scope_key, chat_id).await;
             session_row.turn_count = 0;
         }
 
         // Context bridge: atomically prepend strictly factual user-voice data lines for any
         // newly completed background jobs for this (profile, chat_id), excluding any job IDs
         // currently queued/running in an in-flight synthetic turn so we never double-bridge.
-        // Deterministic 0-LLM FTS5 prospective memory: match standing intents strictly against
-        // incoming human user text (skipped on synthetic/trigger/schedule/peer/self-review turns).
-        let standing_intent_block = crate::memory::match_and_format_standing_intents(
+        // Deterministic 0-LLM prospective memory: match standing intents strictly against
+        // incoming human user text (skipped on synthetic/trigger/schedule/peer/self-review turns),
+        // excluding IDs already injected earlier in this session.
+        let session_seen_intents = self.session_injected_intent_ids(&scope_key, chat_id).await;
+        let standing_intent_match = crate::memory::match_and_format_standing_intents_excluding(
             &self.db,
             &self.profile_name,
             &prompt_input.text,
             now,
+            &session_seen_intents,
         )
         .await;
+        let standing_intent_block = if let Some((block, included_ids)) = standing_intent_match {
+            self.record_session_injected_intents(&scope_key, chat_id, &included_ids)
+                .await;
+            Some(block)
+        } else {
+            None
+        };
+        let queued_live_intents = self.take_next_turn_live_intents(&scope_key, chat_id).await;
+        let queued_live_intent_block =
+            crate::memory::format_live_intent_block(&queued_live_intents).map(|(b, _)| b);
 
         let in_flight_ids: Vec<String> = self
             .in_flight_synthetic_jobs
@@ -1080,6 +1095,9 @@ impl ProfileRunner {
                 let prefix = format_context_bridge_lines(&completed_jobs);
                 prompt_input.text = format!("{prefix}\n{}", prompt_input.text);
             }
+        }
+        if let Some(live_block) = queued_live_intent_block {
+            prompt_input.text = format!("{live_block}\n\n{}", prompt_input.text);
         }
         if let Some(intent_block) = standing_intent_block {
             prompt_input.text = format!("{intent_block}\n\n{}", prompt_input.text);
@@ -1132,6 +1150,7 @@ impl ProfileRunner {
                     inject_fresh_job_context: true,
                     already_bridged_job_ids,
                     watchdog_pivoted: None,
+                    already_injected_intent_ids: None,
                 },
                 prompt_input,
                 &session_row,

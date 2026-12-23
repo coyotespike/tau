@@ -1354,7 +1354,7 @@ impl JobManager {
             .min(MAX_WORKER_NUDGES_CAP);
         let browser_backend =
             crate::browser::default_browser_backend(&runner.config.raw, &req.profile_name);
-        let prepared_prompt = build_worker_prompt_with_browser(
+        let mut prepared_prompt = build_worker_prompt_with_browser(
             &req.prompt,
             &persistence_cfg,
             done_when.as_deref(),
@@ -1364,6 +1364,31 @@ impl JobManager {
                 browser_backend: browser_backend.as_deref(),
             }),
         );
+        // 0-LLM standing-intent recall at worker dispatch: match active standing intents against
+        // the delegated prompt + referenced file paths/URLs/attachments and track injected IDs so
+        // mid-turn live recall in this worker never repeats them.
+        let mut dispatch_intent_haystack = req.prompt.clone();
+        for att in &req.attachments {
+            dispatch_intent_haystack.push(' ');
+            dispatch_intent_haystack.push_str(&att.display().to_string());
+        }
+        let empty_seen = HashSet::new();
+        let dispatch_injected_ids: HashSet<String> = if let Some((intent_block, included_ids)) =
+            crate::memory::match_and_format_standing_intents_excluding(
+                &self.db,
+                &req.profile_name,
+                &dispatch_intent_haystack,
+                created_at,
+                &empty_seen,
+            )
+            .await
+        {
+            prepared_prompt = format!("{intent_block}\n\n{prepared_prompt}");
+            included_ids.into_iter().collect()
+        } else {
+            HashSet::new()
+        };
+        let job_injected_intents = Arc::new(Mutex::new(dispatch_injected_ids));
 
         let mut initial_events = VecDeque::with_capacity(MAX_JOB_PROGRESS_EVENTS);
         initial_events.push_back(JobProgressEvent {
@@ -1660,6 +1685,7 @@ impl JobManager {
                         Some(turn_timeout_cap),
                         Arc::clone(&watchdog_pivoted),
                         allow_failover,
+                        Some(Arc::clone(&job_injected_intents)),
                     )
                     .await;
 

@@ -208,6 +208,7 @@ struct TurnOptions {
     inject_fresh_job_context: bool,
     already_bridged_job_ids: Vec<String>,
     watchdog_pivoted: Option<Arc<AtomicBool>>,
+    already_injected_intent_ids: Option<Arc<Mutex<HashSet<String>>>>,
 }
 
 struct ActiveTurnMeta {
@@ -268,6 +269,8 @@ pub fn should_flush_on_idle_reset(
 
 type LiveSessionMap = HashMap<(String, i64, String), SessionHandle>;
 type ModelMenuMap = HashMap<(String, i64, i64), ModelMenuSnapshot>;
+type SessionInjectedIntentsMap = HashMap<(String, i64), HashSet<String>>;
+type PendingNextTurnIntentsMap = HashMap<(String, i64), Vec<crate::db::StandingIntentRow>>;
 
 pub struct ProfileRunner {
     pub profile_name: String,
@@ -294,6 +297,8 @@ pub struct ProfileRunner {
     degraded_backends: std::sync::RwLock<HashSet<String>>,
     seen_callback_updates: Mutex<HashSet<i64>>,
     in_flight_synthetic_jobs: Arc<Mutex<HashSet<String>>>,
+    session_injected_intents: Arc<Mutex<SessionInjectedIntentsMap>>,
+    pending_next_turn_intents: Arc<Mutex<PendingNextTurnIntentsMap>>,
     turn_seq: AtomicI64,
 }
 
@@ -363,6 +368,8 @@ impl ProfileRunner {
             degraded_backends: std::sync::RwLock::new(HashSet::new()),
             seen_callback_updates: Mutex::new(HashSet::new()),
             in_flight_synthetic_jobs: Arc::new(Mutex::new(HashSet::new())),
+            session_injected_intents: Arc::new(Mutex::new(HashMap::new())),
+            pending_next_turn_intents: Arc::new(Mutex::new(HashMap::new())),
             turn_seq: AtomicI64::new(1),
         });
         jobs.register_runner(profile_name, Arc::downgrade(&runner));
@@ -393,6 +400,74 @@ impl ProfileRunner {
             .read()
             .ok()
             .is_some_and(|g| g.contains(backend_id))
+    }
+
+    pub(super) async fn session_injected_intent_ids(
+        &self,
+        scope_key: &str,
+        chat_id: i64,
+    ) -> HashSet<String> {
+        self.session_injected_intents
+            .lock()
+            .await
+            .get(&(scope_key.to_string(), chat_id))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(super) async fn record_session_injected_intents(
+        &self,
+        scope_key: &str,
+        chat_id: i64,
+        ids: &[String],
+    ) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut guard = self.session_injected_intents.lock().await;
+        let entry = guard.entry((scope_key.to_string(), chat_id)).or_default();
+        for id in ids {
+            entry.insert(id.clone());
+        }
+    }
+
+    pub(super) async fn queue_next_turn_live_intents(
+        &self,
+        scope_key: &str,
+        chat_id: i64,
+        rows: Vec<crate::db::StandingIntentRow>,
+    ) {
+        if rows.is_empty() {
+            return;
+        }
+        let mut guard = self.pending_next_turn_intents.lock().await;
+        let entry = guard.entry((scope_key.to_string(), chat_id)).or_default();
+        for row in rows {
+            if entry.len() >= crate::memory::STANDING_INTENT_MAX_HITS {
+                break;
+            }
+            if !entry.iter().any(|existing| existing.id == row.id) {
+                entry.push(row);
+            }
+        }
+    }
+
+    pub(super) async fn take_next_turn_live_intents(
+        &self,
+        scope_key: &str,
+        chat_id: i64,
+    ) -> Vec<crate::db::StandingIntentRow> {
+        self.pending_next_turn_intents
+            .lock()
+            .await
+            .remove(&(scope_key.to_string(), chat_id))
+            .unwrap_or_default()
+    }
+
+    pub(super) async fn clear_session_intent_state(&self, scope_key: &str, chat_id: i64) {
+        let key = (scope_key.to_string(), chat_id);
+        self.session_injected_intents.lock().await.remove(&key);
+        self.pending_next_turn_intents.lock().await.remove(&key);
     }
 
     /// Effective per-chat queue mode (`Followup` default, or `Steer`).
@@ -762,6 +837,7 @@ impl ProfileRunner {
                     inject_fresh_job_context: false,
                     already_bridged_job_ids: Vec::new(),
                     watchdog_pivoted: None,
+                    already_injected_intent_ids: None,
                 },
                 prompt_input,
                 &session_row,
@@ -851,6 +927,7 @@ impl ProfileRunner {
                 inject_fresh_job_context: false,
                 already_bridged_job_ids: Vec::new(),
                 watchdog_pivoted: None,
+                already_injected_intent_ids: None,
             },
             prompt_input,
             &session_row,
@@ -878,6 +955,7 @@ impl ProfileRunner {
         timeout_secs_override: Option<u64>,
         watchdog_pivoted: Arc<AtomicBool>,
         allow_failover: bool,
+        already_injected_intent_ids: Option<Arc<Mutex<HashSet<String>>>>,
     ) -> Result<BackgroundJobRunResult> {
         let session_row = self.load_or_default_session(chat_id).await?;
         let ws_buf = workspace.to_path_buf();
@@ -913,6 +991,7 @@ impl ProfileRunner {
                 inject_fresh_job_context: false,
                 already_bridged_job_ids: Vec::new(),
                 watchdog_pivoted: Some(watchdog_pivoted),
+                already_injected_intent_ids,
             },
             prompt_input,
             &session_row,
@@ -1304,6 +1383,7 @@ impl ProfileRunner {
                     inject_fresh_job_context: false,
                     already_bridged_job_ids: Vec::new(),
                     watchdog_pivoted: None,
+                    already_injected_intent_ids: None,
                 },
                 PromptInput {
                     text: prompt,

@@ -2091,6 +2091,7 @@ impl ProfileRunner {
                     .lock()
                     .await
                     .retain(|(sk, cid, _), _| !(sk == &scope_key && *cid == chat_id));
+                self.clear_session_intent_state(&scope_key, chat_id).await;
                 let _ = self
                     .db
                     .reset_session_turn_count(scope_key, chat_id)
@@ -2807,6 +2808,8 @@ impl ProfileRunner {
                     .lock()
                     .await
                     .retain(|(sk, cid, _), _| !(sk == &self.profile_name && *cid == chat_id));
+                self.clear_session_intent_state(&self.profile_name, chat_id)
+                    .await;
                 let ws = self
                     .effective_workspace(&session)
                     .map(|p| p.display().to_string())
@@ -2873,6 +2876,7 @@ impl ProfileRunner {
                     inject_fresh_job_context: false,
                     already_bridged_job_ids: Vec::new(),
                     watchdog_pivoted: None,
+                    already_injected_intent_ids: None,
                 },
                 PromptInput {
                     text: prompt,
@@ -2942,6 +2946,8 @@ impl ProfileRunner {
             .lock()
             .await
             .retain(|(sk, cid, _), _| !(sk == &scope_key && *cid == target.chat_id));
+        self.clear_session_intent_state(&scope_key, target.chat_id)
+            .await;
         let _ = self
             .db
             .reset_session_turn_count(scope_key, target.chat_id)

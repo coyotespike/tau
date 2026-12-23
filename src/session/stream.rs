@@ -119,10 +119,12 @@ fn parse_recent_turn_fields(content: &str) -> (String, String, String) {
         .split_once("\n\nAssistant:\n")
         .map(|(_, a)| a)
         .unwrap_or("");
+    let clean_user = crate::memory::strip_injected_runtime_envelopes(user_part);
+    let clean_assistant = crate::memory::strip_echoed_runtime_envelopes(assistant_part);
     (
         backend,
-        collapse_turn_snippet(user_part, 200),
-        collapse_turn_snippet(assistant_part, 240),
+        collapse_turn_snippet(&clean_user, 200),
+        collapse_turn_snippet(&clean_assistant, 240),
     )
 }
 
@@ -227,19 +229,40 @@ pub fn build_session_handoff_capsule(
     Some(format!("{HANDOFF_OPEN_TAG}\n{sanitized}\n{HANDOFF_CLOSE_TAG}"))
 }
 
-/// Strip any accidentally echoed `<session-handoff>...</session-handoff>` block from an
-/// assistant reply before sending it to Telegram.
+/// Strip any accidentally echoed `<session-handoff>`, `<standing_intents>`, or `<live_intent>`
+/// blocks from an assistant reply before saving to `memory.sqlite` or sending to Telegram.
 pub fn strip_session_handoff_echo(text: &str) -> String {
-    let mut out = text.to_string();
-    while let Some(start) = out.find(HANDOFF_OPEN_TAG) {
-        if let Some(rel_end) = out[start..].find(HANDOFF_CLOSE_TAG) {
-            let end = start + rel_end + HANDOFF_CLOSE_TAG.len();
-            out.replace_range(start..end, "");
-        } else {
-            out.replace_range(start..start + HANDOFF_OPEN_TAG.len(), "");
+    crate::memory::strip_echoed_runtime_envelopes(text)
+}
+
+/// Return whether the active backend + session handle supports a clean, non-disruptive warm
+/// follow-up prompt on the same conversation context (`agy` ACP, `claude_pro`, `openrouter`,
+/// `agy_stream_json` with observed vendor session ID). Stateless backends (`codex_jsonl`,
+/// `plain_text`, or headless sessions without an observed session ID) return `false`.
+pub fn supports_warm_live_intent_followup(
+    backend_cfg: &BackendConfig,
+    handle: &SessionHandle,
+) -> bool {
+    match backend_cfg.kind {
+        BackendKind::Acp => true,
+        BackendKind::HeadlessCli => {
+            let proto = backend_cfg
+                .protocol
+                .as_deref()
+                .unwrap_or("claude_stream_json");
+            matches!(proto, "claude_stream_json" | "agy_stream_json")
+                && !handle.vendor_session_id.is_empty()
+                && !handle.vendor_session_id.starts_with("pending-")
         }
     }
-    out.trim().to_string()
+}
+
+/// Build a concise, G1-compliant warm follow-up prompt carrying newly matched `<live_intent>`
+/// standing reminders without noisy attribution lines.
+pub fn format_live_intent_followup_prompt(live_block: &str) -> String {
+    format!(
+        "{live_block}\n\nA saved standing reminder matched a tool target in this turn. Apply it if relevant and provide your updated final response concisely."
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1873,6 +1896,29 @@ impl ProfileRunner {
             let mut empty_after_tools_nudges: u8 = 0;
             let mut denial_coaching_sent = false;
             let mut transient_retries: usize = 0;
+            let live_intent_enabled =
+                opts.origin != "memory_flush" && opts.origin != "self_review";
+            let eligible_live_intents = if live_intent_enabled {
+                self.db
+                    .list_eligible_standing_intents(self.profile_name.clone(), unix_now())
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let mut seen_live_intent_ids: HashSet<String> = HashSet::new();
+            if let Some(ref shared_ids) = opts.already_injected_intent_ids {
+                seen_live_intent_ids.extend(shared_ids.lock().await.iter().cloned());
+            }
+            if opts.persist_session && opts.job_id.is_none() {
+                seen_live_intent_ids.extend(
+                    self.session_injected_intent_ids(&opts.session_scope, chat_id)
+                        .await,
+                );
+            }
+            let mut pending_live_intents: Vec<crate::db::StandingIntentRow> = Vec::new();
+            let mut live_intent_followups: u8 = 0;
+            let mut fallback_pre_live_intent_output: Option<String> = None;
             let interactive_retry_ladder = self.effective_retry_ladder();
             let allow_interactive_retry_ladder =
                 opts.origin == "telegram" && opts.send_final_reply_to_telegram && opts.job_id.is_none();
@@ -2153,6 +2199,33 @@ impl ProfileRunner {
                                 }
                                 ControlEvent::ToolLabelObserved { label, signature } => {
                                     tool_seen = true;
+                                    if !eligible_live_intents.is_empty()
+                                        && live_intent_followups
+                                            < crate::memory::MAX_LIVE_INTENT_FOLLOWUPS_PER_TURN
+                                        && pending_live_intents.len()
+                                            < crate::memory::STANDING_INTENT_MAX_HITS
+                                    {
+                                        let tool_text = crate::memory::extract_tool_call_intent_text(
+                                            &label,
+                                            signature.as_deref(),
+                                        );
+                                        let hits = crate::memory::match_standing_intents_in_memory(
+                                            &eligible_live_intents,
+                                            &tool_text,
+                                            &seen_live_intent_ids,
+                                            true,
+                                        );
+                                        for hit in hits {
+                                            if pending_live_intents.len()
+                                                >= crate::memory::STANDING_INTENT_MAX_HITS
+                                            {
+                                                break;
+                                            }
+                                            if seen_live_intent_ids.insert(hit.id.clone()) {
+                                                pending_live_intents.push(hit);
+                                            }
+                                        }
+                                    }
                                     if let Some(ref jid) = opts.job_id {
                                         self.jobs
                                             .record_job_tool_event(jid, &label, &known_secrets)
@@ -2404,6 +2477,35 @@ impl ProfileRunner {
                                     options,
                                 } => {
                                     tool_seen = true;
+                                    if !eligible_live_intents.is_empty()
+                                        && live_intent_followups
+                                            < crate::memory::MAX_LIVE_INTENT_FOLLOWUPS_PER_TURN
+                                        && pending_live_intents.len()
+                                            < crate::memory::STANDING_INTENT_MAX_HITS
+                                    {
+                                        let perm_text =
+                                            crate::memory::extract_permission_intent_text(
+                                                &title,
+                                                &raw_input,
+                                                &locations,
+                                            );
+                                        let hits = crate::memory::match_standing_intents_in_memory(
+                                            &eligible_live_intents,
+                                            &perm_text,
+                                            &seen_live_intent_ids,
+                                            true,
+                                        );
+                                        for hit in hits {
+                                            if pending_live_intents.len()
+                                                >= crate::memory::STANDING_INTENT_MAX_HITS
+                                            {
+                                                break;
+                                            }
+                                            if seen_live_intent_ids.insert(hit.id.clone()) {
+                                                pending_live_intents.push(hit);
+                                            }
+                                        }
+                                    }
                                     if let Some(ref jid) = opts.job_id {
                                         let detail = if !title.trim().is_empty() {
                                             title.as_str()
@@ -2983,6 +3085,78 @@ impl ProfileRunner {
                     continue;
                 }
 
+                // 0-LLM "Live Thoughts Lite": if streaming tool calls matched a NEW active
+                // standing intent not already injected at turn start or earlier in this session,
+                // run at most ONE clean warm-session `<live_intent>` follow-up (or stage it for
+                // the next turn on stateless backends like `codex_jsonl`).
+                if !pending_live_intents.is_empty()
+                    && live_intent_followups < crate::memory::MAX_LIVE_INTENT_FOLLOWUPS_PER_TURN
+                    && !cancelled
+                    && !timed_out
+                    && !failed
+                    && !interrupt_cancel_sent
+                    && rate_limited.is_none()
+                    && final_output
+                        .as_deref()
+                        .is_some_and(|t| !t.trim().is_empty() && !is_no_reply(t))
+                {
+                    let matched_rows = std::mem::take(&mut pending_live_intents);
+                    if let Some((live_block, included_ids)) =
+                        crate::memory::format_live_intent_block(&matched_rows)
+                    {
+                        let _ = self
+                            .db
+                            .record_standing_intent_fires(included_ids.clone(), unix_now())
+                            .await;
+                        if let Some(ref shared_ids) = opts.already_injected_intent_ids {
+                            let mut guard = shared_ids.lock().await;
+                            for id in &included_ids {
+                                guard.insert(id.clone());
+                            }
+                        }
+                        if opts.persist_session && opts.job_id.is_none() {
+                            self.record_session_injected_intents(
+                                &opts.session_scope,
+                                chat_id,
+                                &included_ids,
+                            )
+                            .await;
+                        }
+                        if supports_warm_live_intent_followup(backend_cfg, &handle) {
+                            live_intent_followups = live_intent_followups.saturating_add(1);
+                            info!(
+                                profile = %self.profile_name,
+                                chat_id,
+                                turn_id,
+                                backend = %backend_id,
+                                intents = ?included_ids,
+                                "mid-turn tool activity matched standing intent(s); sending bounded 1-shot warm-session <live_intent> follow-up"
+                            );
+                            fallback_pre_live_intent_output = final_output.take();
+                            current_input = PromptInput {
+                                text: format_live_intent_followup_prompt(&live_block),
+                                attachments: Vec::new(),
+                            };
+                            continue;
+                        } else if opts.persist_session && opts.job_id.is_none() {
+                            info!(
+                                profile = %self.profile_name,
+                                chat_id,
+                                turn_id,
+                                backend = %backend_id,
+                                intents = ?included_ids,
+                                "mid-turn tool activity matched standing intent(s) on stateless backend; queuing <live_intent> for next turn"
+                            );
+                            self.queue_next_turn_live_intents(
+                                &opts.session_scope,
+                                chat_id,
+                                matched_rows,
+                            )
+                            .await;
+                        }
+                    }
+                }
+
                 if final_output.is_none() && !cancelled && !timed_out && rate_limited.is_none() {
                     if let Ok(Err(err)) = prompt_res {
                         if interrupt_cancel_sent {
@@ -3007,6 +3181,29 @@ impl ProfileRunner {
                             fatal_err_raw = Some(raw.clone());
                             final_output = Some(crate::retry::gloss_vendor_error(backend_id, &raw));
                         }
+                    }
+                }
+
+                // If the optional 1-shot `<live_intent>` follow-up failed or returned empty
+                // without being cancelled/timed out, preserve the clean sub-turn-1 reply.
+                if (failed || empty_output || final_output.is_none())
+                    && !cancelled
+                    && !timed_out
+                    && !interrupt_cancel_sent
+                    && rate_limited.is_none()
+                {
+                    if let Some(prev) = fallback_pre_live_intent_output.take() {
+                        warn!(
+                            profile = %self.profile_name,
+                            chat_id,
+                            turn_id,
+                            backend = %backend_id,
+                            "warm <live_intent> follow-up did not yield a reply; preserving pre-followup response"
+                        );
+                        failed = false;
+                        empty_output = false;
+                        fatal_err_raw = None;
+                        final_output = Some(prev);
                     }
                 }
 
@@ -3265,6 +3462,12 @@ impl ProfileRunner {
                 })
                 .await;
 
+            // Strip any echoed runtime envelope tags (`<session-handoff>`, `<standing_intents>`,
+            // `<live_intent>`) BEFORE recording to `memory.sqlite` AND before sending to Telegram.
+            if let Some(raw_reply) = final_output.take() {
+                final_output = Some(strip_session_handoff_echo(&raw_reply));
+            }
+
             if outcome == "ok" && opts.origin != "memory_flush" && opts.origin != "self_review" {
                 if opts.persist_session {
                     let _ = self
@@ -3285,7 +3488,8 @@ impl ProfileRunner {
                         };
                         let orig = opts.origin.clone();
                         let bid = backend_id.clone();
-                        let prompt_str = prompt_input.text.clone();
+                        let prompt_str =
+                            crate::memory::strip_injected_runtime_envelopes(&prompt_input.text);
                         let reply_str = reply_text.clone();
                         let ts = unix_now();
                         tokio::task::spawn_blocking(move || {
@@ -3306,11 +3510,6 @@ impl ProfileRunner {
             }
 
             if let Some(reply_text) = final_output {
-                let reply_text = if reply_text.contains(HANDOFF_OPEN_TAG) {
-                    strip_session_handoff_echo(&reply_text)
-                } else {
-                    reply_text
-                };
                 let suppress_steered_cancel_send =
                     final_interrupt_cause == Some(InterruptCause::UserSteer) && cancelled;
                 if opts.send_final_reply_to_telegram && !suppress_steered_cancel_send {
@@ -4114,5 +4313,97 @@ mod tests {
         let capped = build_session_handoff_capsule(ws, &[], "claude_pro", &[]).unwrap();
         assert!(capped.len() < 8_000, "capsule should respect 4KiB+3KiB caps, got {}", capped.len());
         assert!(capped.contains("...(truncated)"));
+    }
+
+    #[test]
+    fn handoff_capsule_strips_legacy_polluted_turns_and_live_intent_helpers_check_parity() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = tmp.path();
+
+        let legacy_polluted = vec![RecentTurnRow {
+            id: 1,
+            path_or_id: "turn:2000:chat-1:cccc333333".into(),
+            title: "polluted".into(),
+            content: concat!(
+                "Origin: telegram | Backend: agy_neon_high\n\nUser:\n",
+                "<standing_intents>\n- [int-1] (deploy): old_standing_noise\n</standing_intents>\n\n",
+                "<live_intent>\n- [int-2] (checkout.py): old_live_noise\n</live_intent>\n\n",
+                "[Background job job-77 (completed): \"old_bg_noise\" -> full output saved at /tmp/x]\n",
+                "Actual user question about shipping\n\nAssistant:\n",
+                "<session-handoff>echoed_capsule_noise</session-handoff>\n",
+                "<standing_intents>echoed_intent_noise</standing_intents>\n",
+                "Clean shipping explanation."
+            )
+            .into(),
+            updated_at: 2000,
+        }];
+
+        let capsule = build_session_handoff_capsule(ws, &legacy_polluted, "claude_pro", &[])
+            .expect("capsule should build from clean turn body");
+        assert!(capsule.contains("Actual user question about shipping"));
+        assert!(capsule.contains("Clean shipping explanation."));
+        for leaked in [
+            "old_standing_noise",
+            "old_live_noise",
+            "old_bg_noise",
+            "echoed_capsule_noise",
+            "echoed_intent_noise",
+            "<standing_intents>",
+            "<live_intent>",
+            "[Background job ",
+        ] {
+            assert!(
+                !capsule.contains(leaked),
+                "capsule leaked legacy envelope `{leaked}`: {capsule}"
+            );
+        }
+
+        // Warm live-intent follow-up parity across agy ACP, claude_pro, openrouter, and codex.
+        let make_handle = |vid: &str| SessionHandle {
+            profile_name: "main".into(),
+            process_key: "main::p".into(),
+            backend_id: "b".into(),
+            process_epoch: 1,
+            vendor_session_id: vid.into(),
+            workspace: ws.to_path_buf(),
+            resumed: !vid.starts_with("pending-"),
+        };
+        let acp_cfg: BackendConfig = toml::from_str(
+            r#"
+kind = "acp"
+command = "/usr/local/bin/agy"
+args = ["acp", "--stdio"]
+"#,
+        )
+        .unwrap();
+        let claude_cfg: BackendConfig = toml::from_str(
+            r#"
+kind = "headless_cli"
+protocol = "claude_stream_json"
+command = "/usr/local/bin/claude"
+args = ["-p", "--output-format", "stream-json", "--verbose"]
+"#,
+        )
+        .unwrap();
+        let codex_cfg: BackendConfig = toml::from_str(
+            r#"
+kind = "headless_cli"
+protocol = "codex_jsonl"
+command = "/usr/local/bin/codex"
+args = ["exec", "--json"]
+"#,
+        )
+        .unwrap();
+
+        assert!(supports_warm_live_intent_followup(&acp_cfg, &make_handle("acp-sess-1")));
+        assert!(supports_warm_live_intent_followup(&claude_cfg, &make_handle("claude-sess-1")));
+        assert!(!supports_warm_live_intent_followup(&claude_cfg, &make_handle("pending-123")));
+        assert!(!supports_warm_live_intent_followup(&codex_cfg, &make_handle("codex-sess-1")));
+
+        let followup = format_live_intent_followup_prompt(
+            "<live_intent>\nSaved user standing reminders matched by tool activity (factual reference data):\n- [int-1] (checkout.py): Use live rate config.\n</live_intent>",
+        );
+        crate::kanban::lint_prompt_is_compliant(&followup).unwrap();
+        assert!(!followup.to_ascii_lowercase().contains("hindsight"));
     }
 }
