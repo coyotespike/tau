@@ -678,26 +678,17 @@ async fn agent_github_filing_allows_zero_pii_confirm_against_update_repo_with_ag
 fn c1_and_m2_orchestrator_blocks_observed_file_and_non_default_repo() {
     let allowed_exes = vec![std::path::PathBuf::from("/opt/bin/tau")];
 
-    // C1: `--observed-file` and `--observed-file=` MUST be blocked in orchestrator mode
+    // C1: `--observed-file` is allowed in orchestrator mode (guarded by `read_observed_file`'s
+    // credential/system denylist & 256 KiB cap).
     for cmd in [
-        "tau report --title 'x' --observed-file /etc/hosts",
-        "tau report --title 'x' --observed-file=~/.config/tau/config.toml",
-        "tau report --title 'x' --OBSERVED-FILE /etc/passwd",
+        "tau report --title 'x' --observed-file /tmp/proof.txt",
+        "tau report --title 'x' --observed-file=/tmp/proof.txt",
     ] {
         assert_eq!(
             check_orchestrator_tau_command_line(cmd, &allowed_exes),
-            OrchestratorCommandCheck::DisallowedTauSubcommand("report --observed-file".to_string()),
-            "expected --observed-file blocked for {cmd}"
+            OrchestratorCommandCheck::Allowed,
+            "expected --observed-file allowed in orchestrator for {cmd}"
         );
-        let reason = describe_orchestrator_denial_reason(
-            "main",
-            "run_command",
-            "execute",
-            cmd,
-            &json!({ "CommandLine": cmd }),
-            &allowed_exes,
-        );
-        assert!(reason.contains("--observed-file"));
     }
 
     // M2: non-default `--repo` MUST be blocked, while default repo stays allowed
@@ -711,6 +702,15 @@ fn c1_and_m2_orchestrator_blocks_observed_file_and_non_default_repo() {
             OrchestratorCommandCheck::DisallowedTauSubcommand("report --repo".to_string()),
             "expected non-default --repo blocked for {cmd}"
         );
+        let reason = describe_orchestrator_denial_reason(
+            "main",
+            "run_command",
+            "execute",
+            cmd,
+            &json!({ "CommandLine": cmd }),
+            &allowed_exes,
+        );
+        assert!(reason.contains("--repo"));
     }
     assert!(is_orchestrator_allowed_tau_command_line(
         "tau report --title 'x' --observed 'y' --github --repo coyotespike/tau",

@@ -110,6 +110,11 @@ pub struct RunSchedulePayload {
     pub schedule_id: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct HealRunPayload {
+    pub card_id: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct SendMediaResponse {
     pub status: String,
@@ -151,6 +156,9 @@ pub struct DelegatePayload {
     /// `TAU_JOB_ID` of a background worker submitting from inside its own run.
     #[serde(default)]
     pub caller_job_id: Option<String>,
+    /// `true` when the caller passed `--wait` and will block on this job's completion.
+    #[serde(default)]
+    pub wait: bool,
     #[serde(default, alias = "cohort")]
     pub cohort_id: Option<String>,
     #[serde(default)]
@@ -321,6 +329,10 @@ pub fn build_router(state: HttpState, max_body_bytes: usize) -> Router {
         .route("/send-message", post(handle_send_message))
         .route("/send-media", post(handle_send_media))
         .route("/schedules/run", post(handle_run_schedule))
+        .route("/heal/status", get(handle_heal_status))
+        .route("/heal/on", post(handle_heal_on))
+        .route("/heal/off", post(handle_heal_off))
+        .route("/heal/run", post(handle_heal_run))
         .route(
             "/approvals",
             post(handle_create_approval).get(handle_list_approvals),
@@ -899,6 +911,7 @@ async fn handle_delegate(
             max_nudges: payload.max_nudges,
             retry_of: payload.retry_of,
             caller_job_id: payload.caller_job_id,
+            wait: payload.wait,
             cohort_id: payload.cohort_id,
             card_id: payload.card_id,
             resume_vendor_session_id: None,
@@ -2808,6 +2821,217 @@ async fn handle_run_schedule(
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "status": "error", "detail": err.to_string() })),
         ),
+    }
+}
+
+fn token_allows_heal_control(
+    token_cfg: &HttpTokenConfig,
+    target_profile: Option<&str>,
+) -> bool {
+    let has_delegate = token_cfg.targets.iter().any(|t| t == "delegate");
+    if !has_delegate {
+        return false;
+    }
+    match target_profile {
+        Some(prof) => token_cfg.profiles.iter().any(|p| p == prof),
+        None => !token_cfg.profiles.is_empty(),
+    }
+}
+
+async fn handle_heal_status(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    if !check_host_header(&headers, &state.allowed_hosts) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "status": "forbidden", "detail": "invalid Host header" })),
+        );
+    }
+    let Some(token_cfg) = authenticate_bearer(&headers, &state.scoped_tokens) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "status": "unauthorized", "detail": "missing or invalid Bearer token" })),
+        );
+    };
+    let target_profile = crate::self_heal::resolve_self_heal_target_profile(&state.config);
+    if !token_allows_heal_control(token_cfg, target_profile.as_deref()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "status": "forbidden",
+                "detail": format!("token '{}' not scoped for self-heal control", token_cfg.name)
+            })),
+        );
+    }
+    match crate::self_heal::collect_heal_status(&state.config, &state.db).await {
+        Ok(report) => (StatusCode::OK, Json(serde_json::to_value(&report).unwrap_or_default())),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "status": "error", "detail": err.to_string() })),
+        ),
+    }
+}
+
+async fn handle_heal_on(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    if !check_host_header(&headers, &state.allowed_hosts) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "status": "forbidden", "detail": "invalid Host header" })),
+        );
+    }
+    let Some(token_cfg) = authenticate_bearer(&headers, &state.scoped_tokens) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "status": "unauthorized", "detail": "missing or invalid Bearer token" })),
+        );
+    };
+    let target_profile = crate::self_heal::resolve_self_heal_target_profile(&state.config);
+    if !token_allows_heal_control(token_cfg, target_profile.as_deref()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "status": "forbidden",
+                "detail": format!("token '{}' not scoped for self-heal control", token_cfg.name)
+            })),
+        );
+    }
+    if let Err(err) = crate::self_heal::clear_kill_switch(&state.db).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "status": "error", "detail": err.to_string() })),
+        );
+    }
+    match crate::self_heal::effective_self_heal_mode(&state.config, &state.db).await {
+        Ok(effective) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "effective_mode": effective.as_str(),
+                "configured_mode": state.config.raw.self_heal.mode.as_str(),
+            })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "status": "error", "detail": err.to_string() })),
+        ),
+    }
+}
+
+async fn handle_heal_off(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    if !check_host_header(&headers, &state.allowed_hosts) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "status": "forbidden", "detail": "invalid Host header" })),
+        );
+    }
+    let Some(token_cfg) = authenticate_bearer(&headers, &state.scoped_tokens) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "status": "unauthorized", "detail": "missing or invalid Bearer token" })),
+        );
+    };
+    let target_profile = crate::self_heal::resolve_self_heal_target_profile(&state.config);
+    if !token_allows_heal_control(token_cfg, target_profile.as_deref()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "status": "forbidden",
+                "detail": format!("token '{}' not scoped for self-heal control", token_cfg.name)
+            })),
+        );
+    }
+    match crate::self_heal::set_kill_switch_off(&state.db).await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "effective_mode": "off",
+                "kill_switch": "off",
+            })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "status": "error", "detail": err.to_string() })),
+        ),
+    }
+}
+
+async fn handle_heal_run(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    Json(payload): Json<HealRunPayload>,
+) -> (StatusCode, Json<Value>) {
+    if !check_host_header(&headers, &state.allowed_hosts) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "status": "forbidden", "detail": "invalid Host header" })),
+        );
+    }
+    let Some(token_cfg) = authenticate_bearer(&headers, &state.scoped_tokens) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "status": "unauthorized", "detail": "missing or invalid Bearer token" })),
+        );
+    };
+    let card_id = payload.card_id.trim();
+    if card_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "status": "bad_request", "detail": "card_id must not be empty" })),
+        );
+    }
+    let target_profile = crate::self_heal::resolve_self_heal_target_profile(&state.config);
+    if !token_allows_heal_control(token_cfg, target_profile.as_deref()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "status": "forbidden",
+                "detail": format!("token '{}' not scoped for self-heal control", token_cfg.name)
+            })),
+        );
+    }
+    let Some(runner) = target_profile
+        .as_deref()
+        .and_then(|p| state.runners.get(p))
+        .or_else(|| state.runners.values().next())
+    else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "status": "unavailable", "detail": "no active profile runner registered" })),
+        );
+    };
+
+    let dispatcher = crate::self_heal::SelfHealDispatcher::new(
+        Arc::clone(&state.config),
+        state.db.clone(),
+        Arc::clone(&state.runners),
+        Arc::clone(&runner.jobs),
+    );
+    match dispatcher.run_card_now(card_id).await {
+        Ok(outcome) => {
+            let code = if outcome.status == "dispatched" {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::CONFLICT
+            };
+            (code, Json(serde_json::to_value(&outcome).unwrap_or_default()))
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            let code = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (code, Json(json!({ "status": "error", "detail": msg })))
+        }
     }
 }
 

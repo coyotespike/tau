@@ -864,10 +864,10 @@ fn bug3_session_note_and_denial_recovery_state_machine_cap_and_antithrash() {
     assert!(cfg_read_reason.contains("~/.config/tau"));
     assert!(cfg_read_reason.contains("forbidden in orchestrator mode"));
 
-    // Budget calibrated to 2 distinct retries (not 3) + 1 plain-text-only nudge.
-    assert_eq!(MAX_ORCHESTRATOR_DENIAL_RECOVERIES, 2);
+    // Budget calibrated to 4 distinct retries + 1 plain-text-only nudge.
+    assert_eq!(MAX_ORCHESTRATOR_DENIAL_RECOVERIES, 4);
 
-    // Case A: 2 distinct denials -> RetryWithTools x2, 3rd distinct -> PlainTextOnlyNudge, then FallbackNotice.
+    // Case A: 4 distinct denials -> RetryWithTools x4, 5th distinct -> PlainTextOnlyNudge, then FallbackNotice.
     let mut seen = HashSet::new();
     let d1 = vec![DeniedToolCall {
         tool_name: "read_file".into(),
@@ -887,6 +887,18 @@ fn bug3_session_note_and_denial_recovery_state_machine_cap_and_antithrash() {
         reason: "ls".into(),
         signature: "run_command|ls /tmp".into(),
     }];
+    let d4 = vec![DeniedToolCall {
+        tool_name: "run_command".into(),
+        title: "git".into(),
+        reason: "git".into(),
+        signature: "run_command|git status".into(),
+    }];
+    let d5 = vec![DeniedToolCall {
+        tool_name: "run_command".into(),
+        title: "curl".into(),
+        reason: "curl".into(),
+        signature: "run_command|curl https://example.com".into(),
+    }];
     assert_eq!(
         decide_denial_recovery_action(true, 0, false, &d1, &mut seen),
         DenialRecoveryAction::RetryWithTools
@@ -897,10 +909,18 @@ fn bug3_session_note_and_denial_recovery_state_machine_cap_and_antithrash() {
     );
     assert_eq!(
         decide_denial_recovery_action(true, 2, false, &d3, &mut seen),
+        DenialRecoveryAction::RetryWithTools
+    );
+    assert_eq!(
+        decide_denial_recovery_action(true, 3, false, &d4, &mut seen),
+        DenialRecoveryAction::RetryWithTools
+    );
+    assert_eq!(
+        decide_denial_recovery_action(true, 4, false, &d5, &mut seen),
         DenialRecoveryAction::PlainTextOnlyNudge
     );
     assert_eq!(
-        decide_denial_recovery_action(true, 2, true, &d3, &mut seen),
+        decide_denial_recovery_action(true, 4, true, &d5, &mut seen),
         DenialRecoveryAction::FallbackNotice
     );
 
@@ -1803,12 +1823,20 @@ default_chat_id = 10001
     .unwrap()
     .expect("orchestrator plan expected");
 
+    // M4: Safe board actions are pre-seeded, while bare `tau board*`, flag-first `--db ... approve`,
+    // and `tau board approve` are NEVER statically allowlisted and remain explicitly denied.
+    assert!(plan.allow_rules.contains(&"command(tau board list)".to_string()));
+    assert!(plan.allow_rules.contains(&"command(tau board create*)".to_string()));
     assert!(
-        !plan
-            .allow_rules
-            .iter()
-            .any(|r| r.contains("tau board") || r.contains("/opt/bin/tau board")),
-        "M4: static allow_rules must NOT allow `tau board*` (would bypass runtime flag-first approve check); got: {:?}",
+        !plan.allow_rules.iter().any(|r| {
+            r == "command(tau board)"
+                || r == "command(tau board*)"
+                || r == "command(/opt/bin/tau board)"
+                || r == "command(/opt/bin/tau board*)"
+                || r.contains("board approve")
+                || r.contains("board import-hermes")
+        }),
+        "M4: static allow_rules must NOT allow bare `tau board*` or `board approve`; got: {:?}",
         plan.allow_rules
     );
     assert!(plan

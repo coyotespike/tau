@@ -1020,9 +1020,10 @@ fn claude_rule_allows_tau_subcommand(plan: &crate::claude_perms::ManagedClaudePl
 }
 
 fn agy_rule_allows_tau_subcommand(plan: &ManagedAgyPlan, sub: &str) -> bool {
-    // `board`, `report`, and (non-trusted) `browser` are intentionally runtime-inspected via
-    // `check_orchestrator_tau_command_line` rather than statically seeded in `settings.json`,
-    // so check that no static deny shadows them and that they are in `ORCHESTRATOR_TAU_SUBCOMMANDS`.
+    // `report` is runtime-inspected via `check_orchestrator_tau_command_line` rather than
+    // statically seeded in `settings.json`, while `board`, `browser`, `heal`, and `update` are
+    // seeded with safe action/flag prefixes; check that no static deny shadows `sub` and that it
+    // is in `ORCHESTRATOR_TAU_SUBCOMMANDS`.
     let denied = plan.deny_rules.iter().any(|d| {
         d == &format!("command(tau {sub})")
             || d == &format!("command(tau {sub}*)")
@@ -1031,12 +1032,13 @@ fn agy_rule_allows_tau_subcommand(plan: &ManagedAgyPlan, sub: &str) -> bool {
     if denied {
         return false;
     }
-    if matches!(sub, "board" | "report" | "browser" | "heal") {
+    if matches!(sub, "board" | "report" | "browser" | "heal" | "update") {
         return ORCHESTRATOR_TAU_SUBCOMMANDS.contains(&sub);
     }
     plan.allow_rules.iter().any(|a| {
         a == &format!("command(tau {sub})")
             || a == &format!("command(tau {sub}*)")
+            || a.starts_with(&format!("command(tau {sub} "))
             || a == "command(tau*)"
     })
 }

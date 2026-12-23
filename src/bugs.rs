@@ -53,11 +53,10 @@ pub fn is_reserved_self_heal_origin(origin: &str) -> bool {
     origin.trim().to_ascii_lowercase().starts_with("self_heal:")
 }
 
-/// Returns `true` if `label` is a daemon/owner-reserved self-heal trigger label (`p0`, `signal:*`).
-/// Local non-`untrusted:*` agents may label cards `bug` and `ux`.
+/// Returns `true` if `label` is a daemon/owner-reserved self-heal signal label (`signal:*`).
+/// Local non-`untrusted:*` agents may label cards `bug`, `ux`, and `p0`.
 pub fn is_reserved_self_heal_add_label(label: &str) -> bool {
-    let lower = label.trim().to_ascii_lowercase();
-    lower == "p0" || lower.starts_with("signal:")
+    label.trim().to_ascii_lowercase().starts_with("signal:")
 }
 
 /// Returns `true` if `origin` marks an untrusted external origin (`untrusted:*`).

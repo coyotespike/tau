@@ -222,16 +222,16 @@ diff --git a/docs/README.md b/docs/README.md
     assert_eq!(low.decision, RiskDecision::AutoMergeEligible);
     assert_eq!(low.tier, "low");
 
-    // 4. Low-risk path exceeding 150 lines -> NeedsOwnerApproval
+    // 4. Low-risk path exceeding 250 lines -> NeedsOwnerApproval
     let mut big_docs = String::from(
-        "diff --git a/docs/large.md b/docs/large.md\n--- a/docs/large.md\n+++ b/docs/large.md\n@@ -1,1 +1,160 @@\n",
+        "diff --git a/docs/large.md b/docs/large.md\n--- a/docs/large.md\n+++ b/docs/large.md\n@@ -1,1 +1,260 @@\n",
     );
-    for i in 0..160 {
+    for i in 0..260 {
         big_docs.push_str(&format!("+line {i}\n"));
     }
     let big = classify_diff(&big_docs);
     assert_eq!(big.decision, RiskDecision::NeedsOwnerApproval);
-    assert!(big.reasons.iter().any(|r| r.contains("150")));
+    assert!(big.reasons.iter().any(|r| r.contains("250")));
 }
 
 #[test]
@@ -677,6 +677,7 @@ fn regression_add_positive_numbers() {
         run_full_tests: true,
         cargo_bin: cargo_bin.clone(),
         os_usernames: vec![],
+        ..DaemonGateOptions::default()
     };
     let report =
         run_daemon_verification_gates(&repo, &wt.worktree_path, &base_sha, &head_sha, &opts)
@@ -721,6 +722,7 @@ fn regression_add_positive_numbers() {
             run_full_tests: false,
             cargo_bin: cargo_bin.clone(),
             os_usernames: vec![],
+            ..DaemonGateOptions::default()
         },
     )
     .unwrap();
@@ -775,6 +777,7 @@ mod tests {{
             run_full_tests: false,
             cargo_bin,
             os_usernames: vec![],
+            ..DaemonGateOptions::default()
         },
     )
     .unwrap();
@@ -862,6 +865,7 @@ mod tests {
             run_full_tests: false,
             cargo_bin: find_cargo_bin(),
             os_usernames: vec![],
+            ..DaemonGateOptions::default()
         },
     )
     .unwrap();
@@ -1078,6 +1082,10 @@ fn convergence_parser_and_orchestrator_heal_permissions_are_strict() {
         OrchestratorCommandCheck::Allowed
     );
     assert_eq!(
+        check_orchestrator_tau_command_line("tau heal run card-123", &allowed_exes),
+        OrchestratorCommandCheck::Allowed
+    );
+    assert_eq!(
         check_orchestrator_tau_command_line("tau heal revert card-123", &allowed_exes),
         OrchestratorCommandCheck::DisallowedTauSubcommand("heal revert".to_string())
     );
@@ -1213,11 +1221,12 @@ async fn h2_forged_agent_cards_are_rejected_and_p0_daily_cap_is_bounded() {
     let db = Db::open(&tmp.path().join("tau.sqlite")).unwrap();
     let board = BoardStore::open(&tmp.path().join("board.sqlite")).unwrap();
 
-    // Agent-created card via CLI (actor="cli", even if labels include bug + p0!)
-    let forged_cli = board
+    // Local trusted agent-created card via CLI (actor="cli", labels include bug + p0):
+    // NOT daemon-authoritative, but qualifies as a trusted local P0 card!
+    let local_cli_p0 = board
         .create(CreateTaskInput {
-            title: "Forged P0 bug".to_string(),
-            notes: "fingerprint: `forged-unique-1`".to_string(),
+            title: "Local agent P0 bug".to_string(),
+            notes: "fingerprint: `local-p0-1`".to_string(),
             status: Some("ready".to_string()),
             priority: Some("urgent".to_string()),
             origin: Some("cli".to_string()),
@@ -1226,9 +1235,25 @@ async fn h2_forged_agent_cards_are_rejected_and_p0_daily_cap_is_bounded() {
             ..Default::default()
         })
         .unwrap();
-    assert!(!is_authoritative_self_heal_card(&forged_cli));
-    assert!(!is_dispatchable_bug_card(&forged_cli));
-    assert!(!is_p0_bug_card(&forged_cli));
+    assert!(!is_authoritative_self_heal_card(&local_cli_p0));
+    assert!(!is_dispatchable_bug_card(&local_cli_p0));
+    assert!(is_p0_bug_card(&local_cli_p0));
+
+    // Untrusted external peer P0 card MUST ALWAYS be rejected!
+    let untrusted_p0 = board
+        .create(CreateTaskInput {
+            title: "Untrusted peer P0 bug".to_string(),
+            notes: "fingerprint: `untrusted-p0-1`".to_string(),
+            status: Some("ready".to_string()),
+            priority: Some("urgent".to_string()),
+            origin: Some("untrusted:peer:ext".to_string()),
+            labels: vec!["bug".to_string(), "p0".to_string()],
+            actor: Some("peer".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!is_authoritative_self_heal_card(&untrusted_p0));
+    assert!(!is_p0_bug_card(&untrusted_p0));
 
     // Even if origin were somehow set to `self_heal:selftest`, non-"self-heal" actor is rejected!
     let forged_origin = board
@@ -1333,11 +1358,11 @@ async fn h2_forged_agent_cards_are_rejected_and_p0_daily_cap_is_bounded() {
         })
     );
 
-    // Reserved origin & label guards: `bug` and `ux` are allowed for local agents, while
-    // `self_heal:*` origins, `p0`, `signal:*`, and stop labels remain locked.
+    // Reserved origin & label guards: `bug`, `ux`, and `p0` are allowed for local agents, while
+    // `self_heal:*` origins, `signal:*`, and stop labels remain locked.
     assert!(is_reserved_self_heal_origin("self_heal:worker_failure"));
     assert!(!is_reserved_self_heal_origin("cli"));
-    assert!(is_reserved_self_heal_add_label("p0"));
+    assert!(!is_reserved_self_heal_add_label("p0"));
     assert!(!is_reserved_self_heal_add_label("bug"));
     assert!(!is_reserved_self_heal_add_label("ux"));
     assert!(is_reserved_self_heal_add_label("signal:selftest"));
@@ -1474,6 +1499,7 @@ async fn self_heal_rough_edges_quiet_hours_readonly_prompt_quota_scope_doc_diff_
             run_full_tests: true,
             cargo_bin: PathBuf::from("/nonexistent/cargo"), // proves compilation was truly skipped!
             os_usernames: vec![],
+            ..DaemonGateOptions::default()
         },
     )
     .unwrap();
@@ -1548,6 +1574,7 @@ mod tests {
             run_full_tests: false,
             cargo_bin: cargo_bin.clone(),
             os_usernames: vec![],
+            ..DaemonGateOptions::default()
         },
     )
     .unwrap();
@@ -1603,6 +1630,7 @@ mod tests {
             run_full_tests: false,
             cargo_bin,
             os_usernames: vec![],
+            ..DaemonGateOptions::default()
         },
     )
     .unwrap();
@@ -1644,6 +1672,7 @@ async fn m4_and_l4_isolated_worktree_merge_conflict_merge_failed_and_kill_switch
             run_full_tests: false,
             cargo_bin: find_cargo_bin(),
             os_usernames: vec![],
+            ..DaemonGateOptions::default()
         },
     )
     .unwrap();
@@ -1745,6 +1774,7 @@ async fn m4_and_l4_isolated_worktree_merge_conflict_merge_failed_and_kill_switch
             run_full_tests: false,
             cargo_bin: find_cargo_bin(),
             os_usernames: vec![],
+            ..DaemonGateOptions::default()
         },
     )
     .unwrap();
@@ -1838,4 +1868,188 @@ async fn l2_and_l3_exact_trailer_revert_guard_and_tightened_risk_classifier() {
         err.to_string().contains("already reverted"),
         "expected already reverted error, got: {err}"
     );
+}
+
+#[tokio::test]
+async fn heal_run_http_route_respects_kill_switch_untrusted_quarantine_and_token_scope() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use tau::config::{HttpTokenConfig, ResolvedConfig, TauConfig};
+    use tau::http::{build_router, HttpState};
+    use tau::session::ProfileRunner;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let state_db = tmp.path().join("state/tau.sqlite");
+    let board_db = tmp.path().join("state/board.sqlite");
+    std::fs::create_dir_all(state_db.parent().unwrap()).unwrap();
+
+    let raw: TauConfig = toml::from_str(&format!(
+        r#"
+[hub]
+name = "heal-http-test"
+state_db = "{}"
+[security]
+allowed_telegram_user_ids = [12345]
+[kanban]
+mode = "live"
+board_db = "{}"
+[self_heal]
+mode = "fix"
+profile = "main"
+[backends.b1]
+kind = "headless_cli"
+command = "/bin/echo"
+args = ["ok"]
+[profiles.main]
+enabled = true
+workspace = "{}"
+primary_backend = "b1"
+"#,
+        state_db.display(),
+        board_db.display(),
+        ws.display()
+    ))
+    .unwrap();
+    let cfg = Arc::new(ResolvedConfig::from_raw(raw).unwrap());
+    let db = Db::open(&cfg.state_db_path).unwrap();
+    let board = BoardStore::open(&board_db).unwrap();
+
+    let untrusted = board
+        .create(CreateTaskInput {
+            title: "External untrusted bug".to_string(),
+            status: Some("ready".to_string()),
+            origin: Some("untrusted:peer:ext".to_string()),
+            labels: vec!["bug".to_string(), "p0".to_string()],
+            actor: Some("peer".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    let local_bug = board
+        .create(CreateTaskInput {
+            title: "Local agent bug".to_string(),
+            status: Some("ready".to_string()),
+            origin: Some("cli".to_string()),
+            labels: vec!["bug".to_string(), "p0".to_string()],
+            actor: Some("cli".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let runner = ProfileRunner::new(
+        "main".to_string(),
+        cfg.raw.profiles["main"].clone(),
+        Arc::clone(&cfg),
+        db.clone(),
+        Arc::new(HashMap::new()),
+        None,
+    );
+    let mut runners = HashMap::new();
+    runners.insert("main".to_string(), runner);
+
+    let delegate_tok = HttpTokenConfig {
+        name: "local-delegate".to_string(),
+        token_env: "TOK_DEL".to_string(),
+        profiles: vec!["main".to_string()],
+        targets: vec!["delegate".to_string()],
+        allow_quiet_hours_override: false,
+        side_effectful: true,
+    };
+    let board_only_tok = HttpTokenConfig {
+        name: "peer-board".to_string(),
+        token_env: "TOK_BOARD".to_string(),
+        profiles: vec!["main".to_string()],
+        targets: vec!["board".to_string()],
+        allow_quiet_hours_override: false,
+        side_effectful: false,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(
+        HttpState {
+            config: Arc::clone(&cfg),
+            db: db.clone(),
+            runners: Arc::new(runners),
+            allowed_hosts: vec![addr.to_string()],
+            scoped_tokens: vec![
+                (delegate_tok, "secret-delegate-tok".to_string()),
+                (board_only_tok, "secret-board-tok".to_string()),
+            ],
+        },
+        65_536,
+    );
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // 1. Board-only token (e.g. untrusted peer token) is FORBIDDEN from calling `/heal/run`!
+    let resp_forbid = client
+        .post(format!("{base}/heal/run"))
+        .header("Authorization", "Bearer secret-board-tok")
+        .json(&serde_json::json!({ "card_id": local_bug.id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_forbid.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 2. Untrusted card is rejected (409 skipped with untrusted reason) even with valid delegate token!
+    let resp_untrusted = client
+        .post(format!("{base}/heal/run"))
+        .header("Authorization", "Bearer secret-delegate-tok")
+        .json(&serde_json::json!({ "card_id": untrusted.id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_untrusted.status(), reqwest::StatusCode::CONFLICT);
+    let body_str = resp_untrusted.text().await.unwrap();
+    assert!(body_str.contains("untrusted"), "got: {body_str}");
+
+    // 3. Kill switch (`POST /heal/off`) blocks `POST /heal/run` on eligible local card!
+    let resp_off = client
+        .post(format!("{base}/heal/off"))
+        .header("Authorization", "Bearer secret-delegate-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_off.status(), reqwest::StatusCode::OK);
+
+    let resp_killed = client
+        .post(format!("{base}/heal/run"))
+        .header("Authorization", "Bearer secret-delegate-tok")
+        .json(&serde_json::json!({ "card_id": local_bug.id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_killed.status(), reqwest::StatusCode::CONFLICT);
+
+    // 4. `GET /heal/status` and `POST /heal/on` work cleanly; `/heal/revert` does NOT exist (404)!
+    let resp_status = client
+        .get(format!("{base}/heal/status"))
+        .header("Authorization", "Bearer secret-delegate-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_status.status(), reqwest::StatusCode::OK);
+
+    let resp_on = client
+        .post(format!("{base}/heal/on"))
+        .header("Authorization", "Bearer secret-delegate-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_on.status(), reqwest::StatusCode::OK);
+
+    let resp_no_revert = client
+        .post(format!("{base}/heal/revert"))
+        .header("Authorization", "Bearer secret-delegate-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_no_revert.status(), reqwest::StatusCode::NOT_FOUND);
+
+    srv.abort();
 }

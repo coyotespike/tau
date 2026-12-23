@@ -972,3 +972,99 @@ async fn busy_workers_waiting_on_browser_sub_jobs_do_not_deadlock() {
         assert_eq!(row.status, "completed");
     }
 }
+
+/// Nested `tau delegate --wait` deadlock prevention: both main worker slots are held by running
+/// parents that each invoke `tau delegate --wait` (sending `caller_job_id` + `wait: true`).
+/// Depth-1 child jobs must run on the reserved `delegate_child_semaphore` and complete while both
+/// parents still occupy the main worker pool, while depth-2 nesting from an active child is refused.
+#[tokio::test]
+async fn busy_workers_waiting_on_nested_delegate_sub_jobs_do_not_deadlock() {
+    let tmp = TempDir::new().unwrap();
+    let tg = MockTelegramHarness::start("worker_prof").await;
+    let (runner, _acp, db, _ws) = build_steer_test_runner(&tmp, Arc::clone(&tg.client), 2);
+
+    let base = DelegateRequest {
+        profile_name: "worker_prof".into(),
+        attachments: Vec::new(),
+        chat_id: 123456789,
+        notify: false,
+        origin: "delegate".into(),
+        ..Default::default()
+    };
+    let mut parents = Vec::new();
+    for i in 0..2 {
+        let ready = tmp.path().join(format!("nested_parent{i}_ready.txt"));
+        let accepted = runner
+            .jobs
+            .submit(DelegateRequest {
+                prompt: format!(
+                    "parent task TRIGGER_DELAY_MS:6000:NP{i}:{}",
+                    ready.display()
+                ),
+                ..base.clone()
+            })
+            .await
+            .unwrap();
+        wait_for_ready_file(&ready, Duration::from_secs(6)).await;
+        parents.push(accepted.job_id);
+    }
+
+    // Spawn a slow depth-1 child to also verify depth-2 recursive `--wait` is refused.
+    let child0_ready = tmp.path().join("nested_child0_ready.txt");
+    let child0 = runner
+        .jobs
+        .submit(DelegateRequest {
+            prompt: format!(
+                "child task TRIGGER_DELAY_MS:1500:NC0:{}",
+                child0_ready.display()
+            ),
+            caller_job_id: Some(parents[0].clone()),
+            wait: true,
+            ..base.clone()
+        })
+        .await
+        .unwrap();
+    wait_for_ready_file(&child0_ready, Duration::from_secs(5)).await;
+
+    // Depth-2 recursive `tau delegate --wait` from active child0 MUST be refused!
+    let grandchild_err = runner
+        .jobs
+        .submit(DelegateRequest {
+            prompt: "grandchild task".into(),
+            caller_job_id: Some(child0.job_id.clone()),
+            wait: true,
+            ..base.clone()
+        })
+        .await
+        .expect_err("depth-2 nested delegate --wait must be refused");
+    assert!(
+        grandchild_err.to_string().contains("max depth 1"),
+        "unexpected error: {grandchild_err}"
+    );
+
+    // Second parent's depth-1 child queues behind child0 on the reserved child slot and completes.
+    let child1 = runner
+        .jobs
+        .submit(DelegateRequest {
+            prompt: "quick child task".into(),
+            caller_job_id: Some(parents[1].clone()),
+            wait: true,
+            ..base.clone()
+        })
+        .await
+        .unwrap();
+
+    for child in [&child0.job_id, &child1.job_id] {
+        let row = wait_for_job_terminal(&db, child, Duration::from_secs(6)).await;
+        assert_eq!(row.status, "completed", "{child}: {row:?}");
+    }
+    // Both parents still hold their slots: neither child deadlocked behind the main worker pool.
+    for parent in &parents {
+        let row = db.get_background_job(parent.clone()).await.unwrap().unwrap();
+        assert_eq!(row.status, "running", "{parent}");
+    }
+    for parent in &parents {
+        let row = wait_for_job_terminal(&db, parent, Duration::from_secs(15)).await;
+        assert_eq!(row.status, "completed");
+    }
+}

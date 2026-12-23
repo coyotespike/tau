@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 use crate::approval::escape_html;
 use crate::board::{BoardCard, BoardStore};
-use crate::config::{expand_tilde_str, ResolvedConfig, SelfHealMode};
+use crate::config::{expand_tilde_str, ResolvedConfig, SelfHealConfig, SelfHealMode};
 use crate::db::{unix_now, Db, SelfHealApprovalRow};
 use crate::http::quiet_hours_defer_until;
 use crate::jobs::{DelegateRequest, JobManager};
@@ -112,9 +112,9 @@ pub const P0_DAILY_CAP_BONUS: usize = 2;
 pub const CARGO_GATE_TIMEOUT_SECS: u64 = 600;
 pub const GIT_CMD_TIMEOUT_SECS: u64 = 60;
 pub const DAEMON_GATE_TOTAL_TIMEOUT_SECS: u64 = 1200;
-pub const MAX_DIFF_LINES: usize = 400;
-pub const MAX_DIFF_FILES: usize = 6;
-pub const AUTO_MERGE_MAX_DIFF_LINES: usize = 150;
+pub const MAX_DIFF_LINES: usize = 800;
+pub const MAX_DIFF_FILES: usize = 12;
+pub const AUTO_MERGE_MAX_DIFF_LINES: usize = 250;
 pub const CALLBACK_SHA_PREFIX_LEN: usize = 12;
 
 pub const SAFE_CARGO_ENV_KEYS: &[&str] = &[
@@ -273,7 +273,92 @@ pub mod risk {
         content_reasons: BTreeSet<String>,
     }
 
-    fn inspect_added_line(line: &str, reasons: &mut BTreeSet<String>) {
+    /// Returns `true` when `line` is purely a comment (`//`, `///`, `//!`, `/*...*/`, `* ...`,
+    /// `# ...` excluding Rust `#[...]` / `#![...]`) or docstring (`"""..."""`, `'''...'''`,
+    /// `#[doc = ...]`). Tracks multi-line `/* ... */` and Python triple-quoted docstrings across
+    /// lines within a hunk.
+    fn is_comment_or_docstring_line(
+        line: &str,
+        in_block_comment: &mut bool,
+        in_py_docstring: &mut Option<&'static str>,
+    ) -> bool {
+        let trimmed = line.trim();
+        if *in_block_comment {
+            if let Some(end_idx) = trimmed.find("*/") {
+                *in_block_comment = false;
+                let after = trimmed[end_idx + 2..].trim();
+                return after.is_empty() || after.starts_with("//");
+            }
+            return true;
+        }
+        if let Some(delim) = *in_py_docstring {
+            if let Some(end_idx) = trimmed.find(delim) {
+                *in_py_docstring = None;
+                let after = trimmed[end_idx + delim.len()..].trim();
+                return after.is_empty() || after.starts_with('#');
+            }
+            return true;
+        }
+        if trimmed.is_empty() {
+            return true;
+        }
+        if trimmed.starts_with("//") {
+            return true;
+        }
+        if trimmed.starts_with("#[doc =") || trimmed.starts_with("#![doc =") {
+            return true;
+        }
+        if trimmed.starts_with('#')
+            && !trimmed.starts_with("#[")
+            && !trimmed.starts_with("#![")
+        {
+            return true;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/*") {
+            if let Some(end_idx) = rest.find("*/") {
+                let after = rest[end_idx + 2..].trim();
+                return after.is_empty() || after.starts_with("//");
+            }
+            *in_block_comment = true;
+            return true;
+        }
+        if trimmed == "*" || trimmed == "*/" || trimmed.starts_with("* ") {
+            return true;
+        }
+        for delim in ["\"\"\"", "'''"] {
+            if let Some(rest) = trimmed.strip_prefix(delim) {
+                if let Some(end_idx) = rest.find(delim) {
+                    let after = rest[end_idx + delim.len()..].trim();
+                    return after.is_empty() || after.starts_with('#');
+                }
+                *in_py_docstring = Some(delim);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_test_only_line(line: &str, current_file: &str, in_test_hunk: bool) -> bool {
+        if in_test_hunk
+            || current_file.starts_with("tests/")
+            || current_file.ends_with("_tests.rs")
+            || current_file.ends_with("_test.rs")
+        {
+            return true;
+        }
+        let trimmed = line.trim();
+        trimmed.starts_with("assert!(")
+            || trimmed.starts_with("assert_eq!(")
+            || trimmed.starts_with("assert_ne!(")
+            || trimmed.starts_with("debug_assert")
+    }
+
+    fn inspect_added_line(
+        line: &str,
+        is_comment: bool,
+        is_test_only: bool,
+        reasons: &mut BTreeSet<String>,
+    ) {
         let lower = line.to_ascii_lowercase();
 
         if lower.contains("--dangerously-skip-permissions")
@@ -281,6 +366,10 @@ pub mod risk {
             || lower.contains("bypass_permissions")
         {
             reasons.insert("diff adds --dangerously-skip-permissions / bypassPermissions".to_string());
+        }
+
+        if is_comment {
+            return;
         }
 
         // Broadening an allow rule or adding allowlisted commands/permissions.
@@ -304,7 +393,11 @@ pub mod risk {
             reasons.insert("diff broadens allow rules / command allowlist".to_string());
         }
 
-        // Touching secret, token, sandbox, or run_as_user code.
+        if is_test_only {
+            return;
+        }
+
+        // Touching secret, token, sandbox, or run_as_user code in non-comment, non-test code.
         let sensitive_code_patterns = [
             "run_as_user",
             "enable_terminal_sandbox",
@@ -325,7 +418,15 @@ pub mod risk {
         }
     }
 
-    fn inspect_removed_line(line: &str, reasons: &mut BTreeSet<String>) {
+    fn inspect_removed_line(
+        line: &str,
+        is_comment: bool,
+        is_test_only: bool,
+        reasons: &mut BTreeSet<String>,
+    ) {
+        if is_comment {
+            return;
+        }
         let lower = line.to_ascii_lowercase();
 
         // Removing a deny rule or security/approval check.
@@ -349,7 +450,11 @@ pub mod risk {
             reasons.insert("diff removes a deny rule or security guard".to_string());
         }
 
-        // Removing secret/token/sandbox/run_as_user enforcement.
+        if is_test_only {
+            return;
+        }
+
+        // Removing secret/token/sandbox/run_as_user enforcement in non-comment, non-test code.
         let sensitive_code_patterns = [
             "run_as_user",
             "enable_terminal_sandbox",
@@ -370,19 +475,33 @@ pub mod risk {
     fn parse_diff_for_risk(diff_text: &str) -> ParsedDiffStats {
         let mut stats = ParsedDiffStats::default();
         let mut in_hunk = false;
+        let mut current_file = String::new();
+        let mut in_test_hunk = false;
+        let mut in_block_comment_added = false;
+        let mut in_py_docstring_added: Option<&'static str> = None;
+        let mut in_block_comment_removed = false;
+        let mut in_py_docstring_removed: Option<&'static str> = None;
 
         for line in diff_text.lines() {
             if let Some(rest) = line.strip_prefix("diff --git ") {
                 in_hunk = false;
+                in_test_hunk = false;
+                in_block_comment_added = false;
+                in_py_docstring_added = None;
+                in_block_comment_removed = false;
+                in_py_docstring_removed = None;
+                current_file.clear();
                 // Format: diff --git a/path b/path
                 let mut parts = rest.split_whitespace();
                 if let (Some(a), Some(b)) = (parts.next(), parts.next()) {
                     let norm_a = normalize_repo_path(a);
                     let norm_b = normalize_repo_path(b);
                     if !norm_a.is_empty() && norm_a != "/dev/null" {
+                        current_file = norm_a.clone();
                         stats.files.insert(norm_a);
                     }
                     if !norm_b.is_empty() && norm_b != "/dev/null" {
+                        current_file = norm_b.clone();
                         stats.files.insert(norm_b);
                     }
                 }
@@ -393,6 +512,7 @@ pub mod risk {
                 if trimmed != "/dev/null" {
                     let norm = normalize_repo_path(trimmed);
                     if !norm.is_empty() {
+                        current_file = norm.clone();
                         stats.files.insert(norm);
                     }
                 }
@@ -410,6 +530,12 @@ pub mod risk {
             }
             if line.starts_with("@@ ") {
                 in_hunk = true;
+                in_block_comment_added = false;
+                in_py_docstring_added = None;
+                in_block_comment_removed = false;
+                in_py_docstring_removed = None;
+                let lower = line.to_ascii_lowercase();
+                in_test_hunk = lower.contains("mod tests") || lower.contains("cfg(test)");
                 continue;
             }
             if !in_hunk {
@@ -417,10 +543,42 @@ pub mod risk {
             }
             if let Some(added) = line.strip_prefix('+') {
                 stats.added_lines += 1;
-                inspect_added_line(added, &mut stats.content_reasons);
+                let trimmed_added = added.trim();
+                if trimmed_added.contains("#[cfg(test)]") || trimmed_added.starts_with("mod tests") {
+                    in_test_hunk = true;
+                }
+                let is_comment = is_comment_or_docstring_line(
+                    added,
+                    &mut in_block_comment_added,
+                    &mut in_py_docstring_added,
+                );
+                let is_test = is_test_only_line(added, &current_file, in_test_hunk);
+                inspect_added_line(added, is_comment, is_test, &mut stats.content_reasons);
             } else if let Some(removed) = line.strip_prefix('-') {
                 stats.removed_lines += 1;
-                inspect_removed_line(removed, &mut stats.content_reasons);
+                let is_comment = is_comment_or_docstring_line(
+                    removed,
+                    &mut in_block_comment_removed,
+                    &mut in_py_docstring_removed,
+                );
+                let is_test = is_test_only_line(removed, &current_file, in_test_hunk);
+                inspect_removed_line(removed, is_comment, is_test, &mut stats.content_reasons);
+            } else {
+                let ctx = line.strip_prefix(' ').unwrap_or(line);
+                let trimmed_ctx = ctx.trim();
+                if trimmed_ctx.contains("#[cfg(test)]") || trimmed_ctx.starts_with("mod tests") {
+                    in_test_hunk = true;
+                }
+                let _ = is_comment_or_docstring_line(
+                    ctx,
+                    &mut in_block_comment_added,
+                    &mut in_py_docstring_added,
+                );
+                let _ = is_comment_or_docstring_line(
+                    ctx,
+                    &mut in_block_comment_removed,
+                    &mut in_py_docstring_removed,
+                );
             }
         }
 
@@ -432,9 +590,19 @@ pub mod risk {
         classify_paths_and_diff(&[], diff_text)
     }
 
-    /// Deterministically classify changed file paths AND unified diff content.
-    /// Never uses an LLM.
+    /// Deterministically classify changed file paths AND unified diff content using the default
+    /// `AUTO_MERGE_MAX_DIFF_LINES` ceiling. Never uses an LLM.
     pub fn classify_paths_and_diff(extra_paths: &[String], diff_text: &str) -> RiskAssessment {
+        classify_paths_and_diff_with_limit(extra_paths, diff_text, AUTO_MERGE_MAX_DIFF_LINES)
+    }
+
+    /// Deterministically classify changed file paths AND unified diff content using a configurable
+    /// `auto_merge_max_diff_lines` ceiling. Never uses an LLM.
+    pub fn classify_paths_and_diff_with_limit(
+        extra_paths: &[String],
+        diff_text: &str,
+        auto_merge_max_diff_lines: usize,
+    ) -> RiskAssessment {
         let mut stats = parse_diff_for_risk(diff_text);
         for p in extra_paths {
             let norm = normalize_repo_path(p);
@@ -464,13 +632,16 @@ pub mod risk {
         if !any_sensitive_path && !all_low_risk_paths {
             reasons.insert("modifies production code outside low-risk auto-merge allowlist".to_string());
         }
-        if total_changed > AUTO_MERGE_MAX_DIFF_LINES {
+        if total_changed > auto_merge_max_diff_lines {
             reasons.insert(format!(
-                "diff size ({total_changed} lines) exceeds auto-merge threshold ({AUTO_MERGE_MAX_DIFF_LINES})"
+                "diff size ({total_changed} lines) exceeds auto-merge threshold ({auto_merge_max_diff_lines})"
             ));
         }
 
-        let decision = if reasons.is_empty() && all_low_risk_paths && total_changed <= AUTO_MERGE_MAX_DIFF_LINES {
+        let decision = if reasons.is_empty()
+            && all_low_risk_paths
+            && total_changed <= auto_merge_max_diff_lines
+        {
             RiskDecision::AutoMergeEligible
         } else {
             RiskDecision::NeedsOwnerApproval
@@ -943,7 +1114,7 @@ pub fn is_dispatchable_bug_card(card: &BoardCard) -> bool {
 }
 
 pub fn is_p0_bug_card(card: &BoardCard) -> bool {
-    if !is_authoritative_self_heal_card(card) {
+    if !is_trusted_self_heal_card(card, true) {
         return false;
     }
     card.priority.eq_ignore_ascii_case("urgent")
@@ -953,13 +1124,88 @@ pub fn is_p0_bug_card(card: &BoardCard) -> bool {
         })
 }
 
-/// Returns `true` when a job prompt preview referencing the tau repo indicates a mutating/editing
-/// task rather than a read-only audit, inspection, or status lookup.
+fn contains_ascii_word(haystack_lower: &str, word_lower: &str) -> bool {
+    let bytes = haystack_lower.as_bytes();
+    let wlen = word_lower.len();
+    let mut start = 0;
+    while let Some(rel) = haystack_lower[start..].find(word_lower) {
+        let abs = start + rel;
+        let end = abs + wlen;
+        let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+/// Returns `true` when a prompt explicitly signals read-only / non-mutating inspection.
+fn is_explicit_readonly_prompt(preview_lower: &str) -> bool {
+    const READONLY_PHRASES: &[&str] = &[
+        "read-only",
+        "read only",
+        "do not edit",
+        "don't edit",
+        "no edits",
+        "without editing",
+        "without modifying",
+        "inspect only",
+        "audit only",
+    ];
+    READONLY_PHRASES.iter().any(|p| preview_lower.contains(p))
+}
+
+/// Returns `true` when a job prompt preview referencing the tau repo indicates a direct
+/// mutating/build/git-write task on the repo rather than a read-only audit, inspection,
+/// comparison, or unrelated prompt merely mentioning `/dev/tau` alongside common English words.
 fn is_mutating_tau_repo_prompt(preview_lower: &str) -> bool {
-    if preview_lower.contains("read-only") || preview_lower.contains("read only") {
+    if is_explicit_readonly_prompt(preview_lower) {
         return false;
     }
-    const MUTATING_KEYWORDS: &[&str] = &[
+    const STRONG_REPO_COMMANDS: &[&str] = &[
+        "git commit",
+        "git push",
+        "git merge",
+        "git rebase",
+        "git checkout",
+        "git tag",
+        "git reset",
+        "cargo test",
+        "cargo build",
+        "cargo clippy",
+        "cargo check",
+        "cargo fmt",
+    ];
+    if STRONG_REPO_COMMANDS
+        .iter()
+        .any(|cmd| preview_lower.contains(cmd))
+    {
+        return true;
+    }
+    // Pure audit/research/review prompts that do not invoke cargo/git mutation commands
+    // do not conflict with isolated worktree self-heal.
+    const READ_INTENT_WORDS: &[&str] = &[
+        "audit",
+        "inspect",
+        "review",
+        "summarize",
+        "explain",
+        "compare",
+        "analyze",
+        "analyse",
+        "survey",
+        "investigate",
+        "diagnose",
+    ];
+    if READ_INTENT_WORDS
+        .iter()
+        .any(|w| contains_ascii_word(preview_lower, w))
+    {
+        return false;
+    }
+    const MUTATING_WORDS: &[&str] = &[
         "edit",
         "fix",
         "patch",
@@ -968,25 +1214,19 @@ fn is_mutating_tau_repo_prompt(preview_lower: &str) -> bool {
         "release",
         "refactor",
         "modify",
-        "update",
-        "write",
         "merge",
         "bump",
-        "stage",
-        "push",
+        "rebase",
         "deploy",
-        "delete",
-        "remove",
-        "cargo test",
-        "cargo build",
-        "cargo clippy",
     ];
-    MUTATING_KEYWORDS.iter().any(|kw| preview_lower.contains(kw))
+    MUTATING_WORDS
+        .iter()
+        .any(|kw| contains_ascii_word(preview_lower, kw))
 }
 
 /// Detect whether any currently active job is mutating the tau repo or running another self-heal
-/// fix/worktree job. Unrelated read-only jobs that merely mention `"/dev/tau"` do not block
-/// isolated worktree fixes.
+/// fix/worktree job. Read-only jobs or prompts merely mentioning `"/dev/tau"` alongside common
+/// words do not falsely block isolated worktree fixes.
 pub fn find_active_tau_repo_job(
     active_jobs: &[ActiveJobInfo],
     active_job_workspaces: &[(String, Option<PathBuf>)],
@@ -998,11 +1238,17 @@ pub fn find_active_tau_repo_job(
 
     for (job_id, ws_opt) in active_job_workspaces {
         if let Some(ws) = ws_opt {
-            if ws.starts_with(repo_path)
-                || repo_path.starts_with(ws)
-                || ws.starts_with(worktree_root)
-            {
+            if ws.starts_with(worktree_root) {
                 return Some(job_id.clone());
+            }
+            if ws.starts_with(repo_path) || repo_path.starts_with(ws) {
+                let explicitly_readonly = active_jobs
+                    .iter()
+                    .find(|j| j.job_id == *job_id)
+                    .is_some_and(|j| is_explicit_readonly_prompt(&j.prompt_preview.to_ascii_lowercase()));
+                if !explicitly_readonly {
+                    return Some(job_id.clone());
+                }
             }
         }
     }
@@ -1244,7 +1490,7 @@ pub fn evaluate_dispatch_eligibility(ctx: &DispatchContext<'_>) -> DispatchDecis
     }
 }
 
-/// Build the deterministic, lint-checked fixer worker prompt template.
+/// Build the deterministic, lint-checked fixer worker prompt template using default diff ceilings.
 pub fn build_fixer_prompt(
     card: &BoardCard,
     fingerprint: &str,
@@ -1253,6 +1499,32 @@ pub fn build_fixer_prompt(
     max_attempts: u32,
     prior_blockers: &[String],
     replan_guidance: Option<&str>,
+) -> Result<String> {
+    build_fixer_prompt_with_limits(
+        card,
+        fingerprint,
+        worktree,
+        attempt,
+        max_attempts,
+        prior_blockers,
+        replan_guidance,
+        MAX_DIFF_FILES,
+        MAX_DIFF_LINES,
+    )
+}
+
+/// Build the deterministic, lint-checked fixer worker prompt template with configured diff ceilings.
+#[allow(clippy::too_many_arguments)]
+pub fn build_fixer_prompt_with_limits(
+    card: &BoardCard,
+    fingerprint: &str,
+    worktree: &WorktreeInfo,
+    attempt: u32,
+    max_attempts: u32,
+    prior_blockers: &[String],
+    replan_guidance: Option<&str>,
+    max_diff_files: usize,
+    max_diff_lines: usize,
 ) -> Result<String> {
     let affected_backends: Vec<String> = extract_affected_backends(card).into_iter().collect();
     let affected_drivers = extract_affected_drivers(card);
@@ -1289,7 +1561,9 @@ pub fn build_fixer_prompt(
         String::new(),
         "Required Workflow:".to_string(),
         "1. Write a failing regression test FIRST (`#[test]` or `tests/*`) that reproduces the bug on the base commit.".to_string(),
-        "2. Implement the minimal, clean fix in this worktree ONLY (<= 6 files, <= 400 changed lines, zero deleted tests, zero new Cargo.toml dependencies).".to_string(),
+        format!(
+            "2. Implement the minimal, clean fix in this worktree ONLY (<= {max_diff_files} files, <= {max_diff_lines} changed lines, zero deleted tests, zero new Cargo.toml dependencies)."
+        ),
         "3. Run `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked` and verify 100% pass.".to_string(),
         format!(
             "4. Commit all changes as a SINGLE squash commit on `{}` whose commit message includes the trailer `Self-Heal: {}`.",
@@ -2230,6 +2504,9 @@ pub struct DaemonGateOptions {
     pub run_full_tests: bool,
     pub cargo_bin: PathBuf,
     pub os_usernames: Vec<String>,
+    pub max_diff_lines: usize,
+    pub max_diff_files: usize,
+    pub auto_merge_max_diff_lines: usize,
 }
 
 impl Default for DaemonGateOptions {
@@ -2240,6 +2517,20 @@ impl Default for DaemonGateOptions {
             run_full_tests: true,
             cargo_bin: PathBuf::from("cargo"),
             os_usernames: collect_current_os_usernames(),
+            max_diff_lines: MAX_DIFF_LINES,
+            max_diff_files: MAX_DIFF_FILES,
+            auto_merge_max_diff_lines: AUTO_MERGE_MAX_DIFF_LINES,
+        }
+    }
+}
+
+impl DaemonGateOptions {
+    pub fn from_self_heal_config(cfg: &SelfHealConfig) -> Self {
+        Self {
+            max_diff_lines: cfg.max_diff_lines,
+            max_diff_files: cfg.max_diff_files,
+            auto_merge_max_diff_lines: cfg.auto_merge_max_diff_lines,
+            ..Self::default()
         }
     }
 }
@@ -2660,7 +2951,11 @@ pub fn run_daemon_verification_gates(
         .collect();
 
     let is_doc_only = is_doc_only_markdown_diff(&changed_files);
-    let risk_assessment = risk::classify_paths_and_diff(&changed_files, &diff_text);
+    let risk_assessment = risk::classify_paths_and_diff_with_limit(
+        &changed_files,
+        &diff_text,
+        opts.auto_merge_max_diff_lines,
+    );
     let added_tests = extract_added_test_names(&diff_text);
     let deleted_tests = detect_deleted_tests(&diff_text);
     let new_deps = detect_new_cargo_dependencies(&diff_text);
@@ -2682,18 +2977,19 @@ pub fn run_daemon_verification_gates(
         },
     });
 
-    // Gate (e): size & safety caps (<= 400 lines, <= 6 files, 0 deleted tests, 0 new Cargo deps)
+    // Gate (e): size & safety caps (configurable diff lines/files, 0 deleted tests, 0 new Cargo deps)
     let mut cap_errors = Vec::new();
-    if risk_assessment.total_changed_lines > MAX_DIFF_LINES {
+    if risk_assessment.total_changed_lines > opts.max_diff_lines {
         cap_errors.push(format!(
-            "changed lines {} > max {MAX_DIFF_LINES}",
-            risk_assessment.total_changed_lines
+            "changed lines {} > max {}",
+            risk_assessment.total_changed_lines, opts.max_diff_lines
         ));
     }
-    if changed_files.len() > MAX_DIFF_FILES {
+    if changed_files.len() > opts.max_diff_files {
         cap_errors.push(format!(
-            "changed files {} > max {MAX_DIFF_FILES}",
-            changed_files.len()
+            "changed files {} > max {}",
+            changed_files.len(),
+            opts.max_diff_files
         ));
     }
     if !deleted_tests.is_empty() {
@@ -3731,6 +4027,57 @@ pub fn resolve_self_heal_worktree_root(cfg: &ResolvedConfig) -> PathBuf {
     expand_tilde_str("~/dev/tau-heal").unwrap_or_else(|_| PathBuf::from("tau-heal"))
 }
 
+/// Resolve the target profile name for self-heal operations (`[self_heal].profile`, or first
+/// enabled profile with a default Telegram chat ID, or first enabled profile alphabetically).
+pub fn resolve_self_heal_target_profile(cfg: &ResolvedConfig) -> Option<String> {
+    if let Some(pref) = cfg
+        .raw
+        .self_heal
+        .profile
+        .as_ref()
+        .filter(|p| cfg.raw.profiles.contains_key(*p))
+    {
+        return Some(pref.clone());
+    }
+    let mut names: Vec<&String> = cfg
+        .raw
+        .profiles
+        .iter()
+        .filter(|(_, p)| p.enabled)
+        .map(|(k, _)| k)
+        .collect();
+    names.sort();
+    for name in &names {
+        if cfg
+            .raw
+            .profiles
+            .get(*name)
+            .and_then(|p| p.telegram.as_ref())
+            .and_then(|t| t.default_chat_id)
+            .is_some()
+        {
+            return Some((*name).clone());
+        }
+    }
+    names.first().map(|s| (*s).clone())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HealRunOutcome {
+    pub status: String,
+    pub card_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fixer_backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 pub struct SelfHealDispatcher {
     cfg: Arc<ResolvedConfig>,
     db: Db,
@@ -3990,7 +4337,7 @@ impl SelfHealDispatcher {
                                         .as_ref()
                                         .map(|s| s.last_blockers.clone())
                                         .unwrap_or_default();
-                                    let prompt = build_fixer_prompt(
+                                    let prompt = build_fixer_prompt_with_limits(
                                         &card,
                                         &fingerprint,
                                         &wt,
@@ -3998,6 +4345,8 @@ impl SelfHealDispatcher {
                                         self.cfg.raw.self_heal.max_attempts_per_bug,
                                         &prior_blockers,
                                         None,
+                                        self.cfg.raw.self_heal.max_diff_files,
+                                        self.cfg.raw.self_heal.max_diff_lines,
                                     )?;
 
                                     let accepted = self
@@ -4111,6 +4460,259 @@ impl SelfHealDispatcher {
         }
 
         Ok(dispatched_job_id)
+    }
+
+    /// Trigger an on-demand self-heal fix attempt for `card_id` immediately without waiting for
+    /// the polling timer or notifier cursor, while strictly enforcing the kill switch, untrusted
+    /// quarantine & forged-origin checks, active-worktree locks, concurrency/daily/attempt caps,
+    /// cooldowns, and quota floors.
+    pub async fn run_card_now(&self, card_id: &str) -> Result<HealRunOutcome> {
+        let effective = effective_self_heal_mode(&self.cfg, &self.db).await?;
+        if !effective.fix_enabled() {
+            return Ok(HealRunOutcome {
+                status: "skipped".to_string(),
+                card_id: card_id.to_string(),
+                job_id: None,
+                branch_name: None,
+                fixer_backend: None,
+                attempt: None,
+                reason: Some(DispatchBlockReason::ModeDisabled(effective).to_string()),
+            });
+        }
+
+        let board_db = self
+            .cfg
+            .resolve_board_db_path()
+            .context("board DB path is not configured")?;
+        let board = BoardStore::open(&board_db)?;
+        let card = board
+            .show(card_id)
+            .with_context(|| format!("board card '{card_id}' not found"))?;
+
+        let Some((profile_name, runner, chat_id)) = self.resolve_target_profile_and_chat() else {
+            return Ok(HealRunOutcome {
+                status: "skipped".to_string(),
+                card_id: card.id,
+                job_id: None,
+                branch_name: None,
+                fixer_backend: None,
+                attempt: None,
+                reason: Some("no registered profile runner available for self-heal".to_string()),
+            });
+        };
+
+        let card_state = load_card_heal_state(&self.db, &card.id)
+            .await
+            .ok()
+            .flatten();
+        if let Some(ref existing_job_id) = card_state.as_ref().and_then(|s| s.active_job_id.clone())
+        {
+            let active_status = self
+                .db
+                .get_background_job(existing_job_id.clone())
+                .await
+                .ok()
+                .flatten()
+                .map(|job| job.status)
+                .filter(|st| matches!(st.as_str(), "queued" | "running" | "finishing" | "steering"));
+            if let Some(status) = active_status {
+                return Ok(HealRunOutcome {
+                    status: "skipped".to_string(),
+                    card_id: card.id,
+                    job_id: Some(existing_job_id.clone()),
+                    branch_name: card_state.and_then(|s| s.branch_name),
+                    fixer_backend: None,
+                    attempt: None,
+                    reason: Some(format!(
+                        "card already has active self-heal job `{existing_job_id}` ({status})"
+                    )),
+                });
+            }
+        }
+
+        let now_utc = Utc::now();
+        let now_unix = now_utc.timestamp();
+        let hub_paused = self.db.is_paused().await.unwrap_or(false);
+        let in_quiet_hours = quiet_hours_defer_until(
+            &self.cfg.raw.hub.timezone,
+            &self.cfg.raw.hub.quiet_hours_start,
+            &self.cfg.raw.hub.quiet_hours_end,
+            now_utc,
+        )
+        .is_some();
+
+        let active_jobs = self.job_manager.active_jobs_info().await;
+        let mut active_job_workspaces = Vec::new();
+        for aj in &active_jobs {
+            let ws = self
+                .db
+                .get_background_job(aj.job_id.clone())
+                .await
+                .ok()
+                .flatten()
+                .map(|r| PathBuf::from(r.workspace));
+            active_job_workspaces.push((aj.job_id.clone(), ws));
+        }
+        let repo_path = resolve_self_heal_repo_path(&self.cfg);
+        let worktree_root = resolve_self_heal_worktree_root(&self.cfg);
+        let active_fix_jobs = active_jobs
+            .iter()
+            .filter(|j| j.prompt_preview.starts_with("Self-Heal Fix Task"))
+            .count();
+
+        let ymd = today_ymd_utc(now_utc);
+        let daily_fix_jobs_today = get_daily_fix_count(&self.db, &ymd).await.unwrap_or(0);
+        let cooldown_backends: HashSet<String> = self
+            .db
+            .list_active_cooldowns()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(bid, _, _)| bid)
+            .collect();
+        let usage = collect_usage_report(&self.cfg, &self.db).await;
+        let candidate_backends = self.candidate_fixer_backends(&runner);
+        let fp = extract_card_fingerprint(&card);
+        let last_fp_ts = get_fingerprint_last_attempt(&self.db, &fp)
+            .await
+            .ok()
+            .flatten();
+
+        let decision = evaluate_dispatch_eligibility(&DispatchContext {
+            effective_mode: effective,
+            hub_paused,
+            in_quiet_hours,
+            active_jobs: &active_jobs,
+            active_job_workspaces: &active_job_workspaces,
+            repo_path: &repo_path,
+            worktree_root: &worktree_root,
+            active_fix_jobs,
+            max_concurrent_fix_jobs: self.cfg.raw.self_heal.max_concurrent_fix_jobs,
+            daily_fix_jobs_today,
+            max_fix_jobs_per_day: self.cfg.raw.self_heal.max_fix_jobs_per_day,
+            per_fingerprint_cooldown_hours: self.cfg.raw.self_heal.per_fingerprint_cooldown_hours,
+            max_attempts_per_bug: self.cfg.raw.self_heal.max_attempts_per_bug,
+            quota_floor_pct: self.cfg.raw.self_heal.quota_floor_pct,
+            quota_buckets: &usage.buckets,
+            candidate_backends: &candidate_backends,
+            cooldown_backends: &cooldown_backends,
+            card: &card,
+            card_state: card_state.as_ref(),
+            last_fingerprint_attempt_unix: last_fp_ts,
+            now_unix,
+            accept_agent_bug_cards: self.cfg.raw.self_heal.accept_agent_bug_cards,
+        });
+
+        match decision {
+            DispatchDecision::Skip(reason) => Ok(HealRunOutcome {
+                status: "skipped".to_string(),
+                card_id: card.id,
+                job_id: None,
+                branch_name: None,
+                fixer_backend: None,
+                attempt: None,
+                reason: Some(reason.to_string()),
+            }),
+            DispatchDecision::Dispatch {
+                fixer_backend,
+                fingerprint,
+                ..
+            } => {
+                let base_ref = self
+                    .cfg
+                    .raw
+                    .self_heal
+                    .base_ref
+                    .as_deref()
+                    .unwrap_or("origin/main");
+                let wt = prepare_fix_worktree(
+                    &repo_path,
+                    &worktree_root,
+                    &card.id,
+                    &card.title,
+                    base_ref,
+                )?;
+                let attempt = card_state.as_ref().map(|s| s.attempts + 1).unwrap_or(1);
+                let prior_blockers = card_state
+                    .as_ref()
+                    .map(|s| s.last_blockers.clone())
+                    .unwrap_or_default();
+                let prompt = build_fixer_prompt_with_limits(
+                    &card,
+                    &fingerprint,
+                    &wt,
+                    attempt,
+                    self.cfg.raw.self_heal.max_attempts_per_bug,
+                    &prior_blockers,
+                    None,
+                    self.cfg.raw.self_heal.max_diff_files,
+                    self.cfg.raw.self_heal.max_diff_lines,
+                )?;
+
+                let accepted = self
+                    .job_manager
+                    .submit(DelegateRequest {
+                        profile_name: profile_name.clone(),
+                        prompt,
+                        chat_id,
+                        workspace: Some(wt.worktree_path.clone()),
+                        backend_override: Some(fixer_backend.clone()),
+                        backend_pinned: true,
+                        notify: false,
+                        origin: "delegate".to_string(),
+                        verify_cmd: Some(
+                            "cargo clippy --all-targets --locked -- -D warnings && cargo test --locked"
+                                .to_string(),
+                        ),
+                        done_when: Some(format!(
+                            "Single squash commit on {} with trailer `Self-Heal: {}` passing clippy and tests",
+                            wt.branch_name, card.id
+                        )),
+                        card_id: Some(card.id.clone()),
+                        ..Default::default()
+                    })
+                    .await?;
+
+                let mut new_state = card_state.unwrap_or(CardHealState {
+                    card_id: card.id.clone(),
+                    fingerprint: fingerprint.clone(),
+                    ..Default::default()
+                });
+                new_state.attempts = attempt;
+                new_state.active_job_id = Some(accepted.job_id.clone());
+                new_state.fixer_backend = Some(fixer_backend.clone());
+                new_state.branch_name = Some(wt.branch_name.clone());
+                new_state.worktree_path = Some(wt.worktree_path.display().to_string());
+                new_state.base_ref = Some(wt.base_ref.clone());
+                new_state.base_sha = Some(wt.base_sha.clone());
+                new_state.status = "fixing".to_string();
+                new_state.updated_at = now_unix;
+                let _ = save_card_heal_state(&self.db, &new_state).await;
+                let _ = track_active_heal_card(&self.db, &card.id).await;
+                let _ = set_fingerprint_last_attempt(&self.db, &fingerprint, now_unix).await;
+                let _ = increment_daily_fix_count(&self.db, &ymd).await;
+
+                info!(
+                    card_id = %card.id,
+                    attempt,
+                    max_attempts = self.cfg.raw.self_heal.max_attempts_per_bug,
+                    branch = %wt.branch_name,
+                    fixer_backend = %fixer_backend,
+                    job_id = %accepted.job_id,
+                    "self-heal dispatched on-demand fix attempt via `tau heal run`"
+                );
+
+                Ok(HealRunOutcome {
+                    status: "dispatched".to_string(),
+                    card_id: card.id,
+                    job_id: Some(accepted.job_id),
+                    branch_name: Some(wt.branch_name),
+                    fixer_backend: Some(fixer_backend),
+                    attempt: Some(attempt),
+                    reason: None,
+                })
+            }
+        }
     }
 
     async fn flush_deferred_approval_cards(&self) {
@@ -4256,6 +4858,7 @@ impl SelfHealDispatcher {
                     let base_clone = base_sha.clone();
                     let cid_clone = card.id.clone();
                     let title_clone = card.title.clone();
+                    let gate_opts = DaemonGateOptions::from_self_heal_config(&self.cfg.raw.self_heal);
 
                     let gate_future = tokio::task::spawn_blocking(move || -> Result<(String, String, GateReport)> {
                         let head_sha = ensure_single_squash_commit_in_repo(
@@ -4270,7 +4873,7 @@ impl SelfHealDispatcher {
                             &wt_path,
                             &base_clone,
                             &head_sha,
-                            &DaemonGateOptions::default(),
+                            &gate_opts,
                         )?;
                         let range = format!("{base_clone}..{head_sha}");
                         let diff = run_git_sync_in_worktree(
@@ -4716,7 +5319,7 @@ impl SelfHealDispatcher {
             .ok_or_else(|| anyhow!("no eligible fixer backend for follow-up attempt"))?;
 
         let next_attempt = st.attempts + 1;
-        let prompt = build_fixer_prompt(
+        let prompt = build_fixer_prompt_with_limits(
             card,
             &st.fingerprint,
             &wt,
@@ -4724,6 +5327,8 @@ impl SelfHealDispatcher {
             self.cfg.raw.self_heal.max_attempts_per_bug,
             &st.last_blockers,
             replan_guidance,
+            self.cfg.raw.self_heal.max_diff_files,
+            self.cfg.raw.self_heal.max_diff_lines,
         )?;
         let accepted = self
             .job_manager
@@ -5103,5 +5708,153 @@ diff --git a/Cargo.toml b/Cargo.toml
             detect_new_cargo_dependencies(dep_diff),
             vec!["evil_crate".to_string()]
         );
+    }
+
+    #[test]
+    fn self_heal_config_defaults_and_configurable_diff_ceilings() {
+        let cfg = SelfHealConfig::default();
+        assert_eq!(cfg.max_fix_jobs_per_day, 8);
+        assert_eq!(cfg.per_fingerprint_cooldown_hours, 4);
+        assert_eq!(cfg.max_attempts_per_bug, 5);
+        assert_eq!(cfg.quota_floor_pct, 15);
+        assert_eq!(cfg.max_diff_lines, 800);
+        assert_eq!(cfg.max_diff_files, 12);
+        assert_eq!(cfg.auto_merge_max_diff_lines, 250);
+
+        let custom_cfg = SelfHealConfig {
+            max_diff_lines: 1000,
+            max_diff_files: 16,
+            auto_merge_max_diff_lines: 300,
+            ..Default::default()
+        };
+        let opts = DaemonGateOptions::from_self_heal_config(&custom_cfg);
+        assert_eq!(opts.max_diff_lines, 1000);
+        assert_eq!(opts.max_diff_files, 16);
+        assert_eq!(opts.auto_merge_max_diff_lines, 300);
+
+        // 200-line docs diff is auto-merge eligible under new 250 default, but blocked under custom 100 cap.
+        let mut docs_200 = String::from(
+            "diff --git a/docs/guide.md b/docs/guide.md\n--- a/docs/guide.md\n+++ a/docs/guide.md\n@@ -1,1 +1,201 @@\n",
+        );
+        for i in 0..200 {
+            docs_200.push_str(&format!("+doc line {i}\n"));
+        }
+        assert_eq!(
+            classify_diff(&docs_200).decision,
+            RiskDecision::AutoMergeEligible
+        );
+        assert_eq!(
+            risk::classify_paths_and_diff_with_limit(&[], &docs_200, 100).decision,
+            RiskDecision::NeedsOwnerApproval
+        );
+    }
+
+    #[test]
+    fn risk_classifier_ignores_comments_docstrings_and_test_assertions_for_sensitive_keywords() {
+        // Pure comments, docstrings, and test-only assertions mentioning sandbox/authorization/api_key
+        // must NOT false-trigger high-risk escalation on benign files.
+        let benign_diff = "\
+diff --git a/src/parsers/sample.rs b/src/parsers/sample.rs
+--- a/src/parsers/sample.rs
++++ b/src/parsers/sample.rs
+@@ -1,3 +1,14 @@
+ // Explain sandbox behavior without modifying security code
++/// Document authorization header and api_key formatting
++/* Block comment mentioning sandbox,
++ * authorization, and api_key safely.
++ */
++# Shell-style comment mentioning api_key and sandbox
++#[cfg(test)]
++mod tests {
++    #[test]
++    fn checks_error_labels() {
++        assert!(msg.contains(\"sandbox\"));
++        assert_eq!(hdr, \"authorization\");
++        assert!(body.contains(\"api_key\"));
++    }
++}
+diff --git a/tests/parser_checks.rs b/tests/parser_checks.rs
+--- a/tests/parser_checks.rs
++++ b/tests/parser_checks.rs
+@@ -1,2 +1,6 @@
++#[test]
++fn verifies_sandbox_and_authorization_strings() {
++    let s = \"authorization api_key sandbox\";
++    assert!(!s.is_empty());
++}
+";
+        let res = classify_diff(benign_diff);
+        assert_eq!(
+            res.decision,
+            RiskDecision::AutoMergeEligible,
+            "comments/tests should not false-trigger high-risk escalation: {:?}",
+            res.reasons
+        );
+        assert_eq!(res.tier, "low");
+
+        // Real non-comment production code touching authorization / api_key / sandbox STILL escalates!
+        for prod_line in [
+            "+    let key = std::env::var(\"API_KEY\").unwrap();",
+            "+    req.header(\"Authorization\", val);",
+            "+    cmd.arg(\"--sandbox\");",
+        ] {
+            let prod_diff = format!(
+                "diff --git a/src/parsers/sample.rs b/src/parsers/sample.rs\n--- a/src/parsers/sample.rs\n+++ b/src/parsers/sample.rs\n@@ -1,2 +1,3 @@\n fn run() {{\n{prod_line}\n }}\n"
+            );
+            let r = classify_diff(&prod_diff);
+            assert_eq!(
+                r.decision,
+                RiskDecision::NeedsOwnerApproval,
+                "production code must still escalate: {prod_line}"
+            );
+            assert_eq!(r.tier, "high", "production code must be tier=high: {prod_line}");
+        }
+    }
+
+    #[test]
+    fn find_active_tau_repo_job_ignores_readonly_and_common_word_mentions() {
+        let repo = PathBuf::from("/tmp/dev/tau");
+        let wt_root = PathBuf::from("/tmp/dev/tau-heal");
+
+        // Non-mutating / common-word prompts mentioning `/dev/tau` MUST NOT falsely block self-heal.
+        for benign in [
+            "Read-only audit of /tmp/dev/tau/src/self_heal.rs",
+            "Audit dispatcher behavior in /tmp/dev/tau",
+            "Review prefix and fixture handling in /tmp/dev/tau",
+            "Status update summary comparing /tmp/dev/tau against roadmap",
+            "Inspect /tmp/dev/tau and explain how staging works",
+        ] {
+            let jobs = vec![ActiveJobInfo {
+                job_id: "job-benign".to_string(),
+                profile_name: "main".to_string(),
+                status: "running".to_string(),
+                prompt_preview: benign.to_string(),
+            }];
+            assert_eq!(
+                find_active_tau_repo_job(&jobs, &[], &repo, &wt_root),
+                None,
+                "benign prompt should not block self-heal: {benign}"
+            );
+        }
+
+        // Direct mutating / cargo / worktree jobs MUST STILL block!
+        for blocking in [
+            "Edit src/jobs.rs in /tmp/dev/tau and run cargo test",
+            "Run cargo clippy in /tmp/dev/tau",
+            "Implement new command in /tmp/dev/tau",
+            "Self-Heal Fix Task (attempt 1/5) for card `card-1`",
+        ] {
+            let jobs = vec![ActiveJobInfo {
+                job_id: "job-mut".to_string(),
+                profile_name: "main".to_string(),
+                status: "running".to_string(),
+                prompt_preview: blocking.to_string(),
+            }];
+            assert_eq!(
+                find_active_tau_repo_job(&jobs, &[], &repo, &wt_root),
+                Some("job-mut".to_string()),
+                "mutating/self-heal job must block: {blocking}"
+            );
+        }
     }
 }

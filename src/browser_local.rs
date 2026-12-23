@@ -139,11 +139,12 @@ pub struct ConfigEditReport {
     pub backend_added: bool,
     pub browser_backend_profile: Option<String>,
     pub browser_backend_updated: bool,
+    pub browser_cdp_url_updated: bool,
 }
 
 impl ConfigEditReport {
     pub fn changed(&self) -> bool {
-        self.backend_added || self.browser_backend_updated
+        self.backend_added || self.browser_backend_updated || self.browser_cdp_url_updated
     }
 }
 
@@ -649,6 +650,7 @@ fn upsert_browser_backend_config(
     backend_toml_block: &str,
     set_default: bool,
     profile: Option<&str>,
+    persist_cdp_url: Option<&str>,
 ) -> Result<(String, ConfigEditReport)> {
     let parsed: toml::Value =
         toml::from_str(original).context("existing config.toml is not valid TOML")?;
@@ -663,6 +665,7 @@ fn upsert_browser_backend_config(
 
     let mut browser_backend_profile: Option<String> = None;
     let mut browser_backend_updated = false;
+    let mut browser_cdp_url_updated = false;
 
     if set_default {
         let target = resolve_target_profile(&parsed, profile)?;
@@ -735,9 +738,65 @@ fn upsert_browser_backend_config(
         }
     }
 
+    // Persist `[browser].cdp_url` for `--local` when `[browser]` is absent or its `cdp_url` is unset/empty.
+    let mut append_browser_table: Option<String> = None;
+    if let Some(cdp_url) = persist_cdp_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let existing_cdp = parsed
+            .get("browser")
+            .and_then(|b| b.get("cdp_url"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if existing_cdp.is_none() {
+            let cdp_line = format!("cdp_url = {}", toml_escape_string(cdp_url));
+            let mut browser_start: Option<usize> = None;
+            let mut browser_end = lines.len();
+            for (idx, line) in lines.iter().enumerate() {
+                if let Some(header) = parse_table_header(line) {
+                    if browser_start.is_some() {
+                        browser_end = idx;
+                        break;
+                    } else if header == "browser" {
+                        browser_start = Some(idx);
+                    }
+                }
+            }
+
+            if let Some(start) = browser_start {
+                let mut existing_cdp_idx: Option<usize> = None;
+                for (idx, line) in lines.iter().enumerate().take(browser_end).skip(start + 1) {
+                    if key_name_on_line(line) == Some("cdp_url") {
+                        existing_cdp_idx = Some(idx);
+                        break;
+                    }
+                }
+                if let Some(idx) = existing_cdp_idx {
+                    let indent: String = lines[idx]
+                        .chars()
+                        .take_while(|c| *c == ' ' || *c == '\t')
+                        .collect();
+                    lines[idx] = format!("{indent}{cdp_line}");
+                } else {
+                    lines.insert(start + 1, cdp_line);
+                }
+            } else {
+                append_browser_table = Some(format!("[browser]\n{cdp_line}\n"));
+            }
+            browser_cdp_url_updated = true;
+        }
+    }
+
     let mut updated = lines.join("\n");
     if had_trailing_newline || !updated.is_empty() {
         updated.push('\n');
+    }
+
+    if let Some(browser_block) = append_browser_table {
+        if !updated.trim().is_empty() && !updated.ends_with("\n\n") {
+            updated.push('\n');
+        }
+        updated.push_str(&browser_block);
     }
 
     let backend_added = if has_backend {
@@ -772,11 +831,25 @@ fn upsert_browser_backend_config(
             );
         }
     }
+    if browser_cdp_url_updated {
+        let expected_cdp = persist_cdp_url.map(str::trim);
+        let actual_cdp = reparsed
+            .get("browser")
+            .and_then(|b| b.get("cdp_url"))
+            .and_then(|v| v.as_str());
+        if actual_cdp != expected_cdp {
+            bail!(
+                "internal error: [browser].cdp_url did not update to '{:?}'",
+                expected_cdp
+            );
+        }
+    }
 
     let report = ConfigEditReport {
         backend_added,
         browser_backend_profile,
         browser_backend_updated,
+        browser_cdp_url_updated,
     };
     if !report.changed() {
         return Ok((original.to_string(), report));
@@ -796,6 +869,7 @@ pub fn upsert_local_browser_config(
         &block,
         params.set_default,
         params.profile.as_deref(),
+        Some(&params.cdp_url),
     )
 }
 
@@ -812,6 +886,7 @@ pub fn upsert_remote_browser_config(
         &block,
         params.set_default,
         params.profile.as_deref(),
+        None,
     )
 }
 
@@ -821,6 +896,7 @@ fn backup_and_write_config_update(
     backend_toml_block: &str,
     set_default: bool,
     profile: Option<&str>,
+    persist_cdp_url: Option<&str>,
 ) -> Result<ConfigUpdateOutcome> {
     let target_path = resolve_target_path(config_path)?;
     let original = fs::read_to_string(&target_path)
@@ -831,6 +907,7 @@ fn backup_and_write_config_update(
         backend_toml_block,
         set_default,
         profile,
+        persist_cdp_url,
     )?;
     if !report.changed() {
         return Ok(ConfigUpdateOutcome {
@@ -922,6 +999,7 @@ pub fn backup_and_update_config(
         &block,
         params.set_default,
         params.profile.as_deref(),
+        Some(&params.cdp_url),
     )
 }
 
@@ -938,6 +1016,7 @@ pub fn backup_and_update_remote_config(
         &block,
         params.set_default,
         params.profile.as_deref(),
+        None,
     )
 }
 
@@ -1256,6 +1335,9 @@ pub async fn run_local_browser_setup(opts: &LocalBrowserSetupOptions) -> Result<
                 "[backends.{LOCAL_BROWSER_BACKEND_NAME}] already present in {} (kept as-is)",
                 config_path.display()
             );
+        }
+        if outcome.report.browser_cdp_url_updated {
+            println!("Set [browser].cdp_url = \"{cdp_url}\" in {}", config_path.display());
         }
         if let Some(ref prof) = outcome.report.browser_backend_profile {
             if outcome.report.browser_backend_updated {
@@ -2116,5 +2198,65 @@ for bad in [
                 .unwrap();
             assert!(status.success(), "python URL scheme rejection test failed");
         }
+    }
+
+    #[test]
+    fn upsert_local_browser_config_persists_browser_cdp_url_when_absent_or_unset() {
+        let tmp = TempDir::new().unwrap();
+        let mut params = sample_params(tmp.path(), false, None);
+        params.cdp_url = "http://127.0.0.1:9444".to_string();
+
+        // Case 1: `[browser]` section completely absent -> appends `[browser]` with `cdp_url`.
+        let cfg_no_browser = r#"
+[hub]
+name = "test"
+state_db = "/tmp/tau.sqlite"
+
+[profiles.default]
+workspace = "/tmp/ws"
+primary_backend = "agy"
+"#;
+        let (updated1, report1) = upsert_local_browser_config(cfg_no_browser, &params).unwrap();
+        assert!(report1.backend_added);
+        assert!(report1.browser_cdp_url_updated);
+        let parsed1: toml::Value = toml::from_str(&updated1).unwrap();
+        assert_eq!(
+            parsed1["browser"]["cdp_url"].as_str(),
+            Some("http://127.0.0.1:9444")
+        );
+
+        // Re-running is idempotent and keeps existing cdp_url unchanged.
+        let mut params_other = params.clone();
+        params_other.cdp_url = "http://127.0.0.1:9555".to_string();
+        let (updated1_again, report1_again) =
+            upsert_local_browser_config(&updated1, &params_other).unwrap();
+        assert!(!report1_again.changed());
+        assert!(!report1_again.browser_cdp_url_updated);
+        assert_eq!(updated1_again, updated1);
+
+        // Case 2: `[browser]` section exists with `sites` only (`cdp_url` unset) -> inserts `cdp_url`.
+        let cfg_sites_only = r#"
+[hub]
+name = "test"
+state_db = "/tmp/tau.sqlite"
+
+[browser]
+sites = ["example.com"]
+
+[profiles.default]
+workspace = "/tmp/ws"
+primary_backend = "agy"
+"#;
+        let (updated2, report2) = upsert_local_browser_config(cfg_sites_only, &params).unwrap();
+        assert!(report2.browser_cdp_url_updated);
+        let parsed2: toml::Value = toml::from_str(&updated2).unwrap();
+        assert_eq!(
+            parsed2["browser"]["cdp_url"].as_str(),
+            Some("http://127.0.0.1:9444")
+        );
+        assert_eq!(
+            parsed2["browser"]["sites"][0].as_str(),
+            Some("example.com")
+        );
     }
 }

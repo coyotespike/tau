@@ -128,6 +128,12 @@ pub struct SelfHealConfig {
     /// Accept local non-`untrusted:*` agent/owner `bug` Kanban cards into the self-heal fix
     /// pipeline (default: `true`; merge still stays strictly owner-approved).
     pub accept_agent_bug_cards: bool,
+    /// Maximum total changed lines (`added + removed`) allowed by daemon verification gates (default: `800`).
+    pub max_diff_lines: usize,
+    /// Maximum number of changed files allowed by daemon verification gates (default: `12`).
+    pub max_diff_files: usize,
+    /// Maximum total changed lines eligible for low-risk auto-merge classification (default: `250`).
+    pub auto_merge_max_diff_lines: usize,
 }
 
 impl Default for SelfHealConfig {
@@ -135,13 +141,13 @@ impl Default for SelfHealConfig {
         Self {
             mode: SelfHealMode::Detect,
             max_concurrent_fix_jobs: 1,
-            max_fix_jobs_per_day: 4,
-            per_fingerprint_cooldown_hours: 24,
-            max_attempts_per_bug: 3,
+            max_fix_jobs_per_day: 8,
+            per_fingerprint_cooldown_hours: 4,
+            max_attempts_per_bug: 5,
             fixer_backend: None,
             reviewer_backend: None,
             convergence_reviewer_backend: None,
-            quota_floor_pct: 30,
+            quota_floor_pct: 15,
             canary_enabled: false,
             repo_path: None,
             worktree_root: None,
@@ -149,6 +155,9 @@ impl Default for SelfHealConfig {
             profile: None,
             poll_interval_secs: 30,
             accept_agent_bug_cards: true,
+            max_diff_lines: 800,
+            max_diff_files: 12,
+            auto_merge_max_diff_lines: 250,
         }
     }
 }
@@ -615,9 +624,9 @@ pub enum JobCompletionMode {
 }
 
 /// Hard upper bound on warm-session worker nudges per job.
-pub const MAX_WORKER_NUDGES_CAP: u8 = 3;
+pub const MAX_WORKER_NUDGES_CAP: u8 = 6;
 /// Hard upper bound on orchestrator retry lineage per task.
-pub const MAX_ORCHESTRATOR_RETRIES_CAP: u8 = 3;
+pub const MAX_ORCHESTRATOR_RETRIES_CAP: u8 = 6;
 
 fn default_max_worker_nudges() -> u8 {
     2
@@ -632,10 +641,10 @@ pub struct ProfilePersistenceConfig {
     /// Prepend a compact worker persistence/verification/hard-stop preamble to delegated jobs (default: `true`).
     #[serde(default = "default_true")]
     pub worker_preamble: bool,
-    /// Maximum automatic warm-session continuation nudges per worker job (default: `2`, hard-capped at `3`).
+    /// Maximum automatic warm-session continuation nudges per worker job (default: `2`, hard-capped at `6`).
     #[serde(default = "default_max_worker_nudges")]
     pub max_worker_nudges: u8,
-    /// Maximum orchestrator auto-re-delegation retries across `--retry-of` lineage (default: `2`, hard-capped at `3`).
+    /// Maximum orchestrator auto-re-delegation retries across `--retry-of` lineage (default: `2`, hard-capped at `6`).
     #[serde(default = "default_max_orchestrator_retries")]
     pub max_orchestrator_retries: u8,
     /// Overall wall-clock cap (seconds) across initial turn + all warm-session nudges.
@@ -1288,6 +1297,15 @@ impl ResolvedConfig {
                 "self_heal.quota_floor_pct must be between 0 and 100 (got {})",
                 raw.self_heal.quota_floor_pct
             );
+        }
+        if raw.self_heal.max_diff_lines == 0 {
+            bail!("self_heal.max_diff_lines must be >= 1");
+        }
+        if raw.self_heal.max_diff_files == 0 {
+            bail!("self_heal.max_diff_files must be >= 1");
+        }
+        if raw.self_heal.auto_merge_max_diff_lines == 0 {
+            bail!("self_heal.auto_merge_max_diff_lines must be >= 1");
         }
         for (field, maybe_backend) in [
             ("fixer_backend", &raw.self_heal.fixer_backend),

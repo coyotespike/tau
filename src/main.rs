@@ -1251,7 +1251,7 @@ struct BoardCreateArgs {
     title: String,
     #[arg(long)]
     id: Option<String>,
-    #[arg(long, default_value = "")]
+    #[arg(long, alias = "body", default_value = "")]
     notes: String,
     #[arg(long, default_value = "")]
     assignee: String,
@@ -1418,6 +1418,16 @@ enum HealAction {
     },
     /// Clear self-heal kill switch and resume configured `[self_heal].mode`
     On {
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Trigger an on-demand self-heal fix attempt for an eligible card immediately (`POST /heal/run`)
+    Run {
+        /// Board card ID to attempt fixing immediately
+        card_id: String,
+        /// Optional scoped HTTP token name
+        #[arg(long)]
+        token_name: Option<String>,
         #[arg(long, default_value_t = false)]
         json: bool,
     },
@@ -3407,6 +3417,63 @@ async fn main() -> Result<()> {
                     }
                     Ok(())
                 }
+                HealAction::Run {
+                    card_id,
+                    token_name,
+                    json: as_json,
+                } => {
+                    let target_profile = tau::self_heal::resolve_self_heal_target_profile(&cfg)
+                        .context("no enabled profile configured for self-heal")?;
+                    let (bind, secret) = resolve_scoped_token(
+                        &cfg,
+                        token_name.as_deref(),
+                        &target_profile,
+                        Some("delegate"),
+                        false,
+                    )?;
+                    let url = format!("http://{bind}/heal/run");
+                    let resp = reqwest::Client::new()
+                        .post(&url)
+                        .header("Authorization", format!("Bearer {secret}"))
+                        .json(&json!({ "card_id": card_id }))
+                        .send()
+                        .await
+                        .with_context(|| format!("failed POST to {url}"))?;
+                    let status = resp.status();
+                    let resp_text = resp.text().await.unwrap_or_default();
+                    if !status.is_success() {
+                        if as_json && !resp_text.trim().is_empty() {
+                            println!("{resp_text}");
+                        }
+                        bail!("heal run failed ({status}): {resp_text}");
+                    }
+                    if as_json {
+                        println!("{resp_text}");
+                    } else {
+                        let parsed: serde_json::Value = serde_json::from_str(&resp_text)
+                            .unwrap_or_else(|_| json!({ "raw": resp_text }));
+                        let st = parsed
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("dispatched");
+                        let job_id = parsed
+                            .get("job_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("-");
+                        let branch = parsed
+                            .get("branch_name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("-");
+                        let backend = parsed
+                            .get("fixer_backend")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("-");
+                        println!(
+                            "Self-heal {st} for {card_id} (job={job_id}, branch={branch}, backend={backend})."
+                        );
+                    }
+                    Ok(())
+                }
                 HealAction::Revert {
                     card_id,
                     repo,
@@ -4125,6 +4192,7 @@ async fn run_delegate(cfg: &ResolvedConfig, call: DelegateCall) -> Result<()> {
         "max_nudges": max_nudges,
         "retry_of": retry_of,
         "caller_job_id": std::env::var(tau::jobs::JOB_ID_ENV).ok().filter(|s| !s.trim().is_empty()),
+        "wait": wait,
         "cohort_id": cohort_id,
         "card_id": card_id,
     });
@@ -7688,6 +7756,53 @@ token_env = "TG_TOKEN"
                 assert!(args.json);
             }
             other => panic!("expected Board::List, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_board_create_accepts_body_alias_and_heal_run_parses() {
+        let created = Cli::try_parse_from([
+            "tau",
+            "board",
+            "create",
+            "--title",
+            "Bug report",
+            "--body",
+            "Detailed repro steps",
+            "--label",
+            "bug",
+            "--label",
+            "p0",
+        ])
+        .expect("parse board create --body");
+        match created.command {
+            Commands::Board {
+                action: BoardAction::Create(args),
+                ..
+            } => {
+                assert_eq!(args.title, "Bug report");
+                assert_eq!(args.notes, "Detailed repro steps");
+                assert_eq!(args.labels, vec!["bug", "p0"]);
+            }
+            other => panic!("expected Board::Create, got {other:?}"),
+        }
+
+        let heal_run = Cli::try_parse_from(["tau", "heal", "run", "card-abc123", "--json"])
+            .expect("parse heal run");
+        match heal_run.command {
+            Commands::Heal {
+                action:
+                    HealAction::Run {
+                        card_id,
+                        token_name,
+                        json,
+                    },
+            } => {
+                assert_eq!(card_id, "card-abc123");
+                assert_eq!(token_name, None);
+                assert!(json);
+            }
+            other => panic!("expected Heal::Run, got {other:?}"),
         }
     }
 }

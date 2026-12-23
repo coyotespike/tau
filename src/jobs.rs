@@ -24,7 +24,7 @@ use crate::board::BoardStore;
 use crate::chat_update::scrub_secrets;
 use crate::config::{
     expand_tilde_str, JobCompletionMode, ProfilePersistenceConfig, ResolvedConfig,
-    MAX_WORKER_NUDGES_CAP,
+    MAX_ORCHESTRATOR_RETRIES_CAP, MAX_WORKER_NUDGES_CAP,
 };
 use crate::db::{unix_now, BackgroundJobRow, Db};
 use crate::peer::{PeerClient, PeerDelegateRequest};
@@ -152,8 +152,11 @@ pub struct DelegateRequest {
     /// Optional parent `job_id` when re-delegating a previous attempt (`--retry-of <job_id>`).
     pub retry_of: Option<String>,
     /// `TAU_JOB_ID` of the background worker that submitted this job from inside its own run
-    /// (worker-spawned `tau browser` escalation); `None` for orchestrator/human submissions.
+    /// (worker-spawned `tau browser` escalation or nested `tau delegate --wait`); `None` for
+    /// orchestrator/human submissions.
     pub caller_job_id: Option<String>,
+    /// `true` when the caller passed `--wait` and will block until this job completes.
+    pub wait: bool,
     /// Optional cohort identifier grouping parallel jobs into a single combined orchestrator wake-up.
     pub cohort_id: Option<String>,
     /// Optional Kanban board card ID linked to this job (receives `--verify` proofs in `task_proofs`).
@@ -185,6 +188,7 @@ impl Default for DelegateRequest {
             max_nudges: None,
             retry_of: None,
             caller_job_id: None,
+            wait: false,
             cohort_id: None,
             card_id: None,
             resume_vendor_session_id: None,
@@ -402,6 +406,9 @@ struct ActiveJobControl {
     interrupt_flag: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
     steer_notify: Arc<Notify>,
+    /// `true` when this job is running on a reserved depth-1 child slot (`browser_child_semaphore`
+    /// or `delegate_child_semaphore`) so grandchildren cannot recursively wait and deadlock.
+    uses_child_slot: bool,
 }
 
 /// Summary of a stale job reconciled on daemon startup.
@@ -442,7 +449,7 @@ pub struct ParsedJobResultFile {
 }
 
 /// Maximum `tau browser` sub-jobs one background worker may spawn for itself.
-pub const MAX_WORKER_BROWSER_ESCALATIONS: usize = 2;
+pub const MAX_WORKER_BROWSER_ESCALATIONS: usize = 5;
 
 /// Guard worker-spawned `tau browser` jobs: depth 1 (a `tau browser` job can never spawn another
 /// `tau browser` job) and at most `MAX_WORKER_BROWSER_ESCALATIONS` per calling worker job.
@@ -450,6 +457,44 @@ pub const MAX_WORKER_BROWSER_ESCALATIONS: usize = 2;
 /// `max_background_workers`). Children cannot spawn further browser jobs (depth 1), so one
 /// reserved slot always drains: with N parents waiting, their children run one after another.
 pub const RESERVED_BROWSER_CHILD_SLOTS: usize = 1;
+
+/// Job slots reserved for nested `tau delegate --wait` sub-jobs of running workers (on top of
+/// `max_background_workers`). Depth-1 guarded so a waiting worker never deadlocks behind itself
+/// when all main worker slots are full, while child workers cannot recursively nest `--wait`.
+pub const RESERVED_DELEGATE_CHILD_SLOTS: usize = 1;
+
+/// Guard nested `tau delegate --wait` calls made by an active background worker (`TAU_JOB_ID`).
+/// Returns:
+/// - `Ok(true)` when an active depth-0 worker called `--wait` and should use `delegate_child_semaphore`.
+/// - `Ok(false)` when not a waiting active-worker child (use normal main `semaphore`).
+/// - `Err(msg)` when a depth-1 child worker (already on a child slot or a `tau browser` job)
+///   attempts to recursively call `tau delegate --wait` (depth > 1).
+pub fn check_nested_delegate_wait_guard(
+    wait: bool,
+    caller: Option<&BackgroundJobRow>,
+    caller_is_child: bool,
+) -> std::result::Result<bool, String> {
+    if !wait {
+        return Ok(false);
+    }
+    let Some(caller) = caller else {
+        return Ok(false);
+    };
+    if !is_non_terminal_job_status(&caller.status) {
+        return Ok(false);
+    }
+    let caller_is_browser = caller
+        .prompt_full
+        .as_deref()
+        .is_some_and(is_browser_job_prompt);
+    if caller_is_child || caller_is_browser {
+        return Err(format!(
+            "recursive nested `tau delegate --wait` refused: {} is already a child worker job (max depth 1); omit `--wait` or handle directly",
+            caller.job_id
+        ));
+    }
+    Ok(true)
+}
 
 pub fn check_browser_escalation_guard(
     is_browser_job: bool,
@@ -1052,6 +1097,10 @@ pub struct JobManager {
     /// [`check_browser_escalation_guard`]). The parent keeps its own slot while it `--wait`s, so
     /// drawing children from the shared pool deadlocks once every slot holds a waiting parent.
     browser_child_semaphore: Arc<Semaphore>,
+    /// Reserved slot(s) for nested `tau delegate --wait` sub-jobs spawned by a *running* worker
+    /// (depth 1, see [`check_nested_delegate_wait_guard`]) so a waiting worker never deadlocks
+    /// behind itself when the main worker slots are full.
+    delegate_child_semaphore: Arc<Semaphore>,
     runners: RwLock<HashMap<String, Weak<ProfileRunner>>>,
     active_jobs: Mutex<HashMap<String, ActiveJobControl>>,
     shutting_down: Arc<AtomicBool>,
@@ -1069,6 +1118,7 @@ impl JobManager {
             db,
             semaphore: Arc::new(Semaphore::new(max_background_workers.max(1))),
             browser_child_semaphore: Arc::new(Semaphore::new(RESERVED_BROWSER_CHILD_SLOTS)),
+            delegate_child_semaphore: Arc::new(Semaphore::new(RESERVED_DELEGATE_CHILD_SLOTS)),
             runners: RwLock::new(HashMap::new()),
             active_jobs: Mutex::new(HashMap::new()),
             shutting_down: Arc::new(AtomicBool::new(false)),
@@ -1273,14 +1323,15 @@ impl JobManager {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
         let mut uses_browser_child_slot = false;
-        if is_browser_job {
-            if let Some(ref caller_id) = caller_job_id {
-                let caller = self
-                    .db
-                    .get_background_job(caller_id.clone())
-                    .await
-                    .ok()
-                    .flatten();
+        let mut uses_delegate_child_slot = false;
+        if let Some(ref caller_id) = caller_job_id {
+            let caller = self
+                .db
+                .get_background_job(caller_id.clone())
+                .await
+                .ok()
+                .flatten();
+            if is_browser_job {
                 let children = self
                     .db
                     .list_background_jobs_by_parent(caller_id.clone())
@@ -1295,14 +1346,27 @@ impl JobManager {
                 uses_browser_child_slot = caller
                     .as_ref()
                     .is_some_and(|c| is_non_terminal_job_status(&c.status));
+            } else if req.wait {
+                let caller_is_child = self
+                    .active_jobs
+                    .lock()
+                    .await
+                    .get(caller_id)
+                    .is_some_and(|c| c.uses_child_slot);
+                uses_delegate_child_slot =
+                    check_nested_delegate_wait_guard(req.wait, caller.as_ref(), caller_is_child)
+                        .map_err(|e| anyhow::anyhow!(e))?;
             }
         }
+        let uses_child_slot = uses_browser_child_slot || uses_delegate_child_slot;
         let slot_pool = if uses_browser_child_slot {
             Arc::clone(&self.browser_child_semaphore)
+        } else if uses_delegate_child_slot {
+            Arc::clone(&self.delegate_child_semaphore)
         } else {
             slot_pool
         };
-        let initial_status = if uses_browser_child_slot {
+        let initial_status = if uses_child_slot {
             if slot_pool.available_permits() > 0 {
                 "running"
             } else {
@@ -1427,6 +1491,7 @@ impl JobManager {
                 interrupt_flag: Arc::clone(&interrupt_flag),
                 cancel_notify: Arc::clone(&cancel_notify),
                 steer_notify: Arc::clone(&steer_notify),
+                uses_child_slot,
             },
         );
 
@@ -2532,6 +2597,7 @@ impl JobManager {
             max_nudges: req.max_nudges,
             retry_of: Some(reconciled.job_id),
             caller_job_id: None,
+            wait: false,
             cohort_id: req.cohort_id,
             card_id: reconciled.card_id,
             resume_vendor_session_id: Some(vs_id),
@@ -2720,6 +2786,7 @@ impl JobManager {
                     interrupt_flag: Arc::clone(&interrupt_flag),
                     cancel_notify: Arc::clone(&cancel_notify),
                     steer_notify,
+                    uses_child_slot: false,
                 },
             );
         }
@@ -3856,6 +3923,7 @@ impl JobManager {
                                     max_nudges: None,
                                     retry_of: Some(rec.row.job_id.clone()),
                                     caller_job_id: None,
+                                    wait: false,
                                     cohort_id: rec.row.cohort_id.clone(),
                                     card_id: rec.row.card_id.clone(),
                                     resume_vendor_session_id: Some(vendor_session_id.clone()),
@@ -3930,6 +3998,7 @@ impl JobManager {
                                     max_nudges: None,
                                     retry_of: Some(rec.row.job_id.clone()),
                                     caller_job_id: None,
+                                    wait: false,
                                     cohort_id: rec.row.cohort_id.clone(),
                                     card_id: rec.row.card_id.clone(),
                                     resume_vendor_session_id: None,
@@ -4664,7 +4733,7 @@ pub fn format_job_completion_injection_with_meta_for_job(
     );
 
     let eff_attempt = attempt.max(1);
-    let eff_max_retries = max_orchestrator_retries.min(MAX_WORKER_NUDGES_CAP);
+    let eff_max_retries = max_orchestrator_retries.min(MAX_ORCHESTRATOR_RETRIES_CAP);
     let max_attempts = eff_max_retries.saturating_add(1);
     let retries_used = eff_attempt.saturating_sub(1);
     let profile_flag = if profile_name.trim().is_empty() {
@@ -4779,7 +4848,7 @@ pub fn format_job_interrupted_injection_with_meta(
         format_job_interrupted_notice(job_id)
     );
     let eff_attempt = attempt.max(1);
-    let eff_max_retries = max_orchestrator_retries.min(MAX_WORKER_NUDGES_CAP);
+    let eff_max_retries = max_orchestrator_retries.min(MAX_ORCHESTRATOR_RETRIES_CAP);
     let max_attempts = eff_max_retries.saturating_add(1);
     let retries_used = eff_attempt.saturating_sub(1);
     let profile_flag = if profile_name.trim().is_empty() {
@@ -6280,6 +6349,71 @@ mod tests {
         assert!(
             out.contains(&dir.path().display().to_string()),
             "TAU_WORKSPACE missing from verify command env: {out}"
+        );
+    }
+
+    #[test]
+    fn nested_delegate_wait_guard_routes_depth_1_to_child_slot_and_rejects_depth_2() {
+        assert_eq!(MAX_WORKER_BROWSER_ESCALATIONS, 5);
+        assert_eq!(MAX_WORKER_NUDGES_CAP, 6);
+        assert_eq!(MAX_ORCHESTRATOR_RETRIES_CAP, 6);
+
+        let running_parent = BackgroundJobRow {
+            job_id: "job-parent".to_string(),
+            profile_name: "main".to_string(),
+            chat_id: 1,
+            thread_id: None,
+            backend_id: "b1".to_string(),
+            workspace: "/tmp".to_string(),
+            prompt_preview: "top-level worker".to_string(),
+            status: "running".to_string(),
+            result_path: None,
+            result_preview: None,
+            delivered_to_chat: false,
+            injected_to_context: false,
+            created_at: 1,
+            started_at: Some(1),
+            finished_at: None,
+            notify: false,
+            parent_job_id: None,
+            attempt: 1,
+            cohort_id: None,
+            remote_peer: None,
+            remote_job_id: None,
+            vendor_session_id: None,
+            tool_calls_count: 0,
+            auto_resume_attempts: 0,
+            resume_deadline: None,
+            last_tool: None,
+            card_id: None,
+            prompt_full: Some("top-level worker".to_string()),
+            model: None,
+        };
+
+        // Fire-and-forget (`wait = false`) does not need child slot.
+        assert_eq!(
+            check_nested_delegate_wait_guard(false, Some(&running_parent), false),
+            Ok(false)
+        );
+        // Active depth-0 worker calling `tau delegate --wait` routes to reserved child slot!
+        assert_eq!(
+            check_nested_delegate_wait_guard(true, Some(&running_parent), false),
+            Ok(true)
+        );
+        // Depth-1 child worker attempting recursive `tau delegate --wait` is refused!
+        assert!(check_nested_delegate_wait_guard(true, Some(&running_parent), true).is_err());
+
+        // Browser worker attempting nested `tau delegate --wait` is also refused!
+        let mut browser_parent = running_parent.clone();
+        browser_parent.prompt_full = Some(format!("{BROWSER_PREAMBLE}\n\nTASK: open page"));
+        assert!(check_nested_delegate_wait_guard(true, Some(&browser_parent), false).is_err());
+
+        // Completed parent does not take a child slot.
+        let mut done_parent = running_parent;
+        done_parent.status = "completed".to_string();
+        assert_eq!(
+            check_nested_delegate_wait_guard(true, Some(&done_parent), false),
+            Ok(false)
         );
     }
 }

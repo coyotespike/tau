@@ -21,10 +21,11 @@ use crate::config::{
 };
 
 /// Fast, non-blocking `tau` subcommands allowlisted in `mode = "orchestrator"` (`consult` is a
-/// single read-only second-opinion turn run by the hub, not a worker).
+/// single read-only second-opinion turn run by the hub, not a worker; `update` is restricted to
+/// read-only `--check`).
 /// Also used as the single source of truth for `TAU_SEED_SUBCOMMANDS` and the generated managed
 /// workspace doc block so the three can never drift apart.
-pub const ORCHESTRATOR_TAU_SUBCOMMANDS: [&str; 25] = [
+pub const ORCHESTRATOR_TAU_SUBCOMMANDS: [&str; 28] = [
     "delegate",
     "job",
     "status",
@@ -50,7 +51,39 @@ pub const ORCHESTRATOR_TAU_SUBCOMMANDS: [&str; 25] = [
     "consult",
     "models",
     "approval",
+    "check-config",
+    "sync-docs",
+    "update",
 ];
+
+/// Safe `tau heal` sub-actions allowed for agents (excludes owner-only `revert`).
+pub const SAFE_ORCHESTRATOR_HEAL_ACTIONS: [&str; 4] = ["status", "off", "on", "run"];
+
+/// Safe `tau board` sub-actions allowed for agents.
+/// Explicitly excludes owner-only `approve` (and admin `import-hermes`) so bare `tau board *`
+/// is never allowlisted and flag-first evasions like `tau board --db x approve` are rejected.
+pub const SAFE_ORCHESTRATOR_BOARD_ACTIONS: [&str; 16] = [
+    "create",
+    "list",
+    "show",
+    "claim",
+    "complete",
+    "comment",
+    "label",
+    "redate",
+    "unblock",
+    "answer",
+    "quarantine",
+    "release",
+    "wake-due",
+    "reap-expired",
+    "stats",
+    "health",
+];
+
+/// Safe `tau browser` task flag prefixes pre-seeded in `agy` `Orchestrator` and `Managed`
+/// `settings.json` allowlists (never matches `tau browser setup` or flag-first `-c ... setup`).
+const SAFE_ORCHESTRATOR_BROWSER_FLAGS: [&str; 3] = ["--profile", "--task", "--url"];
 
 const TAU_SEED_SUBCOMMANDS: &[&str] = &ORCHESTRATOR_TAU_SUBCOMMANDS;
 
@@ -488,28 +521,25 @@ pub fn check_orchestrator_tau_command_line(
         if sub == "browser" && browser_args_is_setup(&argv[2..]) {
             return OrchestratorCommandCheck::DisallowedTauSubcommand("browser setup".to_string());
         }
-        // `tau heal` in orchestrator mode allows `status`, `on`, and `off`;
+        // `tau heal` in orchestrator mode allows `status`, `on`, `off`, and `run`;
         // `heal revert` remains owner-only (local shell).
         if sub == "heal" {
             if let Some(blocked) = heal_disallowed_action(&argv[2..]) {
                 return OrchestratorCommandCheck::DisallowedTauSubcommand(blocked);
             }
         }
-        // In orchestrator mode, `--observed-file` is blocked to prevent out-of-sandbox file reads,
-        // and `--repo` is restricted to `DEFAULT_REPORT_REPO` so agents cannot target arbitrary repos.
-        // Zero-PII-verified `--github --confirm` is allowed (enforced in `report.rs` against
+        // `tau update` in orchestrator mode allows read-only `--check` (and `--help`);
+        // install and `--rollback` remain owner-only/non-orchestrator.
+        if sub == "update" && !update_args_is_check_only(&argv[2..]) {
+            return OrchestratorCommandCheck::DisallowedTauSubcommand("update".to_string());
+        }
+        // In orchestrator mode, `--observed-file` is allowed (enforced by `read_observed_file`
+        // credential/system denylist & 256 KiB cap), while `--repo` stays restricted to
+        // `DEFAULT_REPORT_REPO` so agents cannot target arbitrary repos. Zero-PII-verified
+        // `--github --confirm` is allowed (enforced in `report.rs` against
         // `[report] allow_agent_github_filing` and `hub.update_repo`).
-        if sub == "report" {
-            if report_args_have_flag(&argv[2..], "--observed-file") {
-                return OrchestratorCommandCheck::DisallowedTauSubcommand(
-                    "report --observed-file".to_string(),
-                );
-            }
-            if !report_args_repo_is_default(&argv[2..]) {
-                return OrchestratorCommandCheck::DisallowedTauSubcommand(
-                    "report --repo".to_string(),
-                );
-            }
+        if sub == "report" && !report_args_repo_is_default(&argv[2..]) {
+            return OrchestratorCommandCheck::DisallowedTauSubcommand("report --repo".to_string());
         }
         OrchestratorCommandCheck::Allowed
     } else {
@@ -517,13 +547,44 @@ pub fn check_orchestrator_tau_command_line(
     }
 }
 
-/// Inspect `tau report ...` arguments and return `true` if `flag` (or `flag=...`) is present.
-fn report_args_have_flag(rest: &[String], flag: &str) -> bool {
-    let eq = format!("{flag}=");
-    rest.iter().any(|tok| {
+/// Inspect `tau update ...` arguments: allow ONLY read-only `--check` (plus read-only flags
+/// `--repo`, `--target`, `--config`/`-c`) or `--help`/`-h`. Rejects bare `tau update`,
+/// `--rollback`, `--from-source`, `--from-binary`, `--force`, `--install-path`, etc.
+fn update_args_is_check_only(rest: &[String]) -> bool {
+    if rest.is_empty() {
+        return false;
+    }
+    let mut has_check = false;
+    let mut has_help = false;
+    let mut i = 0;
+    while i < rest.len() {
+        let tok = rest[i].as_str();
         let lower = tok.to_ascii_lowercase();
-        lower == flag || lower.starts_with(&eq)
-    })
+        match lower.as_str() {
+            "--check" => {
+                has_check = true;
+                i += 1;
+            }
+            "--help" | "-h" => {
+                has_help = true;
+                i += 1;
+            }
+            "--repo" | "--target" | "--config" | "-c" => {
+                if i + 1 >= rest.len() {
+                    return false;
+                }
+                i += 2;
+            }
+            _ if lower.starts_with("--repo=")
+                || lower.starts_with("--target=")
+                || lower.starts_with("--config=") =>
+            {
+                i += 1;
+            }
+            _ => return false,
+        }
+    }
+    has_check || has_help
 }
 
 /// Inspect `tau report ...` arguments and return `true` iff every `--repo` / `--repo=` flag
@@ -554,7 +615,7 @@ fn report_args_repo_is_default(rest: &[String]) -> bool {
     true
 }
 
-/// Inspect `tau heal ...` arguments: allow `status`, `on`, and `off` (plus `--help`/`-h`)
+/// Inspect `tau heal ...` arguments: allow `status`, `on`, `off`, and `run` (plus `--help`/`-h`)
 /// in orchestrator mode; return `Some("heal <action>")` for `revert` or any other action.
 fn heal_disallowed_action(rest: &[String]) -> Option<String> {
     let first = rest
@@ -562,7 +623,7 @@ fn heal_disallowed_action(rest: &[String]) -> Option<String> {
         .find(|t| !t.starts_with('-'))
         .map(|s| s.to_ascii_lowercase());
     match first.as_deref() {
-        Some("status") | Some("off") | Some("on") => None,
+        Some("status") | Some("off") | Some("on") | Some("run") => None,
         Some(other) => Some(format!("heal {other}")),
         None => {
             if rest.iter().any(|t| t == "--help" || t == "-h") {
@@ -719,18 +780,13 @@ pub fn describe_orchestrator_denial_reason(
                     if sub == "heal revert" || sub.starts_with("heal ") =>
                 {
                     format!(
-                        "`tau {sub}` is owner-only and disallowed for agents; only `tau heal status`, `tau heal on`, and `tau heal off` are allowlisted in orchestrator mode"
+                        "`tau {sub}` is owner-only and disallowed for agents; only `tau heal status`, `tau heal on`, `tau heal off`, and `tau heal run` are allowlisted in orchestrator mode"
                     )
                 }
                 OrchestratorCommandCheck::DisallowedTauSubcommand(sub)
-                    if sub == "report --confirm" =>
+                    if sub == "update" =>
                 {
-                    "`tau report --confirm` publishes a public GitHub issue and is owner-only; omit `--confirm` to generate a scrubbed preview + pre-filled GitHub URL, or use `--peer <name>` for private fleet reporting".to_string()
-                }
-                OrchestratorCommandCheck::DisallowedTauSubcommand(sub)
-                    if sub == "report --observed-file" =>
-                {
-                    "`--observed-file` is owner/worker-only in orchestrator mode; pass the proof inline with `--observed '...'`".to_string()
+                    "`tau update` install/rollback is owner-only and disallowed in orchestrator mode; only read-only `tau update --check` is allowlisted".to_string()
                 }
                 OrchestratorCommandCheck::DisallowedTauSubcommand(sub)
                     if sub == "report --repo" =>
@@ -1502,79 +1558,103 @@ fn build_plan_from_sources(
         } else {
             TAU_SEED_SUBCOMMANDS
         };
-        for sub in subs {
-            // M4 / P0-2: never statically allow `tau board*` or `tau report*` so flag-first or
-            // dangerous-flag forms (`tau board --db /path approve <id>`, `tau report --github --confirm`)
-            // always hit runtime ACP inspection (`check_orchestrator_tau_command_line`), which
-            // auto-approves safe invocations while blocking owner-only actions. Also skip `browser`
-            // outside `Trusted` so `Orchestrator` and `Managed` keep `tau browser setup` denied.
-            if *sub == "heal" {
-                for action in ["status", "off", "on"] {
-                    if mode == AgyPermissionMode::Orchestrator {
-                        push_unique(&mut allow_rules, format!("command(tau heal {action})"));
-                        push_unique(&mut allow_rules, format!("unsandboxed(tau heal {action})"));
-                    }
-                    push_unique(&mut allow_rules, format!("command(tau heal {action}*)"));
-                    push_unique(&mut allow_rules, format!("unsandboxed(tau heal {action}*)"));
-                }
-                continue;
-            }
-            if *sub == "board"
-                || *sub == "report"
-                || (*sub == "browser" && mode != AgyPermissionMode::Trusted)
-            {
-                continue;
-            }
-            if mode == AgyPermissionMode::Orchestrator {
-                // Seed both POSIX word-prefix (`agy` v1.5+ schema) and glob-prefix forms,
-                // plus `unsandboxed(...)` so `tau` CLI works smoothly when sandbox blocks
-                // `~/.config/tau/config.toml` or localhost HTTP.
-                push_unique(&mut allow_rules, format!("command(tau {sub})"));
-                push_unique(&mut allow_rules, format!("unsandboxed(tau {sub})"));
-            }
-            push_unique(&mut allow_rules, format!("command(tau {sub}*)"));
-            push_unique(&mut allow_rules, format!("unsandboxed(tau {sub}*)"));
-        }
+        let mut seed_bins: Vec<String> = vec!["tau".to_string()];
         if let Some(ref exe) = detected_exe {
             let exe_str = exe.display().to_string();
             if !exe_str.is_empty() && exe_str != "tau" {
-                for sub in subs {
-                    if *sub == "heal" {
-                        for action in ["status", "off", "on"] {
-                            if mode == AgyPermissionMode::Orchestrator {
-                                push_unique(
-                                    &mut allow_rules,
-                                    format!("command({exe_str} heal {action})"),
-                                );
-                                push_unique(
-                                    &mut allow_rules,
-                                    format!("unsandboxed({exe_str} heal {action})"),
-                                );
-                            }
+                seed_bins.push(exe_str);
+            }
+        }
+        for bin in &seed_bins {
+            for sub in subs {
+                if *sub == "heal" {
+                    for action in SAFE_ORCHESTRATOR_HEAL_ACTIONS {
+                        if mode == AgyPermissionMode::Orchestrator {
+                            push_unique(&mut allow_rules, format!("command({bin} heal {action})"));
                             push_unique(
                                 &mut allow_rules,
-                                format!("command({exe_str} heal {action}*)"),
-                            );
-                            push_unique(
-                                &mut allow_rules,
-                                format!("unsandboxed({exe_str} heal {action}*)"),
+                                format!("unsandboxed({bin} heal {action})"),
                             );
                         }
-                        continue;
+                        push_unique(&mut allow_rules, format!("command({bin} heal {action}*)"));
+                        push_unique(
+                            &mut allow_rules,
+                            format!("unsandboxed({bin} heal {action}*)"),
+                        );
                     }
-                    if *sub == "board"
-                        || *sub == "report"
-                        || (*sub == "browser" && mode != AgyPermissionMode::Trusted)
-                    {
-                        continue;
-                    }
-                    if mode == AgyPermissionMode::Orchestrator {
-                        push_unique(&mut allow_rules, format!("command({exe_str} {sub})"));
-                        push_unique(&mut allow_rules, format!("unsandboxed({exe_str} {sub})"));
-                    }
-                    push_unique(&mut allow_rules, format!("command({exe_str} {sub}*)"));
-                    push_unique(&mut allow_rules, format!("unsandboxed({exe_str} {sub}*)"));
+                    continue;
                 }
+                if *sub == "board" {
+                    // Pre-seed safe board actions (never `approve` or `import-hermes`) to avoid
+                    // extra ACP round-trips while keeping `tau board approve` statically denied.
+                    for action in SAFE_ORCHESTRATOR_BOARD_ACTIONS {
+                        if mode == AgyPermissionMode::Orchestrator {
+                            push_unique(
+                                &mut allow_rules,
+                                format!("command({bin} board {action})"),
+                            );
+                            push_unique(
+                                &mut allow_rules,
+                                format!("unsandboxed({bin} board {action})"),
+                            );
+                        }
+                        push_unique(
+                            &mut allow_rules,
+                            format!("command({bin} board {action}*)"),
+                        );
+                        push_unique(
+                            &mut allow_rules,
+                            format!("unsandboxed({bin} board {action}*)"),
+                        );
+                    }
+                    continue;
+                }
+                if *sub == "update" {
+                    // Only seed read-only `tau update --check`; install and `--rollback` stay
+                    // owner-only / non-orchestrator.
+                    if mode == AgyPermissionMode::Orchestrator {
+                        push_unique(&mut allow_rules, format!("command({bin} update --check)"));
+                        push_unique(
+                            &mut allow_rules,
+                            format!("unsandboxed({bin} update --check)"),
+                        );
+                    }
+                    push_unique(&mut allow_rules, format!("command({bin} update --check*)"));
+                    push_unique(
+                        &mut allow_rules,
+                        format!("unsandboxed({bin} update --check*)"),
+                    );
+                    continue;
+                }
+                if *sub == "browser" && mode != AgyPermissionMode::Trusted {
+                    // Pre-seed safe flag-led `tau browser` invocations (`--profile`, `--task`,
+                    // `--url`) so normal browser tasks skip extra ACP round-trips while
+                    // `tau browser setup` and flag-first `-c ... setup` stay denied.
+                    for flag in SAFE_ORCHESTRATOR_BROWSER_FLAGS {
+                        push_unique(
+                            &mut allow_rules,
+                            format!("command({bin} browser {flag}*)"),
+                        );
+                        push_unique(
+                            &mut allow_rules,
+                            format!("unsandboxed({bin} browser {flag}*)"),
+                        );
+                    }
+                    continue;
+                }
+                // Keep `tau report` omitted from static allow rules so `--repo` stays checked at runtime.
+                if *sub == "report" {
+                    continue;
+                }
+                if mode == AgyPermissionMode::Orchestrator {
+                    // Seed both POSIX word-prefix (`agy` v1.5+ schema) and glob-prefix forms,
+                    // plus `unsandboxed(...)` so `tau` CLI works smoothly when sandbox blocks
+                    // `~/.config/tau/config.toml` or localhost HTTP.
+                    push_unique(&mut allow_rules, format!("command({bin} {sub})"));
+                    push_unique(&mut allow_rules, format!("unsandboxed({bin} {sub})"));
+                }
+                push_unique(&mut allow_rules, format!("command({bin} {sub}*)"));
+                push_unique(&mut allow_rules, format!("unsandboxed({bin} {sub}*)"));
             }
         }
     }
@@ -1597,20 +1677,42 @@ fn build_plan_from_sources(
         mode,
         AgyPermissionMode::Orchestrator | AgyPermissionMode::Managed
     ) {
-        push_unique(&mut deny_rules, "command(tau browser setup)".to_string());
-        push_unique(&mut deny_rules, "command(tau browser setup*)".to_string());
-        push_unique(&mut deny_rules, "unsandboxed(tau browser setup)".to_string());
-        push_unique(&mut deny_rules, "unsandboxed(tau browser setup*)".to_string());
+        let mut deny_bins: Vec<String> = vec!["tau".to_string()];
         if let Some(exe) = tau_exe_override
             .map(PathBuf::from)
             .or_else(|| std::env::current_exe().ok())
         {
             let exe_str = exe.display().to_string();
             if !exe_str.is_empty() && exe_str != "tau" {
-                push_unique(&mut deny_rules, format!("command({exe_str} browser setup)"));
-                push_unique(&mut deny_rules, format!("command({exe_str} browser setup*)"));
-                push_unique(&mut deny_rules, format!("unsandboxed({exe_str} browser setup)"));
-                push_unique(&mut deny_rules, format!("unsandboxed({exe_str} browser setup*)"));
+                deny_bins.push(exe_str);
+            }
+        }
+        for bin in &deny_bins {
+            push_unique(&mut deny_rules, format!("command({bin} browser setup)"));
+            push_unique(&mut deny_rules, format!("command({bin} browser setup*)"));
+            push_unique(&mut deny_rules, format!("unsandboxed({bin} browser setup)"));
+            push_unique(&mut deny_rules, format!("unsandboxed({bin} browser setup*)"));
+            push_unique(&mut deny_rules, format!("command({bin} board approve)"));
+            push_unique(&mut deny_rules, format!("command({bin} board approve*)"));
+            push_unique(&mut deny_rules, format!("unsandboxed({bin} board approve)"));
+            push_unique(&mut deny_rules, format!("unsandboxed({bin} board approve*)"));
+            push_unique(&mut deny_rules, format!("command({bin} heal revert)"));
+            push_unique(&mut deny_rules, format!("command({bin} heal revert*)"));
+            push_unique(&mut deny_rules, format!("unsandboxed({bin} heal revert)"));
+            push_unique(&mut deny_rules, format!("unsandboxed({bin} heal revert*)"));
+            push_unique(&mut deny_rules, format!("command({bin} update --rollback)"));
+            push_unique(&mut deny_rules, format!("unsandboxed({bin} update --rollback)"));
+            for flag in [
+                "--rollback",
+                "--from-source",
+                "--from-binary",
+                "--force",
+                "--install-path",
+            ] {
+                push_unique(&mut deny_rules, format!("command({bin} update {flag}*)"));
+                push_unique(&mut deny_rules, format!("command({bin} update *{flag}*)"));
+                push_unique(&mut deny_rules, format!("unsandboxed({bin} update {flag}*)"));
+                push_unique(&mut deny_rules, format!("unsandboxed({bin} update *{flag}*)"));
             }
         }
     }
@@ -1631,32 +1733,6 @@ fn build_plan_from_sources(
     } else if mode == AgyPermissionMode::Orchestrator {
         for cmd in ORCHESTRATOR_DENY_COMMANDS {
             push_unique(&mut deny_rules, format!("command({cmd})"));
-        }
-        // P0-2 defense-in-depth: explicitly deny owner-only `tau board approve` and `tau heal revert`
-        // statically in addition to omitting `board`/`report`/`heal` from static `tau <sub>*` allow rules.
-        push_unique(&mut deny_rules, "command(tau board approve)".to_string());
-        push_unique(&mut deny_rules, "command(tau board approve*)".to_string());
-        push_unique(&mut deny_rules, "unsandboxed(tau board approve)".to_string());
-        push_unique(&mut deny_rules, "unsandboxed(tau board approve*)".to_string());
-        push_unique(&mut deny_rules, "command(tau heal revert)".to_string());
-        push_unique(&mut deny_rules, "command(tau heal revert*)".to_string());
-        push_unique(&mut deny_rules, "unsandboxed(tau heal revert)".to_string());
-        push_unique(&mut deny_rules, "unsandboxed(tau heal revert*)".to_string());
-        if let Some(exe) = tau_exe_override
-            .map(PathBuf::from)
-            .or_else(|| std::env::current_exe().ok())
-        {
-            let exe_str = exe.display().to_string();
-            if !exe_str.is_empty() && exe_str != "tau" {
-                push_unique(&mut deny_rules, format!("command({exe_str} board approve)"));
-                push_unique(&mut deny_rules, format!("command({exe_str} board approve*)"));
-                push_unique(&mut deny_rules, format!("unsandboxed({exe_str} board approve)"));
-                push_unique(&mut deny_rules, format!("unsandboxed({exe_str} board approve*)"));
-                push_unique(&mut deny_rules, format!("command({exe_str} heal revert)"));
-                push_unique(&mut deny_rules, format!("command({exe_str} heal revert*)"));
-                push_unique(&mut deny_rules, format!("unsandboxed({exe_str} heal revert)"));
-                push_unique(&mut deny_rules, format!("unsandboxed({exe_str} heal revert*)"));
-            }
         }
         if let Some(ref home) = target_home {
             // agy ships native `memory_read`/`memory_write` tools (project/global scope) backed by
@@ -2401,10 +2477,11 @@ primary_backend = "agy"
         assert!(plan.allow_rules.contains(&"unsandboxed(git push*)".to_string()));
         assert!(plan.allow_rules.contains(&"mcp(custom_tool)".to_string()));
 
-        // Verify tau CLI command seeding (both `tau ...` and `<tau-exe> ...`);
-        // M4/P0-2: `board` is intentionally omitted from static allow rules so flag-first
-        // `tau board --db ... approve` always hits runtime ACP inspection.
-        for sub in ["usage", "send-media", "status", "delegate"] {
+        // Verify tau CLI command seeding (both `tau ...` and `<tau-exe> ...`):
+        // safe board actions, safe heal actions (incl. `run`), safe browser flags,
+        // `check-config`, `sync-docs`, and `update --check` are pre-seeded, while owner-only
+        // `board approve`, `heal revert`, `browser setup`, and `update --rollback` stay denied.
+        for sub in ["usage", "send-media", "status", "delegate", "check-config", "sync-docs"] {
             assert!(
                 plan.allow_rules.contains(&format!("command(tau {sub}*)")),
                 "missing tau {sub} seed"
@@ -2415,29 +2492,50 @@ primary_backend = "agy"
                 "missing /opt/bin/tau {sub} seed"
             );
         }
+        assert!(plan.allow_rules.contains(&"command(tau board list*)".to_string()));
+        assert!(plan.allow_rules.contains(&"command(tau board create*)".to_string()));
+        assert!(plan.allow_rules.contains(&"command(tau heal run*)".to_string()));
+        assert!(plan.allow_rules.contains(&"command(tau browser --profile*)".to_string()));
+        assert!(plan.allow_rules.contains(&"command(tau update --check*)".to_string()));
         assert!(
             !plan
                 .allow_rules
                 .iter()
-                .any(|r| r.contains("tau board")),
-            "tau board must not be statically allowlisted (M4/P0-2)"
+                .any(|r| r == "command(tau board*)" || r.contains("board approve")),
+            "bare `tau board*` and `board approve` must never be statically allowlisted"
+        );
+        assert!(
+            !plan
+                .allow_rules
+                .iter()
+                .any(|r| r == "command(tau update*)" || r.contains("update --rollback")),
+            "bare `tau update*` and `--rollback` must never be statically allowlisted"
         );
 
         assert_eq!(plan.ask_rules, vec!["command(git push --force*)"]);
-        assert_eq!(
-            plan.deny_rules,
-            vec![
-                "command(rm -rf /*)",
-                "command(tau browser setup)",
-                "command(tau browser setup*)",
-                "unsandboxed(tau browser setup)",
-                "unsandboxed(tau browser setup*)",
-                "command(/opt/bin/tau browser setup)",
-                "command(/opt/bin/tau browser setup*)",
-                "unsandboxed(/opt/bin/tau browser setup)",
-                "unsandboxed(/opt/bin/tau browser setup*)",
-            ]
-        );
+        for expected_deny in [
+            "command(rm -rf /*)",
+            "command(tau browser setup)",
+            "command(tau browser setup*)",
+            "unsandboxed(tau browser setup)",
+            "unsandboxed(tau browser setup*)",
+            "command(/opt/bin/tau browser setup)",
+            "command(/opt/bin/tau browser setup*)",
+            "unsandboxed(/opt/bin/tau browser setup)",
+            "unsandboxed(/opt/bin/tau browser setup*)",
+            "command(tau board approve)",
+            "command(tau board approve*)",
+            "command(tau heal revert)",
+            "command(tau heal revert*)",
+            "command(tau update --rollback)",
+            "command(tau update --rollback*)",
+        ] {
+            assert!(
+                plan.deny_rules.contains(&expected_deny.to_string()),
+                "missing deny rule '{expected_deny}' in {:?}",
+                plan.deny_rules
+            );
+        }
     }
 
     #[test]
@@ -3030,12 +3128,20 @@ mode = "orchestrator"
                 "missing unsandboxed(/opt/bin/tau {sub})"
             );
         }
+        // Safe board actions are pre-seeded while bare `tau board*` and `board approve` stay excluded.
+        assert!(orch.allow_rules.contains(&"command(tau board create)".to_string()));
+        assert!(orch.allow_rules.contains(&"command(tau board list*)".to_string()));
+        assert!(orch.allow_rules.contains(&"command(tau heal run)".to_string()));
+        assert!(orch.allow_rules.contains(&"command(tau browser --profile*)".to_string()));
+        assert!(orch.allow_rules.contains(&"command(tau check-config)".to_string()));
+        assert!(orch.allow_rules.contains(&"command(tau sync-docs)".to_string()));
+        assert!(orch.allow_rules.contains(&"command(tau update --check)".to_string()));
         assert!(
             !orch
                 .allow_rules
                 .iter()
-                .any(|r| r.contains("tau board")),
-            "M4/P0-2: tau board must not be statically allowlisted in orchestrator settings"
+                .any(|r| r == "command(tau board)" || r == "command(tau board*)" || r.contains("board approve")),
+            "M4/P0-2: bare `tau board*` and `board approve` must never be statically allowlisted"
         );
         for denied in ["bash", "sh", "cargo", "git", "ssh", "python3", "curl"] {
             assert!(
@@ -3995,13 +4101,20 @@ sandbox = true
     fn orchestrator_allows_report_confirm_on_default_repo_but_blocks_observed_file_and_custom_repo() {
         let allowed_exes = vec![PathBuf::from("/opt/bin/tau")];
 
-        // Safe report invocations (including zero-PII-gated --confirm on default repo) pass runtime inspection
+        // Safe report invocations (including zero-PII-gated --confirm and --observed-file on default repo)
+        // pass runtime inspection (`read_observed_file` enforces credential/system denylist & 256 KiB cap).
         for ok in [
             "tau report --title 'Board timeout' --observed 'Exited 1'",
             "tau report --title 'Board timeout' --observed 'Exited 1' --peer alpha",
             "tau report --title 'Board timeout' --observed 'Exited 1' --github",
             "tau report --title 'Bug' --observed 'Proof' --github --confirm",
             "/opt/bin/tau report --github --confirm --title 'Bug' --observed 'Proof'",
+            "tau report --title 'Bug' --observed-file /tmp/proof.txt --github --confirm",
+            "tau check-config",
+            "tau sync-docs",
+            "tau update --check",
+            "tau update --check --repo coyotespike/tau",
+            "tau heal run card-abc",
         ] {
             assert_eq!(
                 check_orchestrator_tau_command_line(ok, &allowed_exes),
@@ -4010,20 +4123,30 @@ sandbox = true
             );
         }
 
-        // `--observed-file` and custom `--repo` remain blocked in orchestrator mode
-        assert_eq!(
-            check_orchestrator_tau_command_line(
-                "tau report --title 'Bug' --observed-file /etc/passwd --github --confirm",
-                &allowed_exes,
-            ),
-            OrchestratorCommandCheck::DisallowedTauSubcommand("report --observed-file".to_string())
-        );
+        // Custom `--repo`, mutating `tau update` install/rollback, and `tau heal revert` remain blocked.
         assert_eq!(
             check_orchestrator_tau_command_line(
                 "tau report --title 'Bug' --observed 'Proof' --repo private/secret --github --confirm",
                 &allowed_exes,
             ),
             OrchestratorCommandCheck::DisallowedTauSubcommand("report --repo".to_string())
+        );
+        for blocked_update in [
+            "tau update",
+            "tau update --rollback",
+            "tau update --check --rollback",
+            "tau update --from-source /tmp/tau",
+            "tau update --check --force",
+        ] {
+            assert_eq!(
+                check_orchestrator_tau_command_line(blocked_update, &allowed_exes),
+                OrchestratorCommandCheck::DisallowedTauSubcommand("update".to_string()),
+                "expected blocked: {blocked_update}"
+            );
+        }
+        assert_eq!(
+            check_orchestrator_tau_command_line("tau heal revert card-abc", &allowed_exes),
+            OrchestratorCommandCheck::DisallowedTauSubcommand("heal revert".to_string())
         );
 
         // Static orchestrator allow_rules MUST still omit `tau report*` so `--observed-file` and

@@ -2214,6 +2214,14 @@ pub async fn execute_report_with_policy(
     }
 
     let is_agent_context = prompter.is_worker_context() || !prompter.is_interactive_tty();
+    if req.github && is_agent_context {
+        let allowed_repo = validate_repo_slug(&policy.allowed_repo)?;
+        if repo != allowed_repo {
+            bail!(
+                "agent --github is restricted to configured repo '{allowed_repo}'; refusing --repo '{repo}'"
+            );
+        }
+    }
     let agent_auto_confirm = if req.confirm && is_agent_context {
         if !policy.allow_agent_github_filing {
             if prompter.is_worker_context() {

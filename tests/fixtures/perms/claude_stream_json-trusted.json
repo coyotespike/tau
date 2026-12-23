@@ -8,8 +8,6 @@
       "Bash(tau -c * board approve*)",
       "Bash(tau --config * board approve*)",
       "Bash(tau --config=* board approve*)",
-      "Bash(tau report --repo*)",
-      "Bash(tau report *--repo*)",
       "Bash(tau heal revert*)",
       "Bash(tau -c * heal revert*)",
       "Bash(tau --config * heal revert*)",

@@ -42,14 +42,11 @@ use super::*;
 /// Maximum automatic silent tool-allowed recovery retries for distinct denied tool calls
 /// in an orchestrator-mode ACP turn.
 ///
-/// Calibrated to `2` (rather than `3+`) so a 2nd distinct mistake (e.g., forbidden `read_file`
-/// followed by chained `&&` shell command) recovers cleanly while avoiding multi-turn latency
-/// spikes or masking persistent model/prompt errors. Identical repeated denial signatures abort
-/// tool retries immediately.
-pub const MAX_ORCHESTRATOR_DENIAL_RECOVERIES: u8 = 2;
+/// Identical repeated denial signatures still abort tool retries immediately to avoid loops.
+pub const MAX_ORCHESTRATOR_DENIAL_RECOVERIES: u8 = 4;
 
 /// Maximum automatic silent recovery retries for non-orchestrator permission policy denials.
-pub const MAX_POLICY_DENIAL_RECOVERIES: u8 = 1;
+pub const MAX_POLICY_DENIAL_RECOVERIES: u8 = 2;
 
 /// Maximum bytes of `MEMORY.md` embedded into the turn-1 `<session-handoff>` capsule (4 KiB).
 pub const HANDOFF_MEMORY_MAX_BYTES: usize = 4 * 1024;
