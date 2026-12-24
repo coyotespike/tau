@@ -3778,46 +3778,56 @@ impl ProfileRunner {
                     })
                     .collect();
 
+                // Register pending permission in DB and live_perms BEFORE sending the Telegram card
+                // so an immediate callback tap cannot race ahead of registration and be rejected as expired.
+                let expires_at = unix_now() + self.profile_cfg.approval_timeout_secs as i64;
+                let options_json = serde_json::to_string(&filtered_options)
+                    .unwrap_or_else(|_| "[]".to_string());
+                let _ = self
+                    .db
+                    .insert_pending_permission(PendingPermissionRow {
+                        token: token.clone(),
+                        bot_id: tg.bot_id().to_string(),
+                        profile_name: self.profile_name.clone(),
+                        chat_id,
+                        turn_id,
+                        process_epoch,
+                        message_id: 0,
+                        vendor_request_id: request_id.to_canonical_json(),
+                        options_json,
+                        expires_at,
+                        resolved_at: None,
+                        decision: None,
+                    })
+                    .await;
+
+                self.live_perms.lock().await.insert(
+                    token.clone(),
+                    LivePermEntry {
+                        session: handle.clone(),
+                        backend_id: backend_id.to_string(),
+                        process_epoch,
+                        request_id: request_id.clone(),
+                        tool_name: tool_name.clone(),
+                        tool_kind: tool_kind.clone(),
+                        raw_input: raw_input.clone(),
+                        options: filtered_options.clone(),
+                        message_id: 0,
+                    },
+                );
+
                 match tg
                     .send_html_with_keyboard(chat_id, &tagged_html, &buttons, reply_to)
                     .await
                 {
                     Ok(sent) => {
-                        let expires_at = unix_now() + self.profile_cfg.approval_timeout_secs as i64;
-                        let options_json = serde_json::to_string(&filtered_options)
-                            .unwrap_or_else(|_| "[]".to_string());
                         let _ = self
                             .db
-                            .insert_pending_permission(PendingPermissionRow {
-                                token: token.clone(),
-                                bot_id: tg.bot_id().to_string(),
-                                profile_name: self.profile_name.clone(),
-                                chat_id,
-                                turn_id,
-                                process_epoch,
-                                message_id: sent.message_id,
-                                vendor_request_id: request_id.to_canonical_json(),
-                                options_json,
-                                expires_at,
-                                resolved_at: None,
-                                decision: None,
-                            })
+                            .update_pending_permission_message_id(token.clone(), sent.message_id)
                             .await;
-
-                        self.live_perms.lock().await.insert(
-                            token.clone(),
-                            LivePermEntry {
-                                session: handle.clone(),
-                                backend_id: backend_id.to_string(),
-                                process_epoch,
-                                request_id: request_id.clone(),
-                                tool_name: tool_name.clone(),
-                                tool_kind: tool_kind.clone(),
-                                raw_input: raw_input.clone(),
-                                options: filtered_options.clone(),
-                                message_id: sent.message_id,
-                            },
-                        );
+                        if let Some(entry) = self.live_perms.lock().await.get_mut(&token) {
+                            entry.message_id = sent.message_id;
+                        }
                         if let Some(tk) = turn_key {
                             if let Some(meta) = self.active_turns.lock().await.get_mut(tk) {
                                 meta.pending_perm_messages
@@ -3875,6 +3885,11 @@ impl ProfileRunner {
                         PermissionHandlingOutcome::PolicyHandled
                     }
                     Err(err) => {
+                        self.live_perms.lock().await.remove(&token);
+                        let _ = self
+                            .db
+                            .force_resolve_permission(token.clone(), "send_failed".to_string())
+                            .await;
                         warn!(error = %err, "failed sending Telegram permission prompt; denying");
                         let decision = reject_or_cancel_decision(&filtered_options);
                         let need_cancel = matches!(decision, PermissionDecision::Cancelled);

@@ -408,10 +408,26 @@ impl DraftFloodController {
     }
 }
 
+fn is_loopback_base_url(api_base: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(api_base) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 pub struct TelegramClient {
     bot_id: String,
     token: String,
     api_base: String,
+    is_loopback: bool,
     http: Client,
     rate_lock: Mutex<Instant>,
     flood: DraftFloodController,
@@ -427,10 +443,13 @@ impl TelegramClient {
             .timeout(Duration::from_secs(50))
             .build()
             .context("failed to build reqwest client")?;
+        let api_base = api_base.trim_end_matches('/').to_string();
+        let is_loopback = is_loopback_base_url(&api_base);
         Ok(Self {
             bot_id,
             token,
-            api_base: api_base.trim_end_matches('/').to_string(),
+            api_base,
+            is_loopback,
             http,
             rate_lock: Mutex::new(Instant::now() - Duration::from_secs(5)),
             flood: DraftFloodController::new(),
@@ -450,6 +469,9 @@ impl TelegramClient {
     }
 
     async fn pace_send(&self) {
+        if self.is_loopback {
+            return;
+        }
         let mut last = self.rate_lock.lock().await;
         let elapsed = last.elapsed();
         let min_gap = Duration::from_millis(350);
@@ -1907,5 +1929,16 @@ mod tests {
         // After 61s the rolling window slides and allows again
         assert!(fc.try_acquire_expendable(999, false, base + Duration::from_secs(61)));
         assert!(fc.dropped_expendable_count() >= 6);
+    }
+
+    #[test]
+    fn loopback_base_url_detection_skips_pacing_only_for_local_hosts() {
+        assert!(is_loopback_base_url("http://127.0.0.1:8080"));
+        assert!(is_loopback_base_url("http://localhost:8080"));
+        assert!(is_loopback_base_url("http://LOCALHOST:9000"));
+        assert!(is_loopback_base_url("http://[::1]:8080"));
+        assert!(!is_loopback_base_url("https://api.telegram.org"));
+        assert!(!is_loopback_base_url("https://127.0.0.1.example.com"));
+        assert!(!is_loopback_base_url("not-a-url"));
     }
 }

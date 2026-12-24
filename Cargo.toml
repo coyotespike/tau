@@ -8,6 +8,10 @@ description = "Lean, ToS-compliant Rust control plane for official ACP and headl
 keywords = ["ai", "agent", "acp", "telegram", "rust"]
 categories = ["command-line-utilities"]
 
+[lib]
+path = "src/lib.rs"
+doctest = false
+
 [[bin]]
 name = "tau"
 path = "src/main.rs"
@@ -38,3 +42,6 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3"
+
+[profile.dev]
+debug = "line-tables-only"

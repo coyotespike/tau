@@ -22,6 +22,7 @@ env:
 jobs:
   check:
     name: Clippy & Test
+    if: "${{ github.event_name != 'push' || !startsWith(github.event.head_commit.message || '', 'release: v') }}"
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -34,6 +35,8 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check-clippy-test
 
       - name: Run Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
@@ -43,6 +46,7 @@ jobs:
 
   glibc-baseline:
     name: glibc baseline (${{ matrix.target }})
+    if: "${{ github.event_name != 'push' || !startsWith(github.event.head_commit.message || '', 'release: v') }}"
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -72,7 +76,7 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: glibc-${{ matrix.target }}
+          shared-key: release-build-${{ matrix.target }}
 
       - name: Build against glibc baseline
         env:

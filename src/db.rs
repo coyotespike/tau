@@ -808,6 +808,21 @@ impl Db {
         .await
     }
 
+    pub async fn update_pending_permission_message_id(
+        &self,
+        token: String,
+        message_id: i64,
+    ) -> Result<()> {
+        self.exec(move |conn| {
+            conn.execute(
+                "UPDATE pending_permissions SET message_id = ?1 WHERE token = ?2",
+                params![message_id, token],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Atomic compare-and-set resolution for Telegram callback races (P1-2).
     /// Returns `Some(row)` iff this call won the CAS (`changes() == 1`).
     pub async fn resolve_permission_cas(

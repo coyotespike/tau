@@ -74,6 +74,8 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check-clippy-test
 
       - name: Run Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
@@ -83,7 +85,6 @@ jobs:
 
   build:
     name: Build (${{ matrix.target }})
-    needs: preflight
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -110,6 +111,33 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Resolve release tag
+        id: resolve_tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            TAG="${INPUT_TAG}"
+          else
+            PKG_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+            if [[ -z "${PKG_VER}" ]]; then
+              echo "::error::Failed to read version from Cargo.toml"
+              exit 1
+            fi
+            TAG="v${PKG_VER}"
+          fi
+
+          if [[ ! "${TAG}" =~ ^v[A-Za-z0-9._+-]+$ ]] || [[ "${TAG}" == *".."* ]]; then
+            echo "::error::Invalid release tag '${TAG}' (expected v<semver> matching [A-Za-z0-9_.-+])"
+            exit 1
+          fi
+
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -130,7 +158,7 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          shared-key: release-build-${{ matrix.target }}
 
       - name: Build release binary
         env:
@@ -165,7 +193,7 @@ jobs:
 
       - name: Package release archive
         env:
-          TAG: ${{ needs.preflight.outputs.tag }}
+          TAG: ${{ steps.resolve_tag.outputs.tag }}
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail

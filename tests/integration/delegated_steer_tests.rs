@@ -929,18 +929,22 @@ async fn busy_workers_waiting_on_browser_sub_jobs_do_not_deadlock() {
         ..Default::default()
     };
     let mut parents = Vec::new();
+    let mut ready_files = Vec::new();
     for i in 0..2 {
         let ready = tmp.path().join(format!("parent{i}_ready.txt"));
         let accepted = runner
             .jobs
             .submit(DelegateRequest {
-                prompt: format!("parent task TRIGGER_DELAY_MS:6000:P{i}:{}", ready.display()),
+                prompt: format!("parent task TRIGGER_DELAY_MS:750:P{i}:{}", ready.display()),
                 ..base.clone()
             })
             .await
             .unwrap();
-        wait_for_ready_file(&ready, Duration::from_secs(6)).await;
+        ready_files.push(ready);
         parents.push(accepted.job_id);
+    }
+    for ready in &ready_files {
+        wait_for_ready_file(ready, Duration::from_secs(6)).await;
     }
 
     let mut children = Vec::new();
@@ -992,21 +996,25 @@ async fn busy_workers_waiting_on_nested_delegate_sub_jobs_do_not_deadlock() {
         ..Default::default()
     };
     let mut parents = Vec::new();
+    let mut ready_files = Vec::new();
     for i in 0..2 {
         let ready = tmp.path().join(format!("nested_parent{i}_ready.txt"));
         let accepted = runner
             .jobs
             .submit(DelegateRequest {
                 prompt: format!(
-                    "parent task TRIGGER_DELAY_MS:6000:NP{i}:{}",
+                    "parent task TRIGGER_DELAY_MS:750:NP{i}:{}",
                     ready.display()
                 ),
                 ..base.clone()
             })
             .await
             .unwrap();
-        wait_for_ready_file(&ready, Duration::from_secs(6)).await;
+        ready_files.push(ready);
         parents.push(accepted.job_id);
+    }
+    for ready in &ready_files {
+        wait_for_ready_file(ready, Duration::from_secs(6)).await;
     }
 
     // Spawn a slow depth-1 child to also verify depth-2 recursive `--wait` is refused.
@@ -1015,7 +1023,7 @@ async fn busy_workers_waiting_on_nested_delegate_sub_jobs_do_not_deadlock() {
         .jobs
         .submit(DelegateRequest {
             prompt: format!(
-                "child task TRIGGER_DELAY_MS:1500:NC0:{}",
+                "child task TRIGGER_DELAY_MS:150:NC0:{}",
                 child0_ready.display()
             ),
             caller_job_id: Some(parents[0].clone()),

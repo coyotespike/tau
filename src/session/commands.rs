@@ -4325,8 +4325,13 @@ impl ProfileRunner {
             crate::approval::escape_html(&chosen.name),
             crate::approval::escape_html(&entry.tool_name),
         );
+        let edit_msg_id = if entry.message_id != 0 {
+            entry.message_id
+        } else {
+            msg.message_id
+        };
         let _ = tg
-            .edit_raw_html(chat_id, entry.message_id, &summary, true)
+            .edit_raw_html(chat_id, edit_msg_id, &summary, true)
             .await;
     }
 
