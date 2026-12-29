@@ -424,7 +424,7 @@ impl AgentBackend for HeadlessCliBackend {
             return Ok(());
         }
 
-        let mut child = match cmd.spawn() {
+        let mut child = match crate::update::spawn_retrying_txtbsy(&mut cmd).await {
             Ok(c) => c,
             Err(err) => {
                 self.active_turns
@@ -1714,7 +1714,10 @@ mod tests {
                 saw_fatal = true;
             }
         }
-        assert!(saw_fatal);
+        assert!(
+            saw_fatal,
+            "expected ControlEvent::FatalError for uncancelled non-zero exit; prompt result was {res:?}"
+        );
     }
 
     #[cfg(unix)]

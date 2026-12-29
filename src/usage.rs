@@ -550,7 +550,7 @@ async fn run_agy_usage_cmd(
         cmd.process_group(0);
     }
 
-    let mut child = match cmd.spawn() {
+    let mut child = match crate::update::spawn_retrying_txtbsy(&mut cmd).await {
         Ok(c) => c,
         Err(err) => return ProbeExecResult::SpawnFailed(err.to_string()),
     };

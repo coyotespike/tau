@@ -1514,9 +1514,48 @@ async fn codesign_staged_binary(staging: &Path, identity: &str) -> Result<()> {
     Ok(())
 }
 
-fn is_txtbsy(err: &std::io::Error) -> bool {
+pub(crate) fn is_txtbsy(err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::ExecutableFileBusy
         || matches!(err.raw_os_error(), Some(26))
+}
+
+/// Spawn a `tokio::process::Command` while retrying transient Linux `ETXTBSY`
+/// (`Text file busy`) races caused when another thread forks a child process before `execve`
+/// closes inherited `O_CLOEXEC` writable file descriptors.
+pub(crate) async fn spawn_retrying_txtbsy(
+    cmd: &mut TokioCommand,
+) -> std::io::Result<tokio::process::Child> {
+    const MAX_ATTEMPTS: usize = 8;
+    const INITIAL_BACKOFF: Duration = Duration::from_millis(10);
+    spawn_retrying_txtbsy_with(MAX_ATTEMPTS, INITIAL_BACKOFF, || cmd.spawn()).await
+}
+
+async fn spawn_retrying_txtbsy_with<T, F>(
+    max_attempts: usize,
+    initial_backoff: Duration,
+    mut op: F,
+) -> std::io::Result<T>
+where
+    F: FnMut() -> std::io::Result<T>,
+{
+    let attempts = max_attempts.max(1);
+    let mut backoff = initial_backoff;
+    for attempt in 1..=attempts {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(e) if is_txtbsy(&e) && attempt < attempts => {
+                debug!(
+                    attempt,
+                    delay_ms = backoff.as_millis() as u64,
+                    "retrying child process spawn after transient ETXTBSY"
+                );
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_millis(200));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("attempts >= 1 guarantees loop returns")
 }
 
 async fn retry_txtbsy<T, F, Fut>(
@@ -5161,6 +5200,36 @@ mod tests {
             is_verification_failure(&bad_bin_err),
             "non-ETXTBSY exec failures must remain pinned verification failures"
         );
+
+        // 4. Synchronous spawn retry helper recovers transient ETXTBSY and skips other errors
+        let mut spawn_attempts = 0usize;
+        let spawned = spawn_retrying_txtbsy_with(5, Duration::from_millis(1), || {
+            spawn_attempts += 1;
+            if spawn_attempts < 3 {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ExecutableFileBusy,
+                    "Text file busy",
+                ))
+            } else {
+                Ok("spawned")
+            }
+        })
+        .await;
+        assert_eq!(spawned.unwrap(), "spawned");
+        assert_eq!(spawn_attempts, 3);
+
+        let mut non_busy_attempts = 0usize;
+        let non_busy_err = spawn_retrying_txtbsy_with(5, Duration::from_millis(1), || {
+            non_busy_attempts += 1;
+            Err::<(), _>(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "not found",
+            ))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(non_busy_err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(non_busy_attempts, 1);
     }
 
     #[test]

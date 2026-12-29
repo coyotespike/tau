@@ -314,8 +314,8 @@ impl AcpProcess {
             });
         }
 
-        let mut child = cmd
-            .spawn()
+        let mut child = crate::update::spawn_retrying_txtbsy(&mut cmd)
+            .await
             .with_context(|| format!("failed to spawn ACP server {}", command.display()))?;
         let pid = child.id();
         let stdin = child.stdin.take().context("missing ACP child stdin")?;
