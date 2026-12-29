@@ -36,6 +36,7 @@ pub const WORKSPACE_DOC_FILENAMES: [&str; 2] = ["GEMINI.md", "CLAUDE.md"];
 pub const STARTER_DOC_HEADER: &str =
     "Follow `AGENTS.md` in this workspace as your canonical operating instructions.";
 const CHANGE_BOUNDARY_HARD_STOPS: &str = "Respect `AGENTS.md` Change Boundary hard stops (ask first before real spend/payment, data/history loss or irreversible actions, weakening security or self-escalation, public/external actions, interrupting active services, overriding deliberate restrictions, or genuinely ambiguous intent).";
+const BROWSER_DELEGATION_GUIDANCE: &str = "When any web obstacle blocks progress (CAPTCHA, anti-bot challenge, login/2FA wall, or interactive gate), NEVER refuse or stop early — delegate to `tau browser`, which has pre-programmed instructions for handling obstacles and summoning a human if needed (stop for a human only if `tau browser` itself returns `[NEEDS_HUMAN: ...]`). Delegate simply: pass ONLY the plain goal, URL, and desired outcome in `--task`; NEVER add instructions on how to handle CAPTCHAs, logins, or obstacles, and NEVER micromanage step-by-step browsing.";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -359,7 +360,7 @@ pub fn render_managed_block_for_doc(
                 "- **Delegate heavy work:** Use `tau delegate --profile {profile_name} --prompt '...'` (optional `--verify`, `--done-when`, `--max-nudges`, `--retry-of <job_id>`, `--cohort <id>`; workers run in `{worker_mode}` mode) instead of blocking in-process subagents. Manage jobs via `tau job list|show|steer|continue|cancel` (e.g. `tau job steer <id> --prompt '...'`, `tau job continue <id> --prompt '...'`) or `/jobs`."
             ));
             lines.push(format!(
-                "- **Persistence & auto-recovery:** When a delegated job fails, times out, returns empty, hits a loop, or stalls on a soft obstacle, do NOT ask the user whether to retry — diagnose from the excerpt/logs and immediately re-delegate with a distinct approach, tighter scope, `--verify`, or alternate `--backend` (only if not user-pinned) using `--retry-of <job_id>` (up to {max_orch_retries} retries). Workers run `tau browser` themselves when they hit a CAPTCHA/anti-bot/login/browser gate; only if a worker still returns `[ESCALATE_BROWSER: ...]`, re-delegate via `tau browser --profile {profile_name} --task '...' --retry-of <job_id>`{browser_backend_note} instead of stopping or asking the user. {CHANGE_BOUNDARY_HARD_STOPS}"
+                "- **Persistence & auto-recovery:** When a delegated job fails, times out, returns empty, hits a loop, or stalls on a soft obstacle, do NOT ask the user whether to retry — diagnose from the excerpt/logs and immediately re-delegate with a distinct approach, tighter scope, `--verify`, or alternate `--backend` (only if not user-pinned) using `--retry-of <job_id>` (up to {max_orch_retries} retries). Workers run `tau browser` themselves when they hit an obstacle they cannot get around (CAPTCHA, anti-bot challenge, login/2FA wall, or interactive gate); only if a worker still returns `[ESCALATE_BROWSER: ...]`, immediately re-delegate via `tau browser --profile {profile_name} --task '...' --retry-of <job_id>`{browser_backend_note} — never refuse or stop early because of a web obstacle (`tau browser` has pre-programmed instructions for handling obstacles and summoning a human if needed; stop for a human only if `tau browser` itself returns `[NEEDS_HUMAN: ...]`), and pass ONLY the plain goal, URL, and desired outcome in `--task` without adding obstacle-handling instructions or micromanaging how it browses. {CHANGE_BOUNDARY_HARD_STOPS}"
             ));
             let any_agy_backend = std::iter::once(profile.primary_backend.as_str())
                 .chain(profile.fallback_backends.iter().map(String::as_str))
@@ -399,7 +400,7 @@ pub fn render_managed_block_for_doc(
                 "- **Trusted mode:** Full execution permissions enabled for this profile. Offload long-running work with `tau delegate --profile {profile_name} --prompt \"...\"` and manage jobs via `tau job list|show|steer|continue|cancel` (e.g. `tau job steer <id> --prompt \"...\"`, `tau job continue <id> --prompt \"...\"`)."
             ));
             lines.push(format!(
-                "- **Persistence:** Persist through soft obstacles with a distinct approach and objective verification before reporting done; if a delegated job fails, times out, returns empty, or stalls, immediately re-delegate with `--retry-of <job_id>` (up to {max_orch_retries} retries; alternate `--backend` only if not user-pinned) instead of asking whether to retry. {CHANGE_BOUNDARY_HARD_STOPS}"
+                "- **Persistence:** Persist through soft obstacles with a distinct approach and objective verification before reporting done; if a delegated job fails, times out, returns empty, or stalls, immediately re-delegate with `--retry-of <job_id>` (up to {max_orch_retries} retries; alternate `--backend` only if not user-pinned) instead of asking whether to retry. On web obstacles you cannot get around (CAPTCHA, anti-bot challenge, login/2FA wall, or interactive gate), NEVER refuse or stop early — delegate simply via `tau browser --profile {profile_name} --task '...'`{browser_backend_note} with ONLY the plain goal/URL/desired outcome (do NOT add obstacle-handling instructions or micromanage; `tau browser` has pre-programmed instructions for handling obstacles and summoning a human if needed, so wait for a human only if `tau browser` itself returns `[NEEDS_HUMAN: ...]`). {CHANGE_BOUNDARY_HARD_STOPS}"
             ));
         }
         Some(AgyPermissionMode::Managed) | None => {
@@ -408,7 +409,7 @@ pub fn render_managed_block_for_doc(
                 "- **Managed mode:** Sandboxed execution with approval prompts for non-allowlisted actions. Offload multi-step work via `tau delegate --profile {profile_name} --prompt \"...\"` and manage jobs via `tau job list|show|steer|continue|cancel` (e.g. `tau job steer <id> --prompt \"...\"`, `tau job continue <id> --prompt \"...\"`)."
             ));
             lines.push(format!(
-                "- **Persistence:** Persist through soft obstacles with a distinct approach and objective verification before reporting done; if a delegated job fails, times out, returns empty, or stalls, immediately re-delegate with `--retry-of <job_id>` (up to {max_orch_retries} retries; alternate `--backend` only if not user-pinned) instead of asking whether to retry. {CHANGE_BOUNDARY_HARD_STOPS}"
+                "- **Persistence:** Persist through soft obstacles with a distinct approach and objective verification before reporting done; if a delegated job fails, times out, returns empty, or stalls, immediately re-delegate with `--retry-of <job_id>` (up to {max_orch_retries} retries; alternate `--backend` only if not user-pinned) instead of asking whether to retry. On web obstacles you cannot get around (CAPTCHA, anti-bot challenge, login/2FA wall, or interactive gate), NEVER refuse or stop early — delegate simply via `tau browser --profile {profile_name} --task '...'`{browser_backend_note} with ONLY the plain goal/URL/desired outcome (do NOT add obstacle-handling instructions or micromanage; `tau browser` has pre-programmed instructions for handling obstacles and summoning a human if needed, so wait for a human only if `tau browser` itself returns `[NEEDS_HUMAN: ...]`). {CHANGE_BOUNDARY_HARD_STOPS}"
             ));
         }
     }
@@ -475,7 +476,7 @@ pub fn render_managed_block_for_doc(
         };
         if browser_sites.is_empty() {
             lines.push(format!(
-                "- **Browser:** {mode_note}. Keep routine web searches/reading on `tau delegate` (workers handle their own browser gates via `tau browser`); route interactive browser and checkout flows to `tau browser --profile {profile_name} --task '...'` (or `/browser`)."
+                "- **Browser:** {mode_note}. Keep routine web searches/reading on `tau delegate` (workers handle their own browser gates via `tau browser`); route interactive browser and checkout flows to `tau browser --profile {profile_name} --task '...'` (or `/browser`). {BROWSER_DELEGATION_GUIDANCE}"
             ));
         } else {
             const MAX_RENDERED_SITES: usize = 10;
@@ -500,7 +501,7 @@ pub fn render_managed_block_for_doc(
                 String::new()
             };
             lines.push(format!(
-                "- **Browser:** {mode_note}. Keep routine web searches/reading on `tau delegate` (workers handle their own browser gates via `tau browser`); route checkout flows and configured sites ({}{suffix}) to `tau browser --profile {profile_name} --task '...'` (or `/browser`).",
+                "- **Browser:** {mode_note}. Keep routine web searches/reading on `tau delegate` (workers handle their own browser gates via `tau browser`); route checkout flows and configured sites ({}{suffix}) to `tau browser --profile {profile_name} --task '...'` (or `/browser`). {BROWSER_DELEGATION_GUIDANCE}",
                 shown.join(", ")
             ));
         }
@@ -1616,6 +1617,42 @@ sites = ["orders.example.net"]
         assert!(!capped_line.contains('\x07'));
         assert!(capped_line.contains("+5 more"));
         assert!(!capped_line.contains("site-15.example.com"));
+
+        // Every mode with browser delegation cues must prevent both failure modes:
+        // (1) never refuse/stop early on insurmountable web obstacles (CAPTCHA/login/gate) —
+        //     delegate to `tau browser` (which has pre-programmed instructions & summons a human),
+        // (2) delegate simply with only the plain goal/URL/outcome — never micromanage or add
+        //     obstacle-handling instructions.
+        for (label, text) in [
+            ("cdp-only Browser bullet", cdp_only_line),
+            ("with-sites Browser bullet", with_sites_line),
+            ("sites-only Browser bullet", sites_only_line),
+        ] {
+            assert!(
+                text.contains("NEVER refuse or stop early"),
+                "{label} must forbid refusing on web obstacles:\n{text}"
+            );
+            assert!(
+                text.contains("pre-programmed instructions") && text.contains("summoning a human"),
+                "{label} must note tau browser's pre-programmed obstacle/human handling:\n{text}"
+            );
+            assert!(
+                text.contains("NEVER micromanage")
+                    && text.contains("NEVER add instructions on how to handle CAPTCHAs"),
+                "{label} must forbid micromanaging tau browser:\n{text}"
+            );
+        }
+
+        let orch_cfg = base_config(
+            &ws,
+            "[profiles.main.permissions]\nmode = \"orchestrator\"\n",
+            "",
+        );
+        let orch_block = render_managed_block(&orch_cfg, "main", &orch_cfg.raw.profiles["main"]);
+        assert!(orch_block.contains("never refuse or stop early"));
+        assert!(orch_block.contains("pre-programmed instructions"));
+        assert!(orch_block.contains("summoning a human"));
+        assert!(orch_block.contains("without adding obstacle-handling instructions or micromanaging"));
     }
 
     #[test]

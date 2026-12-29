@@ -4226,6 +4226,10 @@ mod tests {
                 assert!(text.contains("shell/build/test commands"), "{text}");
                 assert!(text.contains("web search/fetch"), "{text}");
                 assert!(text.contains("before concluding anything is unreachable"), "{text}");
+                assert!(text.contains("tau browser --profile main"), "{text}");
+                assert!(text.contains("NEVER refuse or stop early"), "{text}");
+                assert!(text.contains("do NOT add obstacle-handling instructions or micromanage"), "{text}");
+                assert!(text.contains("pre-programmed instructions"), "{text}");
             }
             assert!(coaching.contains("`WebFetch`, `Edit` was denied"));
         }

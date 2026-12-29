@@ -538,6 +538,9 @@ pub struct WorkerBrowserHint<'a> {
 /// Marker prefix identifying tau's standing worker execution preamble (G1-compliant user-turn text).
 pub const WORKER_PREAMBLE_MARKER: &str = "[Worker execution guidelines:";
 
+/// Marker prefix identifying tau's standing worker browser-gate escalation block.
+const WORKER_BROWSER_GATES_MARKER: &str = "[Browser gates:";
+
 /// Structured worker stop tags recognized by the bounded nudge loop and orchestrator injection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerStopTag {
@@ -610,7 +613,7 @@ pub fn build_worker_prompt_with_browser(
                 .map(|b| format!(" (browser backend `{b}`)"))
                 .unwrap_or_default();
             sections.push(format!(
-                "[Browser gates: do your own web search and page reading. If you hit a CAPTCHA, anti-bot challenge, login wall, or other browser gate, run `tau browser --profile {profile} --task '...' --retry-of $TAU_JOB_ID --wait --notify false` yourself{backend_note}, wait for its result, and continue your task with it. Use the ESCALATE_BROWSER stop tag only if that command is unavailable, refused, or fails (max {MAX_WORKER_BROWSER_ESCALATIONS} browser sub-jobs per job; a `tau browser` job never spawns another).]"
+                "{WORKER_BROWSER_GATES_MARKER} do your own web search and page reading. If you hit an insurmountable web obstacle (CAPTCHA, anti-bot challenge, login/2FA wall, or interactive gate), NEVER refuse or stop early — delegate to `tau browser --profile {profile} --task '...' --retry-of $TAU_JOB_ID --wait --notify false`{backend_note}, wait for its result, and continue. It has pre-programmed instructions for handling obstacles and summoning a human if needed (stop for a human only if it returns a NEEDS_HUMAN stop tag). Delegate simply and do NOT micromanage: put ONLY the plain goal, URL, and desired outcome in `--task` — NEVER add instructions on how to handle CAPTCHAs, logins, or obstacles or step-by-step browsing directions. Use the ESCALATE_BROWSER stop tag only if that command is unavailable, refused, or fails (max {MAX_WORKER_BROWSER_ESCALATIONS} browser sub-jobs per job; a tau browser job never spawns another).]"
             ));
         }
     }
@@ -678,26 +681,35 @@ pub fn build_premature_surrender_nudge(
     format!(
         "Continue autonomously — do not ask the user for confirmation on routine retries [nudge {nudges_used}/{max_nudges}]. \
          {distinct_clause}.{done_clause} \
-         Only stop early if a hard-stop boundary is hit (`[NEEDS_HUMAN: spend|destructive|ambiguous | <reason>]`), a CAPTCHA/browser gate blocks progress (`[ESCALATE_BROWSER: <reason>]`), or distinct approaches are exhausted (`[EXHAUSTED: <summary>]`)."
+         Only stop early if a hard-stop boundary is hit (`[NEEDS_HUMAN: spend|destructive|ambiguous | <reason>]`), an insurmountable CAPTCHA/browser gate blocks progress and `tau browser` cannot handle or be invoked for it (`[ESCALATE_BROWSER: <reason>]`), or distinct approaches are exhausted (`[EXHAUSTED: <summary>]`)."
     )
 }
 
-/// Strip an echoed `[Worker execution guidelines: ...]` block (e.g. from test echo mocks)
-/// so example tag templates inside the preamble never trigger stop-tag or escalation parsers.
+/// Strip an echoed `[Worker execution guidelines: ...]` or `[Browser gates: ...]` block
+/// (e.g. from test echo mocks) so example tag templates and keywords inside the preamble never
+/// trigger stop-tag or escalation parsers.
 fn strip_echoed_worker_preamble(output: &str) -> std::borrow::Cow<'_, str> {
-    let Some(start) = output.find(WORKER_PREAMBLE_MARKER) else {
-        return std::borrow::Cow::Borrowed(output);
-    };
-    let tail = &output[start..];
-    // The preamble ends at `.]` followed by newline/EOF.
-    if let Some(rel_end) = tail.find(".]") {
+    fn strip_bracket_block(input: &str, marker: &str) -> Option<String> {
+        let start = input.find(marker)?;
+        let tail = &input[start..];
+        let rel_end = tail.find(".]")?;
         let end = start + rel_end + 2;
-        let mut cleaned = String::with_capacity(output.len().saturating_sub(end - start));
-        cleaned.push_str(&output[..start]);
-        cleaned.push_str(&output[end..]);
-        std::borrow::Cow::Owned(cleaned)
-    } else {
-        std::borrow::Cow::Borrowed(output)
+        let mut cleaned = String::with_capacity(input.len().saturating_sub(end - start));
+        cleaned.push_str(&input[..start]);
+        cleaned.push_str(&input[end..]);
+        Some(cleaned)
+    }
+
+    let mut owned: Option<String> = None;
+    for marker in [WORKER_PREAMBLE_MARKER, WORKER_BROWSER_GATES_MARKER] {
+        let current = owned.as_deref().unwrap_or(output);
+        if let Some(next) = strip_bracket_block(current, marker) {
+            owned = Some(next);
+        }
+    }
+    match owned {
+        Some(s) => std::borrow::Cow::Owned(s),
+        None => std::borrow::Cow::Borrowed(output),
     }
 }
 
@@ -4756,7 +4768,7 @@ pub fn format_job_completion_injection_with_meta_for_job(
                 None => "configured browser backend".to_string(),
             };
             out.push_str(&format!(
-                "\n[Action: CAPTCHA/browser-gate blocker ({reason}) on attempt {eff_attempt}/{max_attempts}. Do NOT stop or ask the user — immediately re-delegate via `tau browser{profile_flag} --task \"...\" --retry-of {job_id}` ({backend_note}).]"
+                "\n[Action: CAPTCHA/browser-gate blocker ({reason}) on attempt {eff_attempt}/{max_attempts}. Do NOT stop or ask the user — never refuse on a web obstacle; immediately re-delegate via `tau browser{profile_flag} --task \"...\" --retry-of {job_id}` ({backend_note}). Pass ONLY the plain goal, URL, and desired outcome in `--task` — do NOT add CAPTCHA/login/obstacle-handling instructions or micromanage (`tau browser` has pre-programmed instructions for handling obstacles and summoning a human if needed).]"
             ));
         } else {
             out.push_str(&format!(
@@ -5844,7 +5856,52 @@ mod tests {
         );
         assert!(non_browser_inj.contains("immediately re-delegate via `tau browser"));
         assert!(non_browser_inj.contains("browser backend `local_qwen_browser`"));
+        assert!(non_browser_inj.contains("never refuse on a web obstacle"));
+        assert!(non_browser_inj.contains("do NOT add CAPTCHA/login/obstacle-handling instructions or micromanage"));
+        assert!(non_browser_inj.contains("pre-programmed instructions"));
         assert!(!non_browser_inj.contains("Sonnet"));
+    }
+
+    #[test]
+    fn worker_prompt_forbids_browser_refusal_and_micromanagement_without_false_tags() {
+        let cfg = ProfilePersistenceConfig::default();
+        let prompt = build_worker_prompt_with_browser(
+            "Check reservation availability",
+            &cfg,
+            None,
+            None,
+            Some(WorkerBrowserHint {
+                profile_name: "main",
+                browser_backend: Some("local_qwen_browser"),
+            }),
+        );
+        assert!(prompt.contains("NEVER refuse or stop early"));
+        assert!(prompt.contains("pre-programmed instructions"));
+        assert!(prompt.contains("summoning a human if needed"));
+        assert!(prompt.contains("Delegate simply and do NOT micromanage"));
+        assert!(prompt.contains("NEVER add instructions on how to handle CAPTCHAs"));
+        assert!(prompt.contains("NEEDS_HUMAN stop tag"));
+        // Echoing the full worker prompt (including `[Browser gates: ...]`) must never trigger
+        // stop-tag parsing or failed-job CAPTCHA keyword heuristics.
+        let echoed = format!("ECHO:{prompt}");
+        assert_eq!(parse_worker_stop_tag(&echoed), None);
+        assert_eq!(detect_browser_escalation_for_status("failed", &echoed), None);
+
+        // `tau browser` jobs keep their own BROWSER_PREAMBLE without worker/browser-gate overlays.
+        let browser_prompt = crate::browser::build_browser_prompt("check portal", None, None, &[]);
+        let framed_browser = build_worker_prompt_with_browser(
+            &browser_prompt,
+            &cfg,
+            None,
+            None,
+            Some(WorkerBrowserHint {
+                profile_name: "main",
+                browser_backend: Some("local_qwen_browser"),
+            }),
+        );
+        assert_eq!(framed_browser, browser_prompt);
+        assert!(!framed_browser.contains(WORKER_PREAMBLE_MARKER));
+        assert!(!framed_browser.contains(WORKER_BROWSER_GATES_MARKER));
     }
 
     /// Regression (job-4512c168): a *completed* job whose report merely discusses CAPTCHA and
