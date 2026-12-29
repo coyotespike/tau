@@ -613,7 +613,7 @@ pub fn build_worker_prompt_with_browser(
                 .map(|b| format!(" (browser backend `{b}`)"))
                 .unwrap_or_default();
             sections.push(format!(
-                "{WORKER_BROWSER_GATES_MARKER} do your own web search and page reading. If you hit an insurmountable web obstacle (CAPTCHA, anti-bot challenge, login/2FA wall, or interactive gate), NEVER refuse or stop early — delegate to `tau browser --profile {profile} --task '...' --retry-of $TAU_JOB_ID --wait --notify false`{backend_note}, wait for its result, and continue. It has pre-programmed instructions for handling obstacles and summoning a human if needed (stop for a human only if it returns a NEEDS_HUMAN stop tag). Delegate simply and do NOT micromanage: put ONLY the plain goal, URL, and desired outcome in `--task` — NEVER add instructions on how to handle CAPTCHAs, logins, or obstacles or step-by-step browsing directions. Use the ESCALATE_BROWSER stop tag only if that command is unavailable, refused, or fails (max {MAX_WORKER_BROWSER_ESCALATIONS} browser sub-jobs per job; a tau browser job never spawns another).]"
+                "{WORKER_BROWSER_GATES_MARKER} do your own web search and page reading. If you hit an insurmountable web obstacle, NEVER refuse or stop early — delegate to `tau browser --profile {profile} --task '...' --retry-of $TAU_JOB_ID --wait --notify false`{backend_note}, wait for its result, and continue. It has pre-programmed instructions for handling obstacles and summoning a human if needed (stop for a human only if it returns a NEEDS_HUMAN stop tag). Delegate simply and do NOT micromanage: put ONLY the plain goal, URL, and desired outcome in `--task` — NEVER add instructions on how to handle CAPTCHAs, logins, or obstacles or step-by-step browsing directions. Use the ESCALATE_BROWSER stop tag only if that command is unavailable, refused, or fails (max {MAX_WORKER_BROWSER_ESCALATIONS} browser sub-jobs per job; a tau browser job never spawns another).]"
             ));
         }
     }
@@ -5881,6 +5881,8 @@ mod tests {
         assert!(prompt.contains("Delegate simply and do NOT micromanage"));
         assert!(prompt.contains("NEVER add instructions on how to handle CAPTCHAs"));
         assert!(prompt.contains("NEEDS_HUMAN stop tag"));
+        assert!(!prompt.contains("anti-bot challenge"));
+        assert!(!prompt.contains("login/2FA wall"));
         // Echoing the full worker prompt (including `[Browser gates: ...]`) must never trigger
         // stop-tag parsing or failed-job CAPTCHA keyword heuristics.
         let echoed = format!("ECHO:{prompt}");

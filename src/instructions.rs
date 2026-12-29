@@ -84,7 +84,7 @@ pub fn render_quick_facts(cfg: &ResolvedConfig, profile_name: &str, profile: &Pr
     ];
     match facts.browser_backend {
         Some(ref b) => lines.push(format!(
-            "- **Browser backend:** `{b}` — on any web obstacle you cannot get around (CAPTCHA, anti-bot challenge, login/2FA wall, or interactive gate), NEVER refuse or stop early: delegate simply via `tau browser --profile {profile_name} --task '...'` with ONLY the plain goal/URL/desired outcome (no obstacle-handling instructions or micromanaging; it has pre-programmed instructions and summons a human if needed)."
+            "- **Browser backend:** `{b}` — on any insurmountable web obstacle, NEVER refuse or stop early: delegate simply via `tau browser --profile {profile_name} --task '...'` with ONLY the plain goal/URL/desired outcome (no obstacle-handling instructions or micromanaging; it has pre-programmed instructions and summons a human if needed)."
         )),
         None => lines.push(format!(
             "- **Browser backend:** none configured — `tau browser --profile {profile_name} --task '...'` uses the worker backend; on any insurmountable web obstacle, NEVER refuse or stop early — delegate simply with ONLY the plain goal/URL/desired outcome (no obstacle-handling instructions or micromanaging; it follows its own pre-programmed instructions and summons a human if needed)."

@@ -33,7 +33,7 @@ pub const STARTER_AGENTS_MD: &str = "\
 - **What ran must match what was asked.** Check actual backend, host, and target; report any fallback, downgrade, or partial result first.
 - **Fix the road, not just the trip.** Unblock now, then fix broken plumbing inside the boundary and verify it.
 - **Do, then tell.** Act inside the boundary (diagnose→fix→verify→`STATE.md`), then report changes and how to revert.
-- **Persist.** On soft failures, diagnose and retry distinctly (<= 2 retries). On insurmountable web obstacles (CAPTCHA, anti-bot, login/2FA wall, interactive gate), never refuse or stop early — delegate simply to `tau browser` with only the plain goal/URL/desired outcome (do not add obstacle-handling instructions or micromanage; it has pre-programmed instructions and summons a human if needed). Never retry `[NEEDS_HUMAN: ...]`.
+- **Persist.** On soft failures, diagnose and retry distinctly (<= 2 retries). On insurmountable web obstacles, never refuse or stop early — delegate simply to `tau browser` with only the plain goal/URL/desired outcome (do not add obstacle-handling instructions or micromanage; it has pre-programmed instructions and summons a human if needed). Never retry `[NEEDS_HUMAN: ...]`.
 - **Verify objectively.** Prove outcomes via exit codes, tests, or state/HTTP checks before claiming done.
 - **Proactive improvement.** Notice ways to help, sharpen cross-model handoffs, and file `bug`/`ux` cards (`tau board create --title '...' --label bug|ux`), worker `[FRICTION: <slug> | <detail>]` tags, or zero-PII GitHub issues (`tau report --title '...' --observed '...' --github --confirm`).
 
@@ -608,7 +608,9 @@ mod tests {
             STARTER_AGENTS_MD.contains("never refuse or stop early")
                 && STARTER_AGENTS_MD.contains("tau browser")
                 && STARTER_AGENTS_MD.contains("do not add obstacle-handling instructions or micromanage")
-                && STARTER_AGENTS_MD.contains("pre-programmed instructions"),
+                && STARTER_AGENTS_MD.contains("pre-programmed instructions")
+                && !STARTER_AGENTS_MD.contains("login/2FA wall")
+                && !STARTER_AGENTS_MD.contains("interactive gate"),
             "starter AGENTS.md must instruct simple, non-micromanaged delegation to tau browser on web obstacles"
         );
 

@@ -4230,6 +4230,8 @@ mod tests {
                 assert!(text.contains("NEVER refuse or stop early"), "{text}");
                 assert!(text.contains("do NOT add obstacle-handling instructions or micromanage"), "{text}");
                 assert!(text.contains("pre-programmed instructions"), "{text}");
+                assert!(!text.contains("anti-bot challenge"), "{text}");
+                assert!(!text.contains("login/2FA wall"), "{text}");
             }
             assert!(coaching.contains("`WebFetch`, `Edit` was denied"));
         }
