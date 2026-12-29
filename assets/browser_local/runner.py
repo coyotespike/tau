@@ -32,18 +32,21 @@ Features:
 import argparse
 import base64
 import fcntl
+import hashlib
 import io
 import ipaddress
 import json
 import os
 import re
 import secrets
+import select
 import shutil
 import signal
 import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -69,7 +72,9 @@ DEFAULT_MAX_STEPS = 25
 DEFAULT_SCREENSHOT_MAX_DIM = 768
 DEFAULT_MAX_TOKENS = 2048
 DEFAULT_READ_TEXT_LIMIT = 6000
-DEFAULT_CONTEXT_CHAR_BUDGET = 44000
+DEFAULT_CONTEXT_CHAR_BUDGET = 36000
+DEFAULT_CONTEXT_TOKEN_BUDGET = 11500
+DEFAULT_COMPACT_TARGET_RATIO = 0.65
 MAX_BATCH_ACTIONS = 5
 BATCH_SETTLE_SECS = 0.20
 
@@ -594,6 +599,10 @@ def call_mlx_chat(
         "stream": False,
         "enable_thinking": enable_thinking,
         "chat_template_kwargs": {"enable_thinking": enable_thinking},
+        # Disable mlx_vlm.server automatic server-side compaction (triggers at 75% of max_kv_size
+        # and thrashes stateless chat_completions with 75-105s summary+uncached-prefill cycles).
+        # runner.py manages prefix-cache-friendly client-side compaction itself.
+        "context_management": [],
     }
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
@@ -681,25 +690,28 @@ def _compact_observation_text(text: str) -> str:
 def compact_messages_if_needed(
     messages: List[Dict[str, Any]],
     char_budget: int = DEFAULT_CONTEXT_CHAR_BUDGET,
+    last_prompt_tokens: int = 0,
+    token_budget: int = DEFAULT_CONTEXT_TOKEN_BUDGET,
 ) -> bool:
     """
-    Preserve append-only prefix caching while keeping total estimated prompt size
-    within context budget (~12K-14K tokens). Never alters messages[0] (system) or
-    the TASK prefix of messages[1]; compacts oldest middle user observations only
-    when total chars exceed `char_budget`.
+    Preserve append-only prefix caching while keeping total prompt size safely
+    within max_kv_size (~10K-11.5K tokens). Never alters messages[0] (system) or
+    the TASK prefix of messages[1]. Uses hysteresis (compacts down to ~65% of
+    budget in one pass) so subsequent turns remain append-only for APC reuse.
     """
-    if _estimate_messages_chars(messages) <= char_budget:
+    est_chars = _estimate_messages_chars(messages)
+    over_chars = est_chars > char_budget
+    over_tokens = token_budget > 0 and last_prompt_tokens > token_budget
+    if not over_chars and not over_tokens:
         return False
 
+    target_chars = int(min(char_budget, est_chars) * DEFAULT_COMPACT_TARGET_RATIO)
     compacted = False
-    # Keep messages[0] (system), messages[1] (initial TASK), and the last 4 messages intact first.
-    keep_tail_start = max(2, len(messages) - 4)
-    for idx in range(2, keep_tail_start):
-        if _estimate_messages_chars(messages) <= char_budget:
-            break
+
+    def _compact_msg_at(idx: int) -> bool:
         msg = messages[idx]
         if msg.get("role") != "user":
-            continue
+            return False
         content = msg.get("content")
         if isinstance(content, list):
             text_parts = [
@@ -708,19 +720,38 @@ def compact_messages_if_needed(
                 if isinstance(p, dict) and p.get("type") == "text"
             ]
             msg["content"] = _compact_observation_text("\n".join(text_parts)) + " [image dropped]"
-            compacted = True
-        elif isinstance(content, str) and len(content) > 260:
+            return True
+        if isinstance(content, str) and len(content) > 260 and not content.rstrip().endswith("[compacted earlier page observation]"):
             msg["content"] = _compact_observation_text(content)
+            return True
+        return False
+
+    # Keep messages[0] (system), messages[1] (initial TASK), and the last 4 messages intact first.
+    keep_tail_start = max(2, len(messages) - 4)
+    for idx in range(2, keep_tail_start):
+        if _estimate_messages_chars(messages) <= target_chars:
+            break
+        if _compact_msg_at(idx):
             compacted = True
 
-    # Secondary pass: drop any stale image from messages[1] or compact initial snapshot while preserving TASK.
-    if _estimate_messages_chars(messages) > char_budget and len(messages) > 1:
+    # Secondary pass: compact initial snapshot in messages[1] while preserving TASK.
+    if (_estimate_messages_chars(messages) > target_chars or (over_tokens and not compacted)) and len(messages) > 1:
         m1 = messages[1]
         c1 = m1.get("content")
         if isinstance(c1, str) and "<untrusted_page_content>" in c1:
             prefix, _ = c1.split("<untrusted_page_content>", 1)
             m1["content"] = f"{prefix.rstrip()}\n[compacted initial page snapshot]"
             compacted = True
+
+    # Safety valve: if still over hard char_budget (or dense token trigger with no reduction yet),
+    # compact up to len(messages) - 2 while always preserving the latest user observation.
+    if _estimate_messages_chars(messages) > char_budget or (over_tokens and not compacted):
+        hard_tail = max(2, len(messages) - 2)
+        for idx in range(keep_tail_start, hard_tail):
+            if _estimate_messages_chars(messages) <= target_chars and (not over_tokens or compacted):
+                break
+            if _compact_msg_at(idx):
+                compacted = True
 
     return compacted
 
@@ -3728,12 +3759,12 @@ def execute_action(
                 return _finish(
                     f"AT_TOP (scroll unchanged at scrollY={after['scrollY']}/{after['maxScrollY']} — "
                     f"do NOT scroll up again; use read_text or done)",
-                    {"noop_scroll": True, "boundary": "AT_TOP", "page_unchanged": True},
+                    {"noop_scroll": True, "boundary": "AT_TOP", "page_unchanged": True, "scroll_y": after["scrollY"]},
                 )
             return _finish(
                 f"AT_BOTTOM (scroll unchanged at scrollY={after['scrollY']}/{after['maxScrollY']} — "
                 f"do NOT scroll down again; use read_text or done)",
-                {"noop_scroll": True, "boundary": "AT_BOTTOM", "page_unchanged": True},
+                {"noop_scroll": True, "boundary": "AT_BOTTOM", "page_unchanged": True, "scroll_y": after["scrollY"]},
             )
 
         extra_flag = ""
@@ -3744,7 +3775,7 @@ def execute_action(
         return _finish(
             f"Scrolled {direction} by {delta}px (scrollY: {before['scrollY']} -> {after['scrollY']}, "
             f"maxScrollY={after['maxScrollY']}){extra_flag}",
-            {"noop_scroll": False},
+            {"noop_scroll": False, "scroll_y": after["scrollY"]},
         )
 
     if act == "wait":
@@ -3780,7 +3811,7 @@ def should_stop_batch_after_action(
     return None
 
 
-def print_summary(
+def format_summary_text(
     title: str,
     url: str,
     result: str,
@@ -3788,7 +3819,7 @@ def print_summary(
     tabs_before: int,
     tabs_after: int,
     error: str = "",
-) -> None:
+) -> str:
     tab_status = "clean" if tabs_before == tabs_after else "MISMATCH"
     lines = [
         f"Title: {title or '(none)'}",
@@ -3799,7 +3830,373 @@ def print_summary(
     ]
     if error:
         lines.append(f"Error: {error}")
-    print("\n".join(lines), flush=True)
+    return "\n".join(lines)
+
+
+def print_summary(
+    title: str,
+    url: str,
+    result: str,
+    steps: int,
+    tabs_before: int,
+    tabs_after: int,
+    error: str = "",
+) -> None:
+    print(
+        format_summary_text(
+            title=title,
+            url=url,
+            result=result,
+            steps=steps,
+            tabs_before=tabs_before,
+            tabs_after=tabs_after,
+            error=error,
+        ),
+        flush=True,
+    )
+
+
+def emit_stream_json_event(enabled: bool, event: Dict[str, Any]) -> None:
+    if not enabled:
+        return
+    print(json.dumps(event, ensure_ascii=False), flush=True)
+
+
+def build_stream_tool_input(
+    action_obj: Dict[str, Any],
+    exec_meta: Optional[Dict[str, Any]],
+    current_url: str,
+    scrubber: Optional[SecretScrubber] = None,
+) -> Dict[str, Any]:
+    """Build a secret-free, tau-label-friendly tool_use input payload for stream-json mode."""
+    act = str(action_obj.get("action") or "action")
+    meta = exec_meta or {}
+    out: Dict[str, Any] = {}
+
+    if act == "navigate":
+        url = str(action_obj.get("url") or current_url or "")[:160]
+        if url:
+            out["url"] = url
+    elif act == "read_text":
+        url = str((meta.get("read_text") or {}).get("url") or current_url or "")[:160]
+        offset = action_obj.get("offset", 0)
+        if url:
+            out["url"] = url
+        out["offset"] = offset
+    elif act == "click":
+        if action_obj.get("id") is not None:
+            out["command"] = f"id={action_obj.get('id')}"
+        elif action_obj.get("x") is not None and action_obj.get("y") is not None:
+            out["command"] = f"xy=({action_obj.get('x')},{action_obj.get('y')})"
+        else:
+            out["command"] = "click"
+    elif act == "type":
+        # Never emit typed text (could contain sensitive user input).
+        el_id = action_obj.get("id")
+        submit = bool(action_obj.get("submit", False))
+        out["command"] = f"id={el_id} submit={submit}"
+    elif act == "fill_1pw":
+        # Never emit 1Password secret values or item credentials.
+        el_id = action_obj.get("id")
+        field = str(action_obj.get("field") or "")[:32]
+        out["command"] = f"id={el_id} field={field}"
+    elif act == "scroll":
+        direction = str(action_obj.get("direction") or "down")
+        y_pos = meta.get("scroll_y")
+        out["command"] = f"{direction} y={y_pos}" if y_pos is not None else direction
+    elif act == "press_key":
+        out["command"] = str(action_obj.get("key") or "")[:32]
+    elif act == "select":
+        out["command"] = f"id={action_obj.get('id')}"
+    elif act in ("screenshot", "back", "wait", "list_1pw", "done", "blocked"):
+        if current_url:
+            out["url"] = str(current_url)[:160]
+        else:
+            out["command"] = act
+    else:
+        out["command"] = act
+
+    return scrubber.scrub_obj(out) if scrubber is not None else out
+
+
+def emit_stream_tool_use(
+    enabled: bool,
+    name: str,
+    tool_input: Dict[str, Any],
+    scrubber: Optional[SecretScrubber] = None,
+) -> None:
+    if not enabled:
+        return
+    safe_input = scrubber.scrub_obj(tool_input) if scrubber is not None else tool_input
+    emit_stream_json_event(
+        True,
+        {
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "name": name,
+                        "input": safe_input,
+                    }
+                ]
+            },
+        },
+    )
+
+
+
+CHECKPOINT_PATH_MARKERS: Tuple[str, ...] = (
+    "/checkpoint/continue",
+    "/checkpoint/challenge",
+    "/ap/cvf",
+    "/errors/validatecaptcha",
+    "/cdn-cgi/challenge-platform",
+    "/challenge/",
+    "/captcha",
+    "/bot-check",
+    "/botcheck",
+    "/verify-human",
+    "/human-verification",
+)
+
+
+def normalize_url_path(url: str) -> Tuple[str, str]:
+    """Return `(host_lower, normalized_path)` stripping query tokens and fragments."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ("", "")
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except Exception:
+        return ("", raw.lower())
+    host = (parsed.netloc or "").lower()
+    if not host:
+        return ("", raw.lower())
+    path = parsed.path or "/"
+    if path != "/":
+        path = path.rstrip("/") or "/"
+    return (host, path)
+
+
+def is_checkpoint_or_challenge_url(url: str) -> bool:
+    """Return True when `url` is a known sign-in/anti-bot checkpoint or challenge gate."""
+    host, path = normalize_url_path(url)
+    if not host:
+        return False
+    low_path = path.lower()
+    if low_path.endswith("/challenge"):
+        return True
+    return any(marker in low_path for marker in CHECKPOINT_PATH_MARKERS)
+
+
+def snapshot_fingerprint(snap: Dict[str, Any]) -> str:
+    """Compute a query-token-insensitive fingerprint of page identity and interactive state."""
+    host, path = normalize_url_path(str(snap.get("url") or ""))
+    title = str(snap.get("title") or "").strip().lower()
+    headings = [str(h).strip() for h in (snap.get("headings") or [])[:6]]
+    elements = [str(el).strip() for el in (snap.get("elements") or [])[:40]]
+    payload = json.dumps(
+        {"host": host, "path": path, "title": title, "headings": headings, "elements": elements},
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+class BrowserLoopDetector:
+    """Detects redirect-bounce loops (e.g. Amazon /checkpoint/continue) and stuck repeat clicks
+    so runner.py stops cleanly with `blocked` + `[NEEDS_HUMAN: ...]` before external watchdogs fire.
+    """
+
+    CHECKPOINT_BOUNCE_LIMIT = 2
+    FORCED_REDIRECT_BOUNCE_LIMIT = 2
+    REPEAT_ACTION_NO_PROGRESS_LIMIT = 3
+
+    def __init__(self) -> None:
+        self.checkpoint_hits: Dict[Tuple[str, str], int] = {}
+        self.forced_redirect_hits: Dict[Tuple[str, str], int] = {}
+        self.last_action_sig: Optional[Tuple[Any, ...]] = None
+        self.repeat_streak: int = 0
+
+    def observe_initial_page(self, url: str) -> None:
+        if is_checkpoint_or_challenge_url(url):
+            norm = normalize_url_path(url)
+            if norm[0]:
+                self.checkpoint_hits[norm] = max(self.checkpoint_hits.get(norm, 0), 1)
+
+    @staticmethod
+    def _single_action_signature(
+        actions: Sequence[Dict[str, Any]],
+        norm_before: Tuple[str, str],
+    ) -> Optional[Tuple[Any, ...]]:
+        if len(actions) != 1:
+            return None
+        a = actions[0]
+        act = str(a.get("action") or "")
+        if act == "click":
+            if a.get("id") is not None:
+                target = f"id={a.get('id')}"
+            elif a.get("x") is not None and a.get("y") is not None:
+                target = f"xy=({a.get('x')},{a.get('y')})"
+            else:
+                target = "click"
+            return ("click", target, norm_before)
+        if act == "navigate":
+            return ("navigate", normalize_url_path(str(a.get("url") or "")), norm_before)
+        if act == "press_key":
+            return ("press_key", str(a.get("key") or ""), norm_before)
+        if act == "select":
+            return ("select", f"id={a.get('id')}:{a.get('value')}", norm_before)
+        return None
+
+    def observe_step(
+        self,
+        actions: Sequence[Dict[str, Any]],
+        url_before: str,
+        fp_before: str,
+        url_after: str,
+        fp_after: str,
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """Inspect a completed step and return `(block_reason, warn_note)`."""
+        norm_before = normalize_url_path(url_before)
+        norm_after = normalize_url_path(url_after)
+        page_label = f"{norm_after[0]}{norm_after[1]}" if norm_after[0] else (url_after or "current page")
+
+        attempted_nav_or_interact = any(
+            a.get("action") in ("click", "navigate", "press_key", "select")
+            or (a.get("action") in ("type", "fill_1pw") and bool(a.get("submit")))
+            for a in actions
+        )
+
+        # 1. Checkpoint / anti-bot challenge redirect-bounce stop.
+        if attempted_nav_or_interact and is_checkpoint_or_challenge_url(url_after) and norm_after[0]:
+            prev = self.checkpoint_hits.get(norm_after, 0)
+            if prev == 0 and norm_before == norm_after:
+                prev = 1
+            count = prev + 1
+            self.checkpoint_hits[norm_after] = count
+            if count >= self.CHECKPOINT_BOUNCE_LIMIT:
+                return (
+                    f"Site checkpoint/verification redirect loop on {page_label} "
+                    f"(bounced back {count}x after navigation/click). Manual sign-in or human verification is required in Chrome.",
+                    None,
+                )
+            return (
+                None,
+                f"CHECKPOINT WARNING: Landed on site checkpoint/verification page ({page_label}). "
+                f"If sign-in or human verification is required, stop immediately with "
+                '{"action": "blocked", "reason": "..."} instead of repeating clicks.',
+            )
+
+        # 2. General forced redirect loop on explicit `navigate` away from the requested path.
+        for a in actions:
+            if a.get("action") == "navigate":
+                norm_target = normalize_url_path(str(a.get("url") or ""))
+                if norm_target[0] and norm_after[0] and norm_target != norm_after:
+                    count = self.forced_redirect_hits.get(norm_after, 0) + 1
+                    self.forced_redirect_hits[norm_after] = count
+                    if count >= self.FORCED_REDIRECT_BOUNCE_LIMIT:
+                        target_label = f"{norm_target[0]}{norm_target[1]}"
+                        return (
+                            f"Forced redirect loop: navigating to {target_label} repeatedly redirected to {page_label} ({count}x). "
+                            f"Account sign-in, anti-bot verification, or manual intervention is required.",
+                            None,
+                        )
+
+        # 3. Stuck consecutive repeat-click / repeat-action with no page progress.
+        sig = self._single_action_signature(actions, norm_before)
+        no_progress = (norm_after == norm_before) and (fp_after == fp_before)
+        if sig is not None and no_progress:
+            if sig == self.last_action_sig:
+                self.repeat_streak += 1
+            else:
+                self.last_action_sig = sig
+                self.repeat_streak = 1
+            if self.repeat_streak >= self.REPEAT_ACTION_NO_PROGRESS_LIMIT:
+                return (
+                    f"Repeat-action loop detected: {sig[0]} ({sig[1]}) repeated {self.repeat_streak}x on {page_label} "
+                    f"with no page progress. Stopping to avoid an infinite loop; manual check or sign-in may be required.",
+                    None,
+                )
+            if self.repeat_streak == self.REPEAT_ACTION_NO_PROGRESS_LIMIT - 1:
+                return (
+                    None,
+                    f"LOOP WARNING: {sig[0]} ({sig[1]}) repeated {self.repeat_streak}x with no page change on {page_label}. "
+                    f"Try a different action or stop cleanly with "
+                    '{"action": "blocked", "reason": "..."}.',
+                )
+        elif not no_progress:
+            self.last_action_sig = None
+            self.repeat_streak = 0
+
+        return (None, None)
+
+
+def start_stdout_disconnect_watcher(fd: int = 1):
+    """Monitor stdout pipe/socket for peer disconnect (e.g. `ssh -T` killed locally) and send
+    SIGTERM to self so in-flight HTTP inference aborts and `finally:` closes the Chrome tab cleanly.
+    Returns a `stop()` callback to disarm before normal exit.
+    """
+    if os.environ.get("TAU_DISABLE_PIPE_WATCHER", "").strip() == "1":
+        return lambda: None
+    try:
+        st = os.fstat(fd)
+    except OSError:
+        return lambda: None
+    if not (stat.S_ISFIFO(st.st_mode) or stat.S_ISSOCK(st.st_mode)):
+        return lambda: None
+
+    stop_ev = threading.Event()
+
+    def _watch() -> None:
+        try:
+            if hasattr(select, "kqueue"):
+                kq = select.kqueue()
+                try:
+                    ev = select.kevent(
+                        fd,
+                        filter=select.KQ_FILTER_WRITE,
+                        flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                    )
+                    kq.control([ev], 0)
+                    while not stop_ev.is_set():
+                        events = kq.control(None, 4, 0.5)
+                        for item in events:
+                            if item.flags & select.KQ_EV_EOF:
+                                if not stop_ev.is_set():
+                                    os.kill(os.getpid(), signal.SIGTERM)
+                                return
+                finally:
+                    try:
+                        kq.close()
+                    except OSError:
+                        pass
+            elif hasattr(select, "poll"):
+                poller = select.poll()
+                poller.register(fd, 0)
+                hup_mask = (
+                    getattr(select, "POLLERR", 0)
+                    | getattr(select, "POLLHUP", 0)
+                    | getattr(select, "POLLNVAL", 0)
+                )
+                while not stop_ev.is_set():
+                    events = poller.poll(500)
+                    for _, revents in events:
+                        if revents & hup_mask:
+                            if not stop_ev.is_set():
+                                os.kill(os.getpid(), signal.SIGTERM)
+                            return
+        except OSError:
+            return
+
+    t = threading.Thread(target=_watch, name="tau-stdout-watch", daemon=True)
+    t.start()
+
+    def _stop() -> None:
+        stop_ev.set()
+
+    return _stop
 
 
 def parse_args(argv: List[str]) -> argparse.Namespace:
@@ -3862,6 +4259,13 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
         default=None,
         help="Attach to an existing page target (exact CDP target id or unique http(s) URL prefix) instead of opening a new tab; the tab is detached, never closed",
     )
+    ap.add_argument(
+        "--stream-json",
+        dest="stream_json",
+        action="store_true",
+        default=False,
+        help="Emit tau-compatible stream-json tool_use and result events on stdout",
+    )
     ap.add_argument("prompt", nargs="*", help="Task prompt (positional or via stdin)")
     return ap.parse_args(argv)
 
@@ -3917,6 +4321,8 @@ def _resolve_op_config(args: argparse.Namespace) -> Dict[str, Any]:
 
 def main(argv: Optional[List[str]] = None) -> int:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))
 
     args = parse_args(argv if argv is not None else sys.argv[1:])
     prompt = resolve_prompt(args.prompt)
@@ -3928,6 +4334,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     ensure_private_state_dir(STATE_DIR)
     active_marker = STATE_DIR / f"active.{os.getpid()}"
     write_private_text(active_marker, f"{time.time():.3f}\n")
+    run_id = os.environ.get("TAU_BROWSER_RUN_ID", "").strip()
+    run_pid_marker = (
+        STATE_DIR / f"run.{run_id}.pid"
+        if (run_id and run_id.isalnum() and len(run_id) <= 64)
+        else None
+    )
+    stop_pipe_watcher = start_stdout_disconnect_watcher(1)
 
     tabs_before = -1
     tabs_after = -1
@@ -3970,6 +4383,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         # Append-only conversation messages for maximum RAM APC prefix-cache reuse.
         messages: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         last_action_summary = ""
+        last_prompt_tokens = 0
         consecutive_parse_errors = 0
         consecutive_noop_scrolls = 0
         last_img_size: Tuple[int, int] = (0, 0)
@@ -3978,11 +4392,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         complete_reads: Dict[str, Tuple[int, int]] = {}
 
         # Initial snapshot before Step 1 (text-only by default).
+        loop_detector = BrowserLoopDetector()
         snap, element_map = extract_full_snapshot(tab, scrubber=scrubber, marker_attr=run_dom_marker)
         viewport = snap.get("viewport") or {"width": 1280, "height": 900, "dpr": 1}
         final_url = snap.get("url") or final_url
         final_title = snap.get("title") or final_title
+        current_fp = snapshot_fingerprint(snap)
+        loop_detector.observe_initial_page(final_url)
         init_snap_txt = scrubber.scrub_text(format_snapshot(snap))
+        emit_stream_tool_use(
+            args.stream_json,
+            "browser_ready",
+            {"command": f"mlx:{active_server_port} cdp:{args.cdp_url}"},
+            scrubber=scrubber,
+        )
         messages.append(
             {
                 "role": "user",
@@ -4001,8 +4424,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         for step_idx in range(1, args.max_steps + 1):
             steps_taken = step_idx
-            if compact_messages_if_needed(messages):
-                log_err(f"step {step_idx}: compacted oldest middle observations to stay within context budget")
+            if compact_messages_if_needed(messages, last_prompt_tokens=last_prompt_tokens):
+                log_err(
+                    f"step {step_idx}: compacted oldest middle observations "
+                    f"(prev_prompt_tokens={last_prompt_tokens}, est_chars={_estimate_messages_chars(messages)})"
+                )
+                last_prompt_tokens = 0
             scrubber.scrub_messages(messages)
 
             cur_user_content = messages[-1].get("content")
@@ -4020,6 +4447,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 timeout=180.0,
                 state_dir=STATE_DIR,
             )
+            last_prompt_tokens = int(resp.get("prompt_tokens") or 0)
 
             strict_ok, actions, top_note, was_truncated, parse_err = parse_action_json(resp["content"])
             hit_pct = (
@@ -4080,15 +4508,30 @@ def main(argv: Optional[List[str]] = None) -> int:
                     log_err(f"step {step_idx}.{act_idx + 1} note: {scrubber.scrub_text(item_note.strip()[:120])}")
 
                 if act == "done":
+                    emit_stream_tool_use(
+                        args.stream_json,
+                        "browser_done",
+                        build_stream_tool_input(action_obj, None, final_url, scrubber=scrubber),
+                        scrubber=scrubber,
+                    )
                     final_result = scrubber.scrub_text(str(action_obj.get("answer") or "").strip()) or "Completed."
                     terminal_hit = True
                     break
 
                 if act == "blocked":
+                    emit_stream_tool_use(
+                        args.stream_json,
+                        "browser_blocked",
+                        build_stream_tool_input(action_obj, None, final_url, scrubber=scrubber),
+                        scrubber=scrubber,
+                    )
                     reason = scrubber.scrub_text(
                         str(action_obj.get("reason") or "Blocked by site gate or user input required.").strip()
                     )
-                    final_result = f"Blocked: {reason}"
+                    if "[NEEDS_HUMAN:" in reason.upper():
+                        final_result = f"Blocked: {reason}"
+                    else:
+                        final_result = f"Blocked: {reason}\n[NEEDS_HUMAN: browser_gate | {reason}]"
                     terminal_hit = True
                     break
 
@@ -4113,6 +4556,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 exec_note = scrubber.scrub_text(exec_note)
                 batch_logs.append(exec_note)
                 log_err(f"step {step_idx}.{act_idx + 1} exec: {exec_note}")
+                emit_stream_tool_use(
+                    args.stream_json,
+                    f"browser_{act}",
+                    build_stream_tool_input(action_obj, exec_meta, final_url, scrubber=scrubber),
+                    scrubber=scrubber,
+                )
 
                 if exec_meta.get("noop_scroll"):
                     consecutive_noop_scrolls += 1
@@ -4167,11 +4616,44 @@ def main(argv: Optional[List[str]] = None) -> int:
             batch_logs = [scrubber.scrub_text(line) for line in batch_logs]
             last_action_summary = "\n".join(f"- {line}" for line in batch_logs) if batch_logs else "- (no-op)"
 
+            fp_before_batch = current_fp
+            need_fresh_snap = (
+                (request_screenshot and final_url and final_url != "about:blank")
+                or (read_text_payload is None and list_1pw_payload is None and not all_page_unchanged)
+            )
+            if need_fresh_snap:
+                snap, element_map = extract_full_snapshot(tab, scrubber=scrubber, marker_attr=run_dom_marker)
+                viewport = snap.get("viewport") or viewport
+                final_url = snap.get("url") or final_url
+                final_title = snap.get("title") or final_title
+                current_fp = snapshot_fingerprint(snap)
+
+            block_reason, loop_warn = loop_detector.observe_step(
+                actions,
+                url_before_batch,
+                fp_before_batch,
+                final_url,
+                current_fp,
+            )
+            if block_reason:
+                safe_block = scrubber.scrub_text(block_reason)
+                log_err(f"step {step_idx}: loop/bounce stop triggered: {safe_block}")
+                emit_stream_tool_use(
+                    args.stream_json,
+                    "browser_blocked",
+                    {"url": str(final_url)[:160], "command": safe_block[:120]},
+                    scrubber=scrubber,
+                )
+                final_result = f"Blocked: {safe_block}\n[NEEDS_HUMAN: browser_gate | {safe_block}]"
+                break
+
             if step_idx >= args.max_steps:
                 continue
 
             next_step = step_idx + 1
             warn_lines: List[str] = []
+            if loop_warn:
+                warn_lines.append(loop_warn)
             if consecutive_noop_scrolls >= 2:
                 warn_lines.append(
                     f"HARD STOP WARNING: {consecutive_noop_scrolls} consecutive no-op scrolls at page boundary! "
@@ -4184,11 +4666,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             warn_block = ("\n\n" + "\n".join(warn_lines)) if warn_lines else ""
 
             if request_screenshot and final_url and final_url != "about:blank":
-                # Refresh snapshot so IDs match the on-demand screenshot cleanly.
-                snap, element_map = extract_full_snapshot(tab, scrubber=scrubber, marker_attr=run_dom_marker)
-                viewport = snap.get("viewport") or viewport
-                final_url = snap.get("url") or final_url
-                final_title = snap.get("title") or final_title
                 img_b64, img_w, img_h = capture_resized_screenshot_b64(tab, max_dim=args.screenshot_max_dim)
                 last_img_size = (img_w, img_h)
                 snap_txt = scrubber.scrub_text(format_snapshot(snap))
@@ -4269,10 +4746,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                     }
                 )
             else:
-                snap, element_map = extract_full_snapshot(tab, scrubber=scrubber, marker_attr=run_dom_marker)
-                viewport = snap.get("viewport") or viewport
-                final_url = snap.get("url") or final_url
-                final_title = snap.get("title") or final_title
                 snap_txt = scrubber.scrub_text(format_snapshot(snap))
                 messages.append(
                     {
@@ -4315,10 +4788,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             tabs_after = count_cdp_page_tabs(args.cdp_url)
             if tabs_before >= 0 and tabs_after >= 0 and tabs_after != tabs_before:
                 log_err(f"warning: tab count mismatch before={tabs_before} after={tabs_after}")
+        stop_pipe_watcher()
         try:
             active_marker.unlink(missing_ok=True)
         except OSError:
             pass
+        if run_pid_marker is not None:
+            try:
+                run_pid_marker.unlink(missing_ok=True)
+            except OSError:
+                pass
         touch_activity(STATE_DIR)
 
     elapsed_s = time.perf_counter() - t_start
@@ -4326,17 +4805,41 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if tabs_before == -1 and final_error:
         print(f"Error: {final_error}", file=sys.stderr, flush=True)
+        if args.stream_json:
+            emit_stream_json_event(
+                True,
+                {"type": "result", "is_error": True, "result": f"Error: {final_error}"},
+            )
         return 1
 
-    print_summary(
-        title=final_title,
-        url=final_url,
-        result=final_result,
-        steps=steps_taken,
-        tabs_before=tabs_before,
-        tabs_after=tabs_after,
-        error=final_error,
-    )
+    if args.stream_json:
+        summary_text = format_summary_text(
+            title=final_title,
+            url=final_url,
+            result=final_result,
+            steps=steps_taken,
+            tabs_before=tabs_before,
+            tabs_after=tabs_after,
+            error=final_error,
+        )
+        emit_stream_json_event(
+            True,
+            {
+                "type": "result",
+                "is_error": bool(final_error and not final_result),
+                "result": summary_text,
+            },
+        )
+    else:
+        print_summary(
+            title=final_title,
+            url=final_url,
+            result=final_result,
+            steps=steps_taken,
+            tabs_before=tabs_before,
+            tabs_after=tabs_after,
+            error=final_error,
+        )
     return 1 if final_error and not final_result else 0
 
 

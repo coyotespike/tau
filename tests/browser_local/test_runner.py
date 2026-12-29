@@ -198,5 +198,138 @@ class LegacyStateDirTests(unittest.TestCase):
                 os.chmod(legacy, 0o700)
 
 
+
+class LoopAndDisconnectTests(unittest.TestCase):
+    def _snap(self, url, title="Amazon", elements=None):
+        return {
+            "url": url,
+            "title": title,
+            "headings": [],
+            "elements": elements if elements is not None else ['[1] a "Home"', '[3] a "Sign in"'],
+        }
+
+    def test_checkpoint_redirect_bounce_stops_at_second_hit(self):
+        det = runner.BrowserLoopDetector()
+        cart_url = "https://www.amazon.com/gp/cart/view.html"
+        cp1 = "https://www.amazon.com/checkpoint/continue?token=v1.AAA"
+        cp2 = "https://www.amazon.com/checkpoint/continue?token=v1.BBB"
+        fp0 = runner.snapshot_fingerprint(self._snap("about:blank", title="", elements=[]))
+        fp_cp1 = runner.snapshot_fingerprint(self._snap(cp1))
+        fp_cp2 = runner.snapshot_fingerprint(self._snap(cp2))
+        self.assertEqual(fp_cp1, fp_cp2, "query token rotation must not change snapshot fingerprint")
+
+        # Step 1: navigate to cart -> redirected to /checkpoint/continue (warn, allow 1st landing)
+        block1, warn1 = det.observe_step(
+            [{"action": "navigate", "url": cart_url}],
+            "about:blank",
+            fp0,
+            cp1,
+            fp_cp1,
+        )
+        self.assertIsNone(block1)
+        self.assertIsNotNone(warn1)
+        self.assertIn("CHECKPOINT WARNING", warn1)
+
+        # Step 2: click id=3 -> bounced back to /checkpoint/continue with new token -> IMMEDIATE STOP
+        block2, warn2 = det.observe_step(
+            [{"action": "click", "id": 3}],
+            cp1,
+            fp_cp1,
+            cp2,
+            fp_cp2,
+        )
+        self.assertIsNotNone(block2)
+        self.assertIn("checkpoint/continue", block2)
+        self.assertIsNone(warn2)
+
+    def test_forced_navigate_redirect_loop_stops_at_second_redirect(self):
+        det = runner.BrowserLoopDetector()
+        wall1 = "https://shop.example/auth-gate?next=1"
+        wall2 = "https://shop.example/auth-gate?next=2"
+        fp0 = runner.snapshot_fingerprint(self._snap("about:blank", title="", elements=[]))
+        fp_w = runner.snapshot_fingerprint(self._snap(wall1, title="Sign in"))
+
+        block1, _ = det.observe_step(
+            [{"action": "navigate", "url": "https://shop.example/cart"}],
+            "about:blank",
+            fp0,
+            wall1,
+            fp_w,
+        )
+        self.assertIsNone(block1)
+
+        block2, _ = det.observe_step(
+            [{"action": "navigate", "url": "https://shop.example/dp/B001"}],
+            wall1,
+            fp_w,
+            wall2,
+            fp_w,
+        )
+        self.assertIsNotNone(block2)
+        self.assertIn("Forced redirect loop", block2)
+
+    def test_repeat_click_no_progress_stops_at_third_and_allows_dom_progress(self):
+        det = runner.BrowserLoopDetector()
+        url = "https://shop.example/item"
+        fp_same = runner.snapshot_fingerprint(self._snap(url, elements=['[3] button "Add"']))
+
+        # Legitimate "+" clicks changing DOM quantity must NEVER trigger loop stop
+        for qty in range(1, 6):
+            fp_before = runner.snapshot_fingerprint(self._snap(url, elements=[f'[5] input "Qty" = {qty}']))
+            fp_after = runner.snapshot_fingerprint(self._snap(url, elements=[f'[5] input "Qty" = {qty + 1}']))
+            b, w = det.observe_step([{"action": "click", "id": 5}], url, fp_before, url, fp_after)
+            self.assertIsNone(b)
+            self.assertIsNone(w)
+
+        # Stuck identical click with unchanged fingerprint: 1st ok, 2nd warns, 3rd stops cleanly
+        b1, w1 = det.observe_step([{"action": "click", "id": 3}], url, fp_same, url, fp_same)
+        self.assertIsNone(b1)
+        self.assertIsNone(w1)
+
+        b2, w2 = det.observe_step([{"action": "click", "id": 3}], url, fp_same, url, fp_same)
+        self.assertIsNone(b2)
+        self.assertIsNotNone(w2)
+        self.assertIn("LOOP WARNING", w2)
+
+        b3, w3 = det.observe_step([{"action": "click", "id": 3}], url, fp_same, url, fp_same)
+        self.assertIsNotNone(b3)
+        self.assertIn("Repeat-action loop detected", b3)
+        self.assertIsNone(w3)
+
+    def test_stdout_disconnect_watcher_terminates_on_pipe_close(self):
+        child_code = (
+            "import signal, sys, time; "
+            f"sys.path.insert(0, {str(ASSETS)!r}); "
+            "import runner; "
+            "signal.signal(signal.SIGTERM, lambda *_: sys.exit(143)); "
+            "stop = runner.start_stdout_disconnect_watcher(1); "
+            "print('READY', flush=True); "
+            "time.sleep(30)"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", child_code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            assert proc.stdout is not None
+            ready = proc.stdout.readline()
+            self.assertEqual(ready.strip(), b"READY")
+            t0 = time.monotonic()
+            proc.stdout.close()
+            rc = proc.wait(timeout=4.0)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(rc, 143, f"expected clean SIGTERM exit 143, got {rc}")
+            self.assertLess(elapsed, 2.0, f"disconnect watcher took too long: {elapsed:.2f}s")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+
+
 if __name__ == "__main__":
     unittest.main()

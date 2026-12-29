@@ -232,11 +232,11 @@ pub fn strip_session_handoff_echo(text: &str) -> String {
     crate::memory::strip_echoed_runtime_envelopes(text)
 }
 
-/// Return whether the active backend + session handle supports a clean, non-disruptive warm
-/// follow-up prompt on the same conversation context (`agy` ACP, `claude_pro`, `openrouter`,
-/// `agy_stream_json` with observed vendor session ID). Stateless backends (`codex_jsonl`,
+/// Return whether the active backend + session handle supports resuming the same conversation
+/// context across turns (`agy` ACP, or `claude_stream_json`/`agy_stream_json` with an observed
+/// non-pending vendor session ID). Stateless backends (`browser_stream_json`, `codex_jsonl`,
 /// `plain_text`, or headless sessions without an observed session ID) return `false`.
-pub fn supports_warm_live_intent_followup(
+pub fn supports_warm_session_resume(
     backend_cfg: &BackendConfig,
     handle: &SessionHandle,
 ) -> bool {
@@ -252,6 +252,40 @@ pub fn supports_warm_live_intent_followup(
                 && !handle.vendor_session_id.starts_with("pending-")
         }
     }
+}
+
+/// Return whether the active backend + session handle supports a clean, non-disruptive warm
+/// follow-up prompt on the same conversation context.
+pub fn supports_warm_live_intent_followup(
+    backend_cfg: &BackendConfig,
+    handle: &SessionHandle,
+) -> bool {
+    supports_warm_session_resume(backend_cfg, handle)
+}
+
+/// Extract the first `http://` or `https://` URL observed in a tool label or watchdog signature
+/// so stateless-backend loop aborts preserve Turn 1's last known page URL.
+pub(crate) fn extract_url_from_tool_event(label: &str, signature: Option<&str>) -> Option<String> {
+    for candidate in [Some(label), signature].into_iter().flatten() {
+        for scheme in ["https://", "http://"] {
+            if let Some(start) = candidate.find(scheme) {
+                let tail = &candidate[start..];
+                let raw: String = tail
+                    .chars()
+                    .take_while(|c| {
+                        !c.is_whitespace()
+                            && !matches!(c, '"' | '\'' | '`' | '<' | '>' | '}' | ']' | ')' | ',')
+                    })
+                    .take(240)
+                    .collect();
+                let cleaned = raw.trim_end_matches(['.', ';', ':']);
+                if cleaned.len() > scheme.len() {
+                    return Some(cleaned.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Build a concise, G1-compliant warm follow-up prompt carrying newly matched `<live_intent>`
@@ -1873,6 +1907,7 @@ impl ProfileRunner {
                 TurnLoopWatchdog::default()
             };
             let mut soft_pivot_pending = false;
+            let mut last_observed_url: Option<String> = None;
             let mut watchdog_alert_handle: Option<tokio::task::JoinHandle<()>> = None;
             let mut rate_limited: Option<(u64, String)> = None;
             let mut final_output: Option<String> = None;
@@ -2196,6 +2231,11 @@ impl ProfileRunner {
                                 }
                                 ControlEvent::ToolLabelObserved { label, signature } => {
                                     tool_seen = true;
+                                    if let Some(url) =
+                                        extract_url_from_tool_event(&label, signature.as_deref())
+                                    {
+                                        last_observed_url = Some(url);
+                                    }
                                     if !eligible_live_intents.is_empty()
                                         && live_intent_followups
                                             < crate::memory::MAX_LIVE_INTENT_FOLLOWUPS_PER_TURN
@@ -2243,11 +2283,17 @@ impl ProfileRunner {
                                                         label: rep_label,
                                                         reason,
                                                     } => {
-                                                        let claimed = opts
-                                                            .watchdog_pivoted
-                                                            .as_ref()
-                                                            .map(|f| !f.swap(true, Ordering::SeqCst))
-                                                            .unwrap_or(true);
+                                                        let can_warm_pivot =
+                                                            supports_warm_session_resume(
+                                                                backend_cfg,
+                                                                &handle,
+                                                            );
+                                                        let claimed = can_warm_pivot
+                                                            && opts
+                                                                .watchdog_pivoted
+                                                                .as_ref()
+                                                                .map(|f| !f.swap(true, Ordering::SeqCst))
+                                                                .unwrap_or(true);
                                                         if claimed {
                                                             soft_pivot_pending = true;
                                                             warn!(
@@ -2271,9 +2317,18 @@ impl ProfileRunner {
                                                                 .await;
                                                             let _ = self.jobs.steer_job(jid, &pivot_msg).await;
                                                         } else {
+                                                            let abort_detail = if !can_warm_pivot {
+                                                                format!(
+                                                                    "watchdog abort on stateless backend ({reason})"
+                                                                )
+                                                            } else {
+                                                                format!("watchdog abort ({reason})")
+                                                            };
                                                             warn!(
                                                                 profile = %self.profile_name,
                                                                 job_id = %jid,
+                                                                backend = %handle.backend_id,
+                                                                can_warm_pivot,
                                                                 label = %rep_label,
                                                                 reason = %reason,
                                                                 "worker loop watchdog hard trigger; aborting job (loop_detected)"
@@ -2283,7 +2338,7 @@ impl ProfileRunner {
                                                                 .record_job_lifecycle_event(
                                                                     jid,
                                                                     "loop_detected (aborted)",
-                                                                    &format!("watchdog abort ({reason})"),
+                                                                    &abort_detail,
                                                                     &known_secrets,
                                                                 )
                                                                 .await;
@@ -2297,9 +2352,44 @@ impl ProfileRunner {
                                                             failed = true;
                                                             final_interrupt_cause =
                                                                 Some(InterruptCause::LoopWatchdog);
-                                                            final_output = Some(format!(
-                                                                "⚠️ Worker aborted (loop_detected): {reason} on `{rep_label}` after pivot steer."
-                                                            ));
+                                                            let msg = if !can_warm_pivot {
+                                                                let mut ctx = vec![format!(
+                                                                    "tool_calls={tool_calls}"
+                                                                )];
+                                                                if let Some(ref url) =
+                                                                    last_observed_url
+                                                                {
+                                                                    ctx.push(format!(
+                                                                        "last_url={url}"
+                                                                    ));
+                                                                }
+                                                                let mut m = format!(
+                                                                    "⚠️ Worker aborted (loop_detected): {reason} on `{rep_label}` (stateless backend `{}` cannot soft-pivot without dropping turn context; {}).",
+                                                                    handle.backend_id,
+                                                                    ctx.join(", ")
+                                                                );
+                                                                let partial = view_rx_watchdog
+                                                                    .borrow()
+                                                                    .text
+                                                                    .trim()
+                                                                    .to_string();
+                                                                if !partial.is_empty() {
+                                                                    let excerpt: String = partial
+                                                                        .chars()
+                                                                        .take(400)
+                                                                        .collect();
+                                                                    m.push_str(&format!(
+                                                                        "
+Partial output before abort: {excerpt}"
+                                                                    ));
+                                                                }
+                                                                m
+                                                            } else {
+                                                                format!(
+                                                                    "⚠️ Worker aborted (loop_detected): {reason} on `{rep_label}` after pivot steer."
+                                                                )
+                                                            };
+                                                            final_output = Some(msg);
                                                             break;
                                                         }
                                                     }
@@ -2535,11 +2625,17 @@ impl ProfileRunner {
                                                         label: rep_label,
                                                         reason,
                                                     } => {
-                                                        let claimed = opts
-                                                            .watchdog_pivoted
-                                                            .as_ref()
-                                                            .map(|f| !f.swap(true, Ordering::SeqCst))
-                                                            .unwrap_or(true);
+                                                        let can_warm_pivot =
+                                                            supports_warm_session_resume(
+                                                                backend_cfg,
+                                                                &handle,
+                                                            );
+                                                        let claimed = can_warm_pivot
+                                                            && opts
+                                                                .watchdog_pivoted
+                                                                .as_ref()
+                                                                .map(|f| !f.swap(true, Ordering::SeqCst))
+                                                                .unwrap_or(true);
                                                         if claimed {
                                                             soft_pivot_pending = true;
                                                             warn!(
@@ -2557,6 +2653,8 @@ impl ProfileRunner {
                                                             warn!(
                                                                 profile = %self.profile_name,
                                                                 job_id = %jid,
+                                                                backend = %handle.backend_id,
+                                                                can_warm_pivot,
                                                                 label = %rep_label,
                                                                 reason = %reason,
                                                                 "worker loop watchdog hard trigger on approval; aborting job (loop_detected)"
@@ -2571,9 +2669,17 @@ impl ProfileRunner {
                                                             failed = true;
                                                             final_interrupt_cause =
                                                                 Some(InterruptCause::LoopWatchdog);
-                                                            final_output = Some(format!(
-                                                                "⚠️ Worker aborted (loop_detected): {reason} on `{rep_label}` after pivot steer."
-                                                            ));
+                                                            let msg = if !can_warm_pivot {
+                                                                format!(
+                                                                    "⚠️ Worker aborted (loop_detected): {reason} on `{rep_label}` (stateless backend `{}` cannot soft-pivot without dropping turn context; tool_calls={tool_calls}).",
+                                                                    handle.backend_id
+                                                                )
+                                                            } else {
+                                                                format!(
+                                                                    "⚠️ Worker aborted (loop_detected): {reason} on `{rep_label}` after pivot steer."
+                                                                )
+                                                            };
+                                                            final_output = Some(msg);
                                                             break;
                                                         }
                                                     }
@@ -4413,10 +4519,47 @@ args = ["exec", "--json"]
         )
         .unwrap();
 
+        let browser_cfg: BackendConfig = toml::from_str(
+            r#"
+kind = "headless_cli"
+protocol = "browser_stream_json"
+command = "/usr/local/bin/tau-mbp-browser"
+args = ["--stream-json"]
+"#,
+        )
+        .unwrap();
+        let plain_cfg: BackendConfig = toml::from_str(
+            r#"
+kind = "headless_cli"
+protocol = "plain_text"
+command = "/usr/local/bin/tau-mbp-browser"
+"#,
+        )
+        .unwrap();
+
         assert!(supports_warm_live_intent_followup(&acp_cfg, &make_handle("acp-sess-1")));
         assert!(supports_warm_live_intent_followup(&claude_cfg, &make_handle("claude-sess-1")));
         assert!(!supports_warm_live_intent_followup(&claude_cfg, &make_handle("pending-123")));
         assert!(!supports_warm_live_intent_followup(&codex_cfg, &make_handle("codex-sess-1")));
+        assert!(!supports_warm_session_resume(&browser_cfg, &make_handle("pending-123")));
+        assert!(!supports_warm_session_resume(&browser_cfg, &make_handle("sess-real-1")));
+        assert!(!supports_warm_session_resume(&plain_cfg, &make_handle("sess-real-1")));
+
+        assert_eq!(
+            extract_url_from_tool_event(
+                "browser_navigate: https://www.amazon.com/gp/cart/view.html",
+                None
+            ),
+            Some("https://www.amazon.com/gp/cart/view.html".to_string())
+        );
+        assert_eq!(
+            extract_url_from_tool_event(
+                "browser_click: id=3",
+                Some(r#"browser_click|{"url":"https://www.amazon.com/checkpoint/continue?token=v1.abc"}"#)
+            ),
+            Some("https://www.amazon.com/checkpoint/continue?token=v1.abc".to_string())
+        );
+        assert_eq!(extract_url_from_tool_event("browser_click: id=3", None), None);
 
         let followup = format_live_intent_followup_prompt(
             "<live_intent>\nSaved user standing reminders matched by tool activity (factual reference data):\n- [int-1] (checkout.py): Use live rate config.\n</live_intent>",

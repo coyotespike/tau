@@ -2126,3 +2126,109 @@ default_chat_id = 123456789
 
     tg.handle.abort();
 }
+
+
+#[tokio::test]
+async fn stateless_browser_stream_json_watchdog_hard_aborts_without_soft_pivot_or_context_loss() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, _ws) = build_test_config(
+        &tmp,
+        r#"
+[backends.mock_browser]
+kind = "headless_cli"
+protocol = "browser_stream_json"
+command = "/bin/true"
+allowed_origins = ["telegram", "delegate", "trigger", "kanban"]
+"#,
+    );
+    let db = Db::open(&cfg.state_db_path).unwrap();
+    let tg = MockTgServer::start().await;
+
+    let browser_loop_tools: Vec<(String, String)> = vec![
+        (
+            "browser_navigate: https://www.amazon.com/gp/cart/view.html".into(),
+            r#"browser_navigate|{"url":"https://www.amazon.com/gp/cart/view.html"}"#.into(),
+        ),
+        (
+            "browser_click: id=3".into(),
+            r#"browser_click|{"command":"id=3"}"#.into(),
+        ),
+        (
+            "browser_click: id=3".into(),
+            r#"browser_click|{"command":"id=3"}"#.into(),
+        ),
+        (
+            "browser_click: id=3".into(),
+            r#"browser_click|{"command":"id=3"}"#.into(),
+        ),
+        (
+            "browser_click: id=3".into(),
+            r#"browser_click|{"command":"id=3"}"#.into(),
+        ),
+    ];
+
+    let backend = ScriptedBackend::new(
+        "mock_browser",
+        vec![ScriptedTurn::LoopToolsUntilCancel {
+            tools: browser_loop_tools,
+        }],
+    );
+    let mut backends: HashMap<String, Arc<dyn AgentBackend>> = HashMap::new();
+    backends.insert("mock_backend".into(), ScriptedBackend::new("mock_backend", vec![]));
+    backends.insert("mock_browser".into(), backend.clone());
+    let jobs = Arc::new(JobManager::new(db.clone(), 2));
+    let _runner = ProfileRunner::new_with_jobs(
+        "dev".into(),
+        cfg.raw.profiles["dev"].clone(),
+        Arc::clone(&cfg),
+        db.clone(),
+        Arc::new(backends),
+        Some(Arc::clone(&tg.client)),
+        Arc::clone(&jobs),
+    );
+
+    let acc = jobs
+        .submit(DelegateRequest {
+            profile_name: "dev".into(),
+            prompt: "Check Amazon cart".into(),
+            attachments: vec![],
+            chat_id: 123456789,
+            thread_id: None,
+            workspace: None,
+            backend_override: Some("mock_browser".into()),
+            notify: false,
+            origin: "delegate".into(),
+            verify_cmd: None,
+            done_when: None,
+            max_nudges: Some(0),
+            retry_of: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let row = wait_job_terminal(&db, &acc.job_id, Duration::from_secs(8)).await;
+    assert_eq!(row.status, "failed");
+    let report = row.result_preview.as_deref().unwrap_or("");
+    assert!(
+        report.contains("loop_detected"),
+        "stateless watchdog abort must report loop_detected; got: {report}"
+    );
+    assert!(
+        report.contains("stateless backend"),
+        "stateless watchdog abort must explain why SoftPivot was skipped; got: {report}"
+    );
+    assert!(
+        report.contains("https://www.amazon.com/gp/cart/view.html"),
+        "stateless watchdog abort must preserve Turn 1 last_url; got: {report}"
+    );
+
+    let rec = backend.recorded_prompts().await;
+    assert_eq!(
+        rec.len(),
+        1,
+        "stateless browser_stream_json backend must NOT run a Turn 2 SoftPivot steer"
+    );
+
+    tg.handle.abort();
+}

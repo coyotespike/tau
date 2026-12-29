@@ -1889,6 +1889,13 @@ impl JobManager {
                             }
                         };
 
+                        let can_warm_resume = warm_session
+                            .as_ref()
+                            .zip(runner.config.raw.backends.get(&used_backend))
+                            .is_some_and(|(s, cfg)| {
+                                crate::session::supports_warm_session_resume(cfg, s)
+                            });
+
                         if let Some((steer_msg, updated_preview)) = next_steer {
                             current_preview = updated_preview.clone();
                             let _ = manager
@@ -1898,16 +1905,35 @@ impl JobManager {
                                     updated_preview,
                                 )
                                 .await;
-                            info!(
-                                profile = %profile_name,
-                                job_id = %job_id_bg,
-                                vendor_session_id = ?warm_session.as_ref().map(|s| s.vendor_session_id.as_str()),
-                                "continuing background job on warm session with steered prompt"
-                            );
-                            current_input = PromptInput {
-                                text: steer_msg,
-                                attachments: Vec::new(),
-                            };
+                            if can_warm_resume {
+                                info!(
+                                    profile = %profile_name,
+                                    job_id = %job_id_bg,
+                                    vendor_session_id = ?warm_session.as_ref().map(|s| s.vendor_session_id.as_str()),
+                                    "continuing background job on warm session with steered prompt"
+                                );
+                                current_input = PromptInput {
+                                    text: steer_msg,
+                                    attachments: Vec::new(),
+                                };
+                            } else {
+                                info!(
+                                    profile = %profile_name,
+                                    job_id = %job_id_bg,
+                                    backend = %used_backend,
+                                    "continuing stateless background job with original task + steered update"
+                                );
+                                current_input = PromptInput {
+                                    text: format!(
+                                        "{}
+
+[Steer update — previous stateless attempt was interrupted]
+{}",
+                                        initial_input.text, steer_msg
+                                    ),
+                                    attachments: initial_input.attachments.clone(),
+                                };
+                            }
                             continue;
                         }
 
@@ -1978,7 +2004,7 @@ impl JobManager {
                             // and the worker exited with empty final text (no cold replay of side effects).
                             if job_tool_calls > 0
                                 && !nudged_empty_after_tools
-                                && warm_session.is_some()
+                                && can_warm_resume
                                 && !manager.is_shutting_down()
                                 && remaining_after >= 30
                             {
