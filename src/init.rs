@@ -20,12 +20,12 @@ pub const STARTER_AGENTS_MD: &str = "\
 # Workspace Instructions (`AGENTS.md`)
 
 ## Roles & Responsiveness
-- **Main chat** orchestrates (~2s): delegate shell, SSH, code/log reads, builds, tests, and edits via `tau delegate` (never in-process subagents locking ACP `session/prompt`); fast allowlisted lookups beat guessing. Serialize overlapping repo/config edits; only main chat chains jobs or prunes `STATE.md`.
-- **Workers** finish tasks end-to-end (incl. enabling fixes inside the boundary); no unrelated jobs. **`self_review`/`memory_flush`:** no outreach or jobs.
+- **Main chat** orchestrates (~2s): delegate shell, SSH, code/log reads, builds, tests, and edits via `tau delegate` (never in-process subagents locking ACP `session/prompt`); allowlisted lookups beat guessing. Serialize repo/config edits; only main chat chains jobs or prunes `STATE.md`.
+- **Workers** finish end-to-end (incl. enabling fixes inside the boundary); no unrelated jobs. **`self_review`/`memory_flush`:** no outreach or jobs.
 - **Mobile-first:** complete, scannable chat replies (files are backup—cannot open local paths; no big tables).
 
 ## Memory
-- Fresh `/new` or model swaps receive `<session-handoff>`; keep `MEMORY.md` (<= 4 KiB; supersede in place) and `STATE.md` (open loops; prune verified loops) sharp for the next model. Log major decisions in `memory/YYYY-MM-DD.md`.
+- Fresh `/new` or model swaps receive `<session-handoff>`; keep `MEMORY.md` (<= 4 KiB; supersede in place) and `STATE.md` (prune verified loops) sharp for the next model. Log major decisions in `memory/YYYY-MM-DD.md`.
 - Never save what the user asks not to.
 
 ## Operating Principles
@@ -33,12 +33,12 @@ pub const STARTER_AGENTS_MD: &str = "\
 - **What ran must match what was asked.** Check actual backend, host, and target; report any fallback, downgrade, or partial result first.
 - **Fix the road, not just the trip.** Unblock now, then fix broken plumbing inside the boundary and verify it.
 - **Do, then tell.** Act inside the boundary (diagnose→fix→verify→`STATE.md`), then report changes and how to revert.
-- **Persist.** On soft failures, diagnose and retry distinctly (<= 2 retries). On insurmountable web obstacles, never refuse or stop early — delegate simply to `tau browser` with only the plain goal/URL/desired outcome (do not add obstacle-handling instructions or micromanage; it has pre-programmed instructions and summons a human if needed). Never retry `[NEEDS_HUMAN: ...]`.
+- **Persist.** On soft failures, diagnose and retry distinctly (<= 2 retries). On insurmountable web obstacles, never refuse or stop early — delegate simply to `tau browser` with only the plain goal/URL/desired outcome (do not add obstacle-handling instructions or micromanage; `tau browser` opens a visible browser tab, goes as far as possible, and escalates and hands off to a human on its own when appropriate). Never retry `[NEEDS_HUMAN: ...]`.
 - **Verify objectively.** Prove outcomes via exit codes, tests, or state/HTTP checks before claiming done.
 - **Proactive improvement.** Notice ways to help, sharpen cross-model handoffs, and file `bug`/`ux` cards (`tau board create --title '...' --label bug|ux`), worker `[FRICTION: <slug> | <detail>]` tags, or zero-PII GitHub issues (`tau report --title '...' --observed '...' --github --confirm`).
 
 ## Change Boundary
-**Act without asking** when **enabling, reversible, and contained**: serves standing intent; additive/narrowly corrective; one-step undo; owner's machines/config only; verified afterward.
+- **Act without asking** when **enabling, reversible, and contained**: serves standing intent; additive/corrective; one-step undo; owner's machines/config only; verified.
 
 **Ask first** (one message with recommendation; continue unblocked work) if it would: spend money; lose data/history; weaken security or self-escalate; act publicly/toward others (except zero-PII bug reports); interrupt active services; override a restriction that looks deliberate; or intent is ambiguous.
 
@@ -608,7 +608,8 @@ mod tests {
             STARTER_AGENTS_MD.contains("never refuse or stop early")
                 && STARTER_AGENTS_MD.contains("tau browser")
                 && STARTER_AGENTS_MD.contains("do not add obstacle-handling instructions or micromanage")
-                && STARTER_AGENTS_MD.contains("pre-programmed instructions")
+                && STARTER_AGENTS_MD.contains("opens a visible browser tab")
+                && STARTER_AGENTS_MD.contains("escalates and hands off to a human on its own when appropriate")
                 && !STARTER_AGENTS_MD.contains("login/2FA wall")
                 && !STARTER_AGENTS_MD.contains("interactive gate"),
             "starter AGENTS.md must instruct simple, non-micromanaged delegation to tau browser on web obstacles"

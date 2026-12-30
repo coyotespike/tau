@@ -4,6 +4,8 @@ Run with the tau-local-browser venv Python (needs Pillow):
     <venv>/bin/python -m unittest discover -s tests/browser_local -v
 """
 
+import io
+import json
 import os
 import subprocess
 import sys
@@ -329,6 +331,163 @@ class LoopAndDisconnectTests(unittest.TestCase):
                 proc.stdout.close()
             if proc.stderr is not None:
                 proc.stderr.close()
+
+
+class HumanHandoffTabTests(unittest.TestCase):
+    def test_format_summary_text_marks_handoff_tab_without_personal_profile(self) -> None:
+        text = runner.format_summary_text(
+            title="Sign in",
+            url="https://example.com/login",
+            result="Blocked: MFA required\n[NEEDS_HUMAN: browser_gate | MFA required]",
+            steps=3,
+            tabs_before=2,
+            tabs_after=3,
+            tab_left_open=True,
+            handoff_target_id="TARGET123",
+        )
+        self.assertIn("Tabs: 2 -> 3 (left open for human pickup)", text)
+        self.assertIn(
+            "Handoff Tab: Left open and focused in Chrome for human pickup — https://example.com/login (target TARGET123)",
+            text,
+        )
+
+    def test_focus_handoff_tab_calls_cdp_and_http_activate(self) -> None:
+        sent = []
+        opened_urls = []
+
+        class FakeTab:
+            ws = object()
+            target_id = "TGT-42"
+            cdp_url = "http://127.0.0.1:9333"
+
+            def send(self, method, params=None):
+                sent.append((method, params))
+                return {}
+
+        class DummyResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(req, timeout=5):
+            opened_urls.append(req.full_url)
+            return DummyResp()
+
+        with unittest.mock.patch.object(runner.urllib.request, "urlopen", side_effect=fake_urlopen):
+            runner._focus_handoff_tab(FakeTab())
+
+        self.assertIn(("Page.bringToFront", None), sent)
+        self.assertIn(("Target.activateTarget", {"targetId": "TGT-42"}), sent)
+        self.assertEqual(opened_urls, ["http://127.0.0.1:9333/json/activate/TGT-42"])
+
+    def _run_main_with_mock_action(self, model_response_obj, fail_first_snapshot=False):
+        closed_with_owns = []
+        focused_targets = []
+        open_count = {"n": 0}
+
+        class FakeTab:
+            def __init__(self, cdp_url, settle_s=0.35):
+                self.cdp_url = cdp_url
+                self.target_id = None
+                self.owns_target = True
+                self.ws = object()
+
+            def open_tab(self, url="about:blank"):
+                open_count["n"] += 1
+                self.target_id = f"TGT-{open_count['n']}"
+
+            def eval_js(self, expr):
+                return {"title": "Checkout Gate", "url": "https://shop.example.com/verify"}
+
+            def close(self):
+                closed_with_owns.append((self.target_id, self.owns_target))
+                self.ws = None
+
+        snap_calls = {"n": 0}
+
+        def fake_extract(tab, scrubber=None, marker_attr=None):
+            snap_calls["n"] += 1
+            if fail_first_snapshot and snap_calls["n"] == 1:
+                raise TimeoutError("timed out")
+            return (
+                {
+                    "url": "https://shop.example.com/verify",
+                    "title": "Checkout Gate",
+                    "viewport": {"width": 1280, "height": 900, "dpr": 1},
+                    "elements": [],
+                },
+                {},
+            )
+
+        out_buf = io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as td,
+            unittest.mock.patch.object(runner, "STATE_DIR", Path(td)),
+            unittest.mock.patch.object(runner, "check_cdp_reachable", return_value={"Browser": "Chrome/130"}),
+            unittest.mock.patch.object(runner, "ensure_mlx_server", return_value=(123, 124, 18080)),
+            unittest.mock.patch.object(runner, "count_cdp_page_tabs", side_effect=[2, 3]),
+            unittest.mock.patch.object(runner, "CDPBrowserTab", FakeTab),
+            unittest.mock.patch.object(runner, "extract_full_snapshot", side_effect=fake_extract),
+            unittest.mock.patch.object(runner, "format_snapshot", return_value="EMPTY"),
+            unittest.mock.patch.object(runner, "start_stdout_disconnect_watcher", return_value=lambda: None),
+            unittest.mock.patch.object(runner, "_focus_handoff_tab", side_effect=lambda t: focused_targets.append(t.target_id)),
+            unittest.mock.patch.object(runner.time, "sleep", return_value=None),
+            unittest.mock.patch.object(
+                runner,
+                "call_mlx_chat",
+                return_value={
+                    "content": json.dumps(model_response_obj),
+                    "prompt_tokens": 100,
+                    "completion_tokens": 10,
+                    "cached_tokens": 50,
+                    "wall_ms": 10,
+                },
+            ),
+            unittest.mock.patch.object(sys, "stdout", out_buf),
+        ):
+            rc = runner.main(["--max-steps", "1", "Verify checkout"])
+        return rc, out_buf.getvalue(), closed_with_owns, focused_targets, open_count["n"]
+
+    def test_blocked_action_leaves_handoff_tab_open_and_focused(self) -> None:
+        rc, out, closed, focused, _ = self._run_main_with_mock_action(
+            {"action": "blocked", "reason": "SMS 2FA code required"}
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(focused, ["TGT-1"])
+        self.assertEqual(closed, [("TGT-1", False)])
+        self.assertIn("left open for human pickup", out)
+        self.assertIn("Handoff Tab:", out)
+
+    def test_clean_done_closes_working_tab(self) -> None:
+        rc, out, closed, focused, _ = self._run_main_with_mock_action(
+            {"action": "done", "answer": "All done."}
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(focused, [])
+        self.assertEqual(closed, [("TGT-1", True)])
+        self.assertNotIn("Handoff Tab:", out)
+
+    def test_done_with_needs_human_leaves_handoff_tab_open(self) -> None:
+        rc, out, closed, focused, _ = self._run_main_with_mock_action(
+            {"action": "done", "answer": "Stopped at verification [NEEDS_HUMAN: browser_gate | login required]"}
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(focused, ["TGT-1"])
+        self.assertEqual(closed, [("TGT-1", False)])
+        self.assertIn("Handoff Tab:", out)
+
+    def test_step0_timeout_retries_once_and_recovers(self) -> None:
+        rc, out, closed, focused, opens = self._run_main_with_mock_action(
+            {"action": "done", "answer": "Recovered after Step-0 retry."},
+            fail_first_snapshot=True,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(opens, 2)
+        self.assertEqual(focused, [])
+        self.assertEqual(closed, [("TGT-1", True), ("TGT-2", True)])
+        self.assertIn("Steps: 1", out)
 
 
 if __name__ == "__main__":

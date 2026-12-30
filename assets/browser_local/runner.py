@@ -25,8 +25,10 @@ Features:
     injection via `OP_SERVICE_ACCOUNT_TOKEN` loaded from a verified `0600` owner-only file opened
     with `O_NOFOLLOW`, passed strictly in child env; secrets never touch prompts, logs, or JS).
   - Opens a fresh working tab on existing visible Chrome CDP (`:9333`), dispatches real
-    compositor-level CDP mouse/keyboard/navigation events, closes only its working tab in
-    `finally:` verifying `tabs_before == tabs_after`, and prints a clean final summary.
+    compositor-level CDP mouse/keyboard/navigation events, closes its working tab cleanly in
+    `finally:` on normal `done` completions (verifying `tabs_before == tabs_after`), or leaves the
+    working tab open and focused for human pickup on blocked/incomplete/error handoffs, and prints
+    a clean final summary.
 """
 
 import argparse
@@ -3819,8 +3821,13 @@ def format_summary_text(
     tabs_before: int,
     tabs_after: int,
     error: str = "",
+    tab_left_open: bool = False,
+    handoff_target_id: str = "",
 ) -> str:
-    tab_status = "clean" if tabs_before == tabs_after else "MISMATCH"
+    if tab_left_open:
+        tab_status = "left open for human pickup"
+    else:
+        tab_status = "clean" if tabs_before == tabs_after else "MISMATCH"
     lines = [
         f"Title: {title or '(none)'}",
         f"URL: {url or '(none)'}",
@@ -3828,6 +3835,12 @@ def format_summary_text(
         f"Steps: {steps}",
         f"Tabs: {tabs_before} -> {tabs_after} ({tab_status})",
     ]
+    if tab_left_open:
+        target_note = f" (target {handoff_target_id})" if handoff_target_id else ""
+        lines.append(
+            f"Handoff Tab: Left open and focused in Chrome for human pickup — "
+            f"{url or '(none)'}{target_note}"
+        )
     if error:
         lines.append(f"Error: {error}")
     return "\n".join(lines)
@@ -3841,6 +3854,8 @@ def print_summary(
     tabs_before: int,
     tabs_after: int,
     error: str = "",
+    tab_left_open: bool = False,
+    handoff_target_id: str = "",
 ) -> None:
     print(
         format_summary_text(
@@ -3851,9 +3866,32 @@ def print_summary(
             tabs_before=tabs_before,
             tabs_after=tabs_after,
             error=error,
+            tab_left_open=tab_left_open,
+            handoff_target_id=handoff_target_id,
         ),
         flush=True,
     )
+
+
+def _focus_handoff_tab(tab: CDPBrowserTab) -> None:
+    """Bring the working tab to the foreground in Chrome so a human can pick up immediately."""
+    if tab.ws is not None:
+        try:
+            tab.send("Page.bringToFront")
+        except Exception as exc:
+            log_err(f"warning: Page.bringToFront failed on handoff: {exc}")
+        if tab.target_id:
+            try:
+                tab.send("Target.activateTarget", {"targetId": tab.target_id})
+            except Exception as exc:
+                log_err(f"warning: Target.activateTarget failed on handoff: {exc}")
+    if tab.target_id:
+        try:
+            req = urllib.request.Request(f"{tab.cdp_url}/json/activate/{tab.target_id}")
+            with urllib.request.urlopen(req, timeout=5) as _:
+                pass
+        except Exception as exc:
+            log_err(f"warning: /json/activate failed on handoff: {exc}")
 
 
 def emit_stream_json_event(enabled: bool, event: Dict[str, Any]) -> None:
@@ -4320,9 +4358,21 @@ def _resolve_op_config(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    cancelled = False
+
+    def _on_sigterm(*_: Any) -> None:
+        nonlocal cancelled
+        cancelled = True
+        sys.exit(143)
+
+    def _on_sighup(*_: Any) -> None:
+        nonlocal cancelled
+        cancelled = True
+        sys.exit(129)
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
     if hasattr(signal, "SIGHUP"):
-        signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))
+        signal.signal(signal.SIGHUP, _on_sighup)
 
     args = parse_args(argv if argv is not None else sys.argv[1:])
     prompt = resolve_prompt(args.prompt)
@@ -4340,6 +4390,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if (run_id and run_id.isalnum() and len(run_id) <= 64)
         else None
     )
+    if run_pid_marker is not None:
+        write_private_text(run_pid_marker, f"{os.getpid()}\n")
     stop_pipe_watcher = start_stdout_disconnect_watcher(1)
 
     tabs_before = -1
@@ -4349,6 +4401,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     final_result = ""
     final_error = ""
     steps_taken = 0
+    completed_cleanly = False
+    tab_left_open = False
+    handoff_target_id = ""
     tab: Optional[CDPBrowserTab] = None
     scrubber = SecretScrubber()
 
@@ -4371,14 +4426,34 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         # 4. Open an isolated working tab on visible Chrome, or attach to an explicitly named
         #    existing tab (exactly one match, else refuse; detached at the end, never closed).
+        #    Retry once on a transient Step-0 CDP timeout (e.g. Chrome waking from background).
         tabs_before = count_cdp_page_tabs(args.cdp_url)
-        tab = CDPBrowserTab(args.cdp_url, settle_s=0.35)
         attach_sel = resolve_attach_selector(getattr(args, "attach", None), prompt)
-        if attach_sel:
-            attached_id = tab.attach_tab(attach_sel)
-            log_err(f"attached to existing tab target={attached_id} (will detach, not close)")
-        else:
-            tab.open_tab("about:blank")
+        snap = None
+        element_map: Dict[int, Dict[str, Any]] = {}
+        for open_attempt in range(2):
+            tab = CDPBrowserTab(args.cdp_url, settle_s=0.35)
+            try:
+                if attach_sel:
+                    attached_id = tab.attach_tab(attach_sel)
+                    log_err(f"attached to existing tab target={attached_id} (will detach, not close)")
+                else:
+                    tab.open_tab("about:blank")
+                snap, element_map = extract_full_snapshot(
+                    tab, scrubber=scrubber, marker_attr=run_dom_marker
+                )
+                break
+            except (TimeoutError, socket.timeout) as init_exc:
+                if open_attempt == 0 and not attach_sel:
+                    log_err(f"step 0 CDP init timed out ({init_exc}); recycling tab and retrying once")
+                    try:
+                        tab.close()
+                    except Exception:
+                        pass
+                    tab = None
+                    time.sleep(0.4)
+                    continue
+                raise
 
         # Append-only conversation messages for maximum RAM APC prefix-cache reuse.
         messages: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
@@ -4393,7 +4468,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         # Initial snapshot before Step 1 (text-only by default).
         loop_detector = BrowserLoopDetector()
-        snap, element_map = extract_full_snapshot(tab, scrubber=scrubber, marker_attr=run_dom_marker)
+        assert snap is not None
         viewport = snap.get("viewport") or {"width": 1280, "height": 900, "dpr": 1}
         final_url = snap.get("url") or final_url
         final_title = snap.get("title") or final_title
@@ -4515,6 +4590,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         scrubber=scrubber,
                     )
                     final_result = scrubber.scrub_text(str(action_obj.get("answer") or "").strip()) or "Completed."
+                    completed_cleanly = "[NEEDS_HUMAN:" not in final_result.upper()
                     terminal_hit = True
                     break
 
@@ -4770,24 +4846,53 @@ def main(argv: Optional[List[str]] = None) -> int:
         except Exception:
             pass
 
+    except (KeyboardInterrupt, SystemExit):
+        cancelled = True
+        raise
     except Exception as exc:
         final_error = scrubber.scrub_text(str(exc))
         log_err(f"fatal error: {final_error}")
     finally:
+        if tab is not None:
+            should_leave_open = (not completed_cleanly) and (not cancelled) and bool(tab.target_id)
+            if should_leave_open:
+                if tab.ws is not None:
+                    try:
+                        meta = tab.eval_js("({title: document.title || '', url: location.href || ''})")
+                        if isinstance(meta, dict):
+                            final_title = scrubber.scrub_text(meta.get("title") or final_title)
+                            final_url = scrubber.scrub_text(meta.get("url") or final_url)
+                    except Exception:
+                        pass
+                _focus_handoff_tab(tab)
+                handoff_target_id = str(tab.target_id or "")
+                tab_left_open = True
+                # Detach WebSocket cleanly without closing the browser tab.
+                tab.owns_target = False
+                try:
+                    tab.close()
+                except Exception as detach_exc:
+                    log_err(f"warning: failed detaching handoff tab cleanly: {detach_exc}")
+                time.sleep(0.3)
+                tabs_after = count_cdp_page_tabs(args.cdp_url)
+                log_err(
+                    f"human handoff: left working tab open and focused in Chrome "
+                    f"(target={handoff_target_id}, url={final_url or '(none)'}, tabs={tabs_before}->{tabs_after})"
+                )
+            else:
+                try:
+                    tab.close()
+                except Exception as close_exc:
+                    log_err(f"warning: failed closing tab cleanly: {close_exc}")
+                time.sleep(0.3)
+                tabs_after = count_cdp_page_tabs(args.cdp_url)
+                if tabs_before >= 0 and tabs_after >= 0 and tabs_after != tabs_before:
+                    log_err(f"warning: tab count mismatch before={tabs_before} after={tabs_after}")
         final_title = scrubber.scrub_text(final_title)
         final_url = scrubber.scrub_text(final_url)
         final_result = scrubber.scrub_text(final_result)
         final_error = scrubber.scrub_text(final_error)
         scrubber.clear()
-        if tab is not None:
-            try:
-                tab.close()
-            except Exception as close_exc:
-                log_err(f"warning: failed closing tab cleanly: {close_exc}")
-            time.sleep(0.3)
-            tabs_after = count_cdp_page_tabs(args.cdp_url)
-            if tabs_before >= 0 and tabs_after >= 0 and tabs_after != tabs_before:
-                log_err(f"warning: tab count mismatch before={tabs_before} after={tabs_after}")
         stop_pipe_watcher()
         try:
             active_marker.unlink(missing_ok=True)
@@ -4801,7 +4906,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         touch_activity(STATE_DIR)
 
     elapsed_s = time.perf_counter() - t_start
-    log_err(f"finished in {elapsed_s:.2f}s (steps={steps_taken}, tabs={tabs_before}->{tabs_after})")
+    log_err(
+        f"finished in {elapsed_s:.2f}s (steps={steps_taken}, tabs={tabs_before}->{tabs_after}"
+        f"{', handoff_tab=open' if tab_left_open else ''})"
+    )
 
     if tabs_before == -1 and final_error:
         print(f"Error: {final_error}", file=sys.stderr, flush=True)
@@ -4821,6 +4929,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             tabs_before=tabs_before,
             tabs_after=tabs_after,
             error=final_error,
+            tab_left_open=tab_left_open,
+            handoff_target_id=handoff_target_id,
         )
         emit_stream_json_event(
             True,
@@ -4839,6 +4949,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             tabs_before=tabs_before,
             tabs_after=tabs_after,
             error=final_error,
+            tab_left_open=tab_left_open,
+            handoff_target_id=handoff_target_id,
         )
     return 1 if final_error and not final_result else 0
 

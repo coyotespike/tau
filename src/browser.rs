@@ -78,6 +78,80 @@ pub fn build_browser_prompt(
     out
 }
 
+/// Extract a clean, human-readable preview (`[browser] <TASK> (<URL>)`) from a `tau browser`
+/// prompt by stripping `BROWSER_PREAMBLE` and any optional `SITES:` line while keeping the full
+/// prompt intact for worker execution. Returns `None` for non-browser prompts.
+pub fn browser_prompt_preview(prompt: &str) -> Option<String> {
+    let trimmed = prompt.trim_start();
+    let rest = trimmed.strip_prefix(BROWSER_PREAMBLE)?;
+    let mut task: Option<String> = None;
+    let mut url: Option<String> = None;
+    let mut in_task = false;
+
+    for raw_line in rest.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            if in_task {
+                in_task = false;
+            }
+            continue;
+        }
+        if line.starts_with("SITES:") {
+            in_task = false;
+            continue;
+        }
+        if let Some(after) = line.strip_prefix("TASK:") {
+            let t = after.trim();
+            if !t.is_empty() {
+                task = Some(t.to_string());
+            }
+            in_task = true;
+            continue;
+        }
+        if let Some(after) = line.strip_prefix("URL:") {
+            let u = after.trim();
+            if !u.is_empty() {
+                url = Some(u.to_string());
+            }
+            in_task = false;
+            continue;
+        }
+        if line.starts_with("DONE WHEN:") {
+            in_task = false;
+            continue;
+        }
+        if in_task {
+            match task.as_mut() {
+                Some(t) => {
+                    t.push(' ');
+                    t.push_str(line);
+                }
+                None => task = Some(line.to_string()),
+            }
+        }
+    }
+
+    match (task, url) {
+        (Some(t), Some(u)) => {
+            if t.contains(&u) {
+                Some(format!("[browser] {t}"))
+            } else {
+                Some(format!("[browser] {t} ({u})"))
+            }
+        }
+        (Some(t), None) => Some(format!("[browser] {t}")),
+        (None, Some(u)) => Some(format!("[browser] {u}")),
+        (None, None) => {
+            let fallback = rest.trim();
+            if fallback.is_empty() {
+                Some("[browser]".to_string())
+            } else {
+                Some(format!("[browser] {fallback}"))
+            }
+        }
+    }
+}
+
 /// Default backend for a `browser` job on `profile`, in order:
 /// 1. the profile's `browser_backend`, if set;
 /// 2. the profile's `worker_backend`, if set;
@@ -115,6 +189,15 @@ mod tests {
         assert!(p.contains("TASK: order the example item\n"));
         assert!(p.contains("URL: https://example.com/checkout"));
         assert!(p.contains("DONE WHEN: order confirmation shown"));
+
+        let preview = browser_prompt_preview(&p).expect("must strip BROWSER_PREAMBLE");
+        assert_eq!(
+            preview,
+            "[browser] order the example item (https://example.com/checkout)"
+        );
+        assert!(!preview.contains("SCOPE:"));
+        assert!(!preview.contains("SITES:"));
+        assert_eq!(browser_prompt_preview("regular non-browser prompt"), None);
     }
 
     #[test]

@@ -305,7 +305,8 @@ pub fn render_wrapper_script(venv_python: &Path, runner_py: &Path) -> String {
 
 /// Render `~/.local/bin/tau-remote-browser` which reads the prompt from `-p ... -- <prompt>`,
 /// positional arguments, or stdin and pipes it safely over stdin to the remote host via SSH
-/// (zero remote shell-quoting injection).
+/// (zero remote shell-quoting injection), forwards `--stream-json` when passed, and propagates
+/// local `INT`/`TERM`/`HUP` cancellation to the remote runner via `TAU_BROWSER_RUN_ID`.
 pub fn render_remote_wrapper_script(target: &str, remote_cmd: &str) -> Result<String> {
     let target = validate_ssh_target(target)?;
     let remote_cmd = validate_remote_cmd(remote_cmd)?;
@@ -318,12 +319,17 @@ IFS=' '
 
 TARGET={target_q}
 REMOTE_CMD={cmd_q}
+STREAM_FLAG=""
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --)
       shift
       break
+      ;;
+    --stream-json)
+      STREAM_FLAG=" --stream-json"
+      shift
       ;;
     -p|--print)
       shift
@@ -343,12 +349,36 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+RUN_ID="$(date +%s)x$$"
+SSH_PID=""
+cleanup() {{
+  trap - INT TERM HUP
+  if [ -n "$SSH_PID" ]; then
+    kill -TERM "$SSH_PID" 2>/dev/null || true
+  fi
+  ssh -T -o BatchMode=yes -o ConnectTimeout=5 -- "$TARGET" \
+    "p=\$HOME/.local/state/tau-local-browser/run.$RUN_ID.pid; if [ -f \"\$p\" ]; then pid=\$(cat \"\$p\" 2>/dev/null || true); case \"\$pid\" in ''|*[!0-9]*) ;; *) kill -TERM \"\$pid\" 2>/dev/null || true ;; esac; rm -f \"\$p\"; fi" \
+    </dev/null >/dev/null 2>&1 || true
+  exit 143
+}}
+trap cleanup INT TERM HUP
+
+REMOTE_EXEC="TAU_BROWSER_RUN_ID=$RUN_ID exec $REMOTE_CMD$STREAM_FLAG"
 if [ "$#" -gt 0 ]; then
   PROMPT="$*"
-  printf '%s\n' "$PROMPT" | ssh -o BatchMode=yes -o ConnectTimeout=15 -- "$TARGET" "$REMOTE_CMD"
+  printf '%s\n' "$PROMPT" | ssh -T -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -- "$TARGET" "$REMOTE_EXEC" &
+  SSH_PID=$!
 else
-  exec ssh -o BatchMode=yes -o ConnectTimeout=15 -- "$TARGET" "$REMOTE_CMD"
+  exec 3<&0
+  ssh -T -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -- "$TARGET" "$REMOTE_EXEC" <&3 &
+  SSH_PID=$!
+  exec 3<&-
 fi
+
+wait "$SSH_PID"
+rc=$?
+trap - INT TERM HUP
+exit "$rc"
 "#
     ))
 }
@@ -522,9 +552,10 @@ pub fn build_local_backend_toml(params: &ConfigUpsertParams) -> String {
 # Local Qwen3.5-9B Text/DOM-first + on-demand Vision browser agent over visible Chrome CDP
 # Starts mlx_vlm.server on demand and auto-unloads after idle timeout
 kind = "headless_cli"
-protocol = "plain_text"
+protocol = "browser_stream_json"
 command = {cmd}
 args = [
+  "--stream-json",
   "--model", {model},
   "--cdp-url", {cdp},
   "--instructions-file", {instr},
@@ -550,8 +581,9 @@ pub fn build_remote_backend_toml(params: &RemoteConfigUpsertParams) -> Result<St
         r#"[backends.{backend_name}]
 # Remote browser agent over SSH ({ssh_target} -> {remote_cmd})
 kind = "headless_cli"
-protocol = "plain_text"
+protocol = "browser_stream_json"
 command = {cmd}
+args = ["--stream-json"]
 allowed_origins = ["telegram", "delegate", "trigger"]
 
 [backends.{backend_name}.env]
@@ -1583,7 +1615,8 @@ enabled = false
         assert!(first.contains("# Top comment must survive"));
         assert!(first.contains("# Profile comment"));
         assert!(first.contains("[backends.local_qwen_browser]"));
-        assert!(first.contains("protocol = \"plain_text\""));
+        assert!(first.contains("protocol = \"browser_stream_json\""));
+        assert!(first.contains("\"--stream-json\""));
         assert!(!first.contains("browser_backend = \"local_qwen_browser\""));
 
         // Second run must be a complete no-op (byte-identical).
@@ -1827,9 +1860,9 @@ enabled = false
         assert!(script.starts_with("#!/bin/sh\n"));
         assert!(script.contains("TARGET='user@example-host'"));
         assert!(script.contains("REMOTE_CMD='$HOME/.local/bin/tau-local-browser'"));
-        assert!(script.contains(
-            "ssh -o BatchMode=yes -o ConnectTimeout=15 -- \"$TARGET\" \"$REMOTE_CMD\""
-        ));
+        assert!(script.contains("TAU_BROWSER_RUN_ID="));
+        assert!(script.contains("trap cleanup INT TERM HUP"));
+        assert!(script.contains("ssh -T -o BatchMode=yes -o ConnectTimeout=15"));
 
         #[cfg(unix)]
         {
@@ -1869,26 +1902,38 @@ enabled = false
             fs::rename(&fake_ssh_tmp, &fake_ssh).unwrap();
             let path_env = format!("{}:/usr/bin:/bin", fake_bin.display());
 
-            // Case 1: `-p --resume=sess-1 -- <prompt with metacharacters & leading dash>`
+            // Case 1: `--stream-json -p --resume=sess-1 -- <prompt with metacharacters & leading dash>`
             let tricky_prompt = "- check $(whoami) `id`; echo 'single' \"double\" | cat";
             let st1 = Command::new(&wrapper_path)
                 .env("PATH", &path_env)
-                .args(["-p", "--resume=sess-1", "--", tricky_prompt])
+                .args(["--stream-json", "-p", "--resume=sess-1", "--", tricky_prompt])
                 .status()
                 .unwrap();
             assert!(st1.success());
             let captured_argv = fs::read_to_string(&argv_log).unwrap();
+            let argv_lines: Vec<&str> = captured_argv.lines().collect();
+            assert_eq!(argv_lines.len(), 12, "unexpected ssh argv: {argv_lines:?}");
             assert_eq!(
-                captured_argv.lines().collect::<Vec<_>>(),
-                vec![
+                &argv_lines[..11],
+                &[
+                    "-T",
                     "-o",
                     "BatchMode=yes",
                     "-o",
                     "ConnectTimeout=15",
+                    "-o",
+                    "ServerAliveInterval=15",
+                    "-o",
+                    "ServerAliveCountMax=3",
                     "--",
                     "user@example-host",
-                    "$HOME/.local/bin/tau-local-browser",
                 ]
+            );
+            assert!(
+                argv_lines[11].starts_with("TAU_BROWSER_RUN_ID=")
+                    && argv_lines[11].ends_with(" exec $HOME/.local/bin/tau-local-browser --stream-json"),
+                "unexpected remote exec command: {}",
+                argv_lines[11]
             );
             assert_eq!(
                 fs::read_to_string(&stdin_log).unwrap(),
@@ -1966,7 +2011,16 @@ enabled = false
         let parsed: toml::Value = toml::from_str(&first).unwrap();
         let b = &parsed["backends"]["remote_browser"];
         assert_eq!(b["kind"].as_str(), Some("headless_cli"));
-        assert_eq!(b["protocol"].as_str(), Some("plain_text"));
+        assert_eq!(b["protocol"].as_str(), Some("browser_stream_json"));
+        assert_eq!(
+            b["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["--stream-json"]
+        );
         assert_eq!(
             b["command"].as_str(),
             Some(params.wrapper_path.to_str().unwrap())

@@ -613,7 +613,7 @@ pub fn build_worker_prompt_with_browser(
                 .map(|b| format!(" (browser backend `{b}`)"))
                 .unwrap_or_default();
             sections.push(format!(
-                "{WORKER_BROWSER_GATES_MARKER} do your own web search and page reading. If you hit an insurmountable web obstacle, NEVER refuse or stop early — delegate to `tau browser --profile {profile} --task '...' --retry-of $TAU_JOB_ID --wait --notify false`{backend_note}, wait for its result, and continue. It has pre-programmed instructions for handling obstacles and summoning a human if needed (stop for a human only if it returns a NEEDS_HUMAN stop tag). Delegate simply and do NOT micromanage: put ONLY the plain goal, URL, and desired outcome in `--task` — NEVER add instructions on how to handle CAPTCHAs, logins, or obstacles or step-by-step browsing directions. Use the ESCALATE_BROWSER stop tag only if that command is unavailable, refused, or fails (max {MAX_WORKER_BROWSER_ESCALATIONS} browser sub-jobs per job; a tau browser job never spawns another).]"
+                "{WORKER_BROWSER_GATES_MARKER} do your own web search and page reading. If you hit an insurmountable web obstacle, NEVER refuse or stop early — delegate to `tau browser --profile {profile} --task '...' --retry-of $TAU_JOB_ID --wait --notify false`{backend_note}, wait for its result, and continue. `tau browser` opens a visible browser tab, goes as far as possible, and escalates and hands off to a human on its own when appropriate (stop for a human only if it returns a NEEDS_HUMAN stop tag). Delegate simply and do NOT micromanage: put ONLY the plain goal, URL, and desired outcome in `--task` — NEVER add obstacle-handling instructions or step-by-step browsing directions. Use the ESCALATE_BROWSER stop tag only if that command is unavailable, refused, or fails (max {MAX_WORKER_BROWSER_ESCALATIONS} browser sub-jobs per job; a tau browser job never spawns another).]"
             ));
         }
     }
@@ -4794,7 +4794,7 @@ pub fn format_job_completion_injection_with_meta_for_job(
                 None => "configured browser backend".to_string(),
             };
             out.push_str(&format!(
-                "\n[Action: CAPTCHA/browser-gate blocker ({reason}) on attempt {eff_attempt}/{max_attempts}. Do NOT stop or ask the user — never refuse on a web obstacle; immediately re-delegate via `tau browser{profile_flag} --task \"...\" --retry-of {job_id}` ({backend_note}). Pass ONLY the plain goal, URL, and desired outcome in `--task` — do NOT add CAPTCHA/login/obstacle-handling instructions or micromanage (`tau browser` has pre-programmed instructions for handling obstacles and summoning a human if needed).]"
+                "\n[Action: CAPTCHA/browser-gate blocker ({reason}) on attempt {eff_attempt}/{max_attempts}. Do NOT stop or ask the user — never refuse on a web obstacle; immediately re-delegate via `tau browser{profile_flag} --task \"...\" --retry-of {job_id}` ({backend_note}). Pass ONLY the plain goal, URL, and desired outcome in `--task` — do NOT add obstacle-handling instructions or micromanage (`tau browser` opens a visible browser tab, goes as far as possible, and escalates and hands off to a human on its own when appropriate).]"
             ));
         } else {
             out.push_str(&format!(
@@ -5042,7 +5042,9 @@ fn find_unclosed_code_fence(md: &str) -> Option<(char, usize)> {
 }
 
 pub fn make_prompt_preview(text: &str, max_chars: usize) -> String {
-    let single_line: String = text
+    let browser_stripped = crate::browser::browser_prompt_preview(text);
+    let source = browser_stripped.as_deref().unwrap_or(text);
+    let single_line: String = source
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -5883,8 +5885,9 @@ mod tests {
         assert!(non_browser_inj.contains("immediately re-delegate via `tau browser"));
         assert!(non_browser_inj.contains("browser backend `local_qwen_browser`"));
         assert!(non_browser_inj.contains("never refuse on a web obstacle"));
-        assert!(non_browser_inj.contains("do NOT add CAPTCHA/login/obstacle-handling instructions or micromanage"));
-        assert!(non_browser_inj.contains("pre-programmed instructions"));
+        assert!(non_browser_inj.contains("do NOT add obstacle-handling instructions or micromanage"));
+        assert!(non_browser_inj.contains("opens a visible browser tab"));
+        assert!(non_browser_inj.contains("escalates and hands off to a human on its own when appropriate"));
         assert!(!non_browser_inj.contains("Sonnet"));
     }
 
@@ -5902,10 +5905,11 @@ mod tests {
             }),
         );
         assert!(prompt.contains("NEVER refuse or stop early"));
-        assert!(prompt.contains("pre-programmed instructions"));
-        assert!(prompt.contains("summoning a human if needed"));
+        assert!(prompt.contains("opens a visible browser tab"));
+        assert!(prompt.contains("goes as far as possible"));
+        assert!(prompt.contains("escalates and hands off to a human on its own when appropriate"));
         assert!(prompt.contains("Delegate simply and do NOT micromanage"));
-        assert!(prompt.contains("NEVER add instructions on how to handle CAPTCHAs"));
+        assert!(prompt.contains("NEVER add obstacle-handling instructions"));
         assert!(prompt.contains("NEEDS_HUMAN stop tag"));
         assert!(!prompt.contains("anti-bot challenge"));
         assert!(!prompt.contains("login/2FA wall"));

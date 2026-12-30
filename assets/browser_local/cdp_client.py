@@ -356,6 +356,16 @@ class CDPBrowserTab:
                 raise
         if not target or "webSocketDebuggerUrl" not in target:
             raise RuntimeError(f"Failed to open CDP tab: {target}")
+        # Activate the newly created tab before opening the WebSocket so a background/App-Nap
+        # Chrome window wakes its renderer promptly instead of stalling Page/Runtime enable.
+        tid = target.get("id")
+        if tid:
+            try:
+                act_req = urllib.request.Request(f"{self.cdp_url}/json/activate/{tid}")
+                with urllib.request.urlopen(act_req, timeout=3) as _:
+                    pass
+            except Exception:
+                pass
         self.owns_target = True
         self.attached_host = None
         self._connect(target)
@@ -388,6 +398,8 @@ class CDPBrowserTab:
         self.send("Runtime.enable")
         try:
             self.send("DOM.enable")
+        except (TimeoutError, socket.timeout):
+            raise
         except Exception:
             pass
         try:
@@ -399,14 +411,20 @@ class CDPBrowserTab:
                     "flatten": True,
                 },
             )
+        except (TimeoutError, socket.timeout):
+            raise
         except Exception:
             pass
         try:
             self.send("Page.bringToFront")
+        except (TimeoutError, socket.timeout):
+            raise
         except Exception:
             pass
         try:
             self.send("Emulation.setFocusEmulationEnabled", {"enabled": True})
+        except (TimeoutError, socket.timeout):
+            raise
         except Exception:
             pass
 
