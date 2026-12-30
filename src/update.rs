@@ -1938,7 +1938,7 @@ pub fn resolve_local_health_url(cfg: &ResolvedConfig) -> Option<String> {
     local_health_url_for_bind(&http.bind, &http.allowed_hosts)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn spawn_detached_shell(script: &str, arg1: &str) -> Result<()> {
     spawn_detached_shell_args_with_env(script, &[arg1], &[])
 }
@@ -1952,12 +1952,12 @@ fn spawn_detached_shell_with_env(
     spawn_detached_shell_args_with_env(script, &[arg1], extra_env)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn spawn_detached_shell_args(script: &str, args: &[&str]) -> Result<()> {
     spawn_detached_shell_args_with_env(script, args, &[])
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn spawn_detached_shell_args_with_env(
     script: &str,
     args: &[&str],
