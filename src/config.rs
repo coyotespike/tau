@@ -1524,6 +1524,13 @@ impl ResolvedConfig {
             })?;
             or.apply_env(&mut env, Some(&key));
         }
+        // Mark child agent shells explicitly so `tau` CLI subcommands (e.g. `tau report --github
+        // --confirm`) detect agent execution even inside PTY-allocating tool runners when
+        // `TAU_JOB_ID` is unset.
+        env.insert(
+            crate::report::AGENT_CONTEXT_ENV.to_string(),
+            "1".to_string(),
+        );
         // Optional per-profile secrets file (strictly separate from gateway_secrets_file)
         if let Some(ref sec_file) = profile.secrets_file {
             let expanded = expand_tilde_str(sec_file)?;

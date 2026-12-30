@@ -439,7 +439,7 @@ struct ModelsArgs {
 struct SendArgs {
     #[arg(long)]
     profile: String,
-    #[arg(long)]
+    #[arg(long, alias = "message")]
     text: String,
     #[arg(long)]
     chat_id: Option<i64>,
@@ -966,7 +966,7 @@ struct PeerCardArgs {
     peer: String,
     #[arg(long)]
     title: String,
-    #[arg(long)]
+    #[arg(long, aliases = ["notes", "description"])]
     body: Option<String>,
     /// Priority: low | normal | high | urgent
     #[arg(long)]
@@ -1251,7 +1251,7 @@ struct BoardCreateArgs {
     title: String,
     #[arg(long)]
     id: Option<String>,
-    #[arg(long, alias = "body", default_value = "")]
+    #[arg(long, aliases = ["body", "description"], default_value = "")]
     notes: String,
     #[arg(long, default_value = "")]
     assignee: String,
@@ -1264,10 +1264,10 @@ struct BoardCreateArgs {
     #[arg(long = "parent")]
     parents: Vec<String>,
     /// Schedule card for a future time (RFC3339, Unix seconds, or YYYY-MM-DD)
-    #[arg(long)]
+    #[arg(long, aliases = ["scheduled-at", "scheduled_at"])]
     schedule: Option<String>,
     /// Optional deadline (RFC3339, Unix seconds, or YYYY-MM-DD)
-    #[arg(long)]
+    #[arg(long, aliases = ["deadline-at", "deadline_at"])]
     deadline: Option<String>,
     #[arg(long)]
     idempotency_key: Option<String>,
@@ -1313,7 +1313,7 @@ struct BoardCompleteArgs {
     id: String,
     #[arg(long)]
     proof: Option<String>,
-    #[arg(long)]
+    #[arg(long, aliases = ["note", "notes"])]
     summary: Option<String>,
     #[arg(long, default_value = "cli")]
     actor: String,
@@ -1325,7 +1325,7 @@ struct BoardCompleteArgs {
 struct BoardCommentArgs {
     id: String,
     text: String,
-    #[arg(long, default_value = "cli")]
+    #[arg(long, alias = "actor", default_value = "cli")]
     author: String,
     #[arg(long, default_value_t = false)]
     json: bool,
@@ -1377,7 +1377,7 @@ struct BoardApproveArgs {
 struct BoardAnswerArgs {
     id: String,
     text: String,
-    #[arg(long, default_value = "cli")]
+    #[arg(long, alias = "author", default_value = "cli")]
     actor: String,
     #[arg(long, default_value_t = false)]
     json: bool,
@@ -7803,6 +7803,98 @@ token_env = "TG_TOKEN"
                 assert!(json);
             }
             other => panic!("expected Heal::Run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_hint_drift_aliases_parse_cleanly() {
+        // tau board complete --note
+        let c1 = Cli::try_parse_from([
+            "tau", "board", "complete", "card-1", "--actor", "worker", "--note", "verified ok",
+        ])
+        .expect("parse board complete --note");
+        match c1.command {
+            Commands::Board {
+                action: BoardAction::Complete(args),
+                ..
+            } => {
+                assert_eq!(args.id, "card-1");
+                assert_eq!(args.summary.as_deref(), Some("verified ok"));
+                assert_eq!(args.actor, "worker");
+            }
+            other => panic!("expected Board::Complete, got {other:?}"),
+        }
+
+        // tau board create --scheduled-at --deadline-at --description
+        let c2 = Cli::try_parse_from([
+            "tau",
+            "board",
+            "create",
+            "--title",
+            "Future check",
+            "--description",
+            "Details here",
+            "--scheduled-at",
+            "2027-01-02",
+            "--deadline-at",
+            "2027-01-05",
+        ])
+        .expect("parse board create aliases");
+        match c2.command {
+            Commands::Board {
+                action: BoardAction::Create(args),
+                ..
+            } => {
+                assert_eq!(args.notes, "Details here");
+                assert_eq!(args.schedule.as_deref(), Some("2027-01-02"));
+                assert_eq!(args.deadline.as_deref(), Some("2027-01-05"));
+            }
+            other => panic!("expected Board::Create, got {other:?}"),
+        }
+
+        // tau peer card --notes
+        let c3 = Cli::try_parse_from([
+            "tau", "peer", "card", "peer-a", "--title", "Remote bug", "--notes", "body text",
+        ])
+        .expect("parse peer card --notes");
+        match c3.command {
+            Commands::Peer {
+                action: PeerAction::Card(args),
+                ..
+            } => {
+                assert_eq!(args.peer, "peer-a");
+                assert_eq!(args.body.as_deref(), Some("body text"));
+            }
+            other => panic!("expected Peer::Card, got {other:?}"),
+        }
+
+        // tau board comment --actor
+        let c4 = Cli::try_parse_from([
+            "tau", "board", "comment", "card-1", "progress note", "--actor", "worker",
+        ])
+        .expect("parse board comment --actor");
+        match c4.command {
+            Commands::Board {
+                action: BoardAction::Comment(args),
+                ..
+            } => {
+                assert_eq!(args.author, "worker");
+                assert_eq!(args.text, "progress note");
+            }
+            other => panic!("expected Board::Comment, got {other:?}"),
+        }
+
+        // tau send --message
+        let c5 = Cli::try_parse_from([
+            "tau", "send", "--profile", "main", "--message", "hello world",
+        ])
+        .expect("parse send --message");
+        match c5.command {
+            Commands::Send(args) => {
+                assert_eq!(args.profile, "main");
+                assert_eq!(args.text, "hello world");
+            }
+            other => panic!("expected Send, got {other:?}"),
         }
     }
 }

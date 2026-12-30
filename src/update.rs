@@ -1803,7 +1803,7 @@ fn resolve_service_name(cli_override: Option<&str>, config_service_name: Option<
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn current_uid_string() -> Result<String> {
     let out = StdCommand::new("id")
         .arg("-u")
@@ -1817,6 +1817,58 @@ fn current_uid_string() -> Result<String> {
         bail!("`id -u` returned empty output");
     }
     Ok(uid)
+}
+
+/// Derive missing `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` entries for Linux
+/// `systemctl --user` / `systemd-run --user` invocations (e.g. under `sudo -H -u <user>` where
+/// `XDG_RUNTIME_DIR` is stripped). Only emits entries that are unset/blank AND exist on disk.
+pub fn resolve_linux_systemd_user_env_in(
+    uid: &str,
+    run_user_root: &Path,
+    existing_xdg: Option<&str>,
+    existing_dbus: Option<&str>,
+) -> Vec<(&'static str, String)> {
+    let uid = uid.trim();
+    if uid.is_empty() || !uid.chars().all(|c| c.is_ascii_digit()) {
+        return Vec::new();
+    }
+    let runtime_dir = run_user_root.join(uid);
+    let mut extra = Vec::new();
+    let xdg_unset = existing_xdg.map(str::trim).is_none_or(str::is_empty);
+    if xdg_unset && runtime_dir.is_dir() {
+        extra.push(("XDG_RUNTIME_DIR", runtime_dir.display().to_string()));
+    }
+    let dbus_unset = existing_dbus.map(str::trim).is_none_or(str::is_empty);
+    let bus_path = runtime_dir.join("bus");
+    if dbus_unset && bus_path.exists() {
+        extra.push((
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={}", bus_path.display()),
+        ));
+    }
+    extra
+}
+
+#[cfg(target_os = "linux")]
+fn linux_systemd_user_env() -> Vec<(&'static str, String)> {
+    let Ok(uid) = current_uid_string() else {
+        return Vec::new();
+    };
+    let existing_xdg = std::env::var("XDG_RUNTIME_DIR").ok();
+    let existing_dbus = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
+    resolve_linux_systemd_user_env_in(
+        &uid,
+        Path::new("/run/user"),
+        existing_xdg.as_deref(),
+        existing_dbus.as_deref(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn apply_linux_systemd_user_env(cmd: &mut TokioCommand) {
+    for (k, v) in linux_systemd_user_env() {
+        cmd.env(k, v);
+    }
 }
 
 /// Validate that a health-check URL targets loopback only (`127.0.0.1`, `localhost`, or `::1`)
@@ -1888,17 +1940,38 @@ pub fn resolve_local_health_url(cfg: &ResolvedConfig) -> Option<String> {
 
 #[cfg(unix)]
 fn spawn_detached_shell(script: &str, arg1: &str) -> Result<()> {
-    spawn_detached_shell_args(script, &[arg1])
+    spawn_detached_shell_args_with_env(script, &[arg1], &[])
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_detached_shell_with_env(
+    script: &str,
+    arg1: &str,
+    extra_env: &[(&str, String)],
+) -> Result<()> {
+    spawn_detached_shell_args_with_env(script, &[arg1], extra_env)
 }
 
 #[cfg(unix)]
 fn spawn_detached_shell_args(script: &str, args: &[&str]) -> Result<()> {
+    spawn_detached_shell_args_with_env(script, args, &[])
+}
+
+#[cfg(unix)]
+fn spawn_detached_shell_args_with_env(
+    script: &str,
+    args: &[&str],
+    extra_env: &[(&str, String)],
+) -> Result<()> {
     use std::os::unix::process::CommandExt;
 
     let mut cmd = StdCommand::new("/bin/sh");
     cmd.arg("-c").arg(script).arg("_");
     for a in args {
         cmd.arg(a);
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -2105,7 +2178,9 @@ impl ServiceManager for OsServiceManager {
 
         #[cfg(target_os = "linux")]
         {
-            let out = TokioCommand::new("systemctl")
+            let mut cmd = TokioCommand::new("systemctl");
+            apply_linux_systemd_user_env(&mut cmd);
+            let out = cmd
                 .args(["--user", "is-active", "--quiet", &self.service_name])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -2152,13 +2227,17 @@ impl ServiceManager for OsServiceManager {
         #[cfg(target_os = "linux")]
         {
             if detach {
-                spawn_detached_shell(
+                let extra_env = linux_systemd_user_env();
+                spawn_detached_shell_with_env(
                     r#"sleep 2; exec systemctl --user restart "$1""#,
                     &self.service_name,
+                    &extra_env,
                 )?;
                 return Ok(());
             }
-            let out = TokioCommand::new("systemctl")
+            let mut cmd = TokioCommand::new("systemctl");
+            apply_linux_systemd_user_env(&mut cmd);
+            let out = cmd
                 .args(["--user", "restart", &self.service_name])
                 .output()
                 .await
@@ -2231,10 +2310,11 @@ impl ServiceManager for OsServiceManager {
             let _ = (backup_str, install_str, verdict_str, timeout_str);
             let unit_name = format!("tau-update-guard-{}", Uuid::new_v4().simple());
             let args = build_linux_systemd_run_args(&unit_name, &self.service_name, plan)?;
+            let mut cmd = TokioCommand::new("systemd-run");
+            apply_linux_systemd_user_env(&mut cmd);
             let run_res = tokio::time::timeout(
                 Duration::from_secs(10),
-                TokioCommand::new("systemd-run")
-                    .args(&args)
+                cmd.args(&args)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::piped())
@@ -2296,7 +2376,9 @@ impl ServiceManager for OsServiceManager {
 
         #[cfg(target_os = "linux")]
         {
-            let out = TokioCommand::new("systemctl")
+            let mut cmd = TokioCommand::new("systemctl");
+            apply_linux_systemd_user_env(&mut cmd);
+            let out = cmd
                 .args(["--user", "show", "-p", "MainPID", "--value", &self.service_name])
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
@@ -5482,5 +5564,40 @@ solveit_backend = \"claude_pro\"
                 .contains("0.6.8"),
             "live binary must now contain restored .tau.prev"
         );
+    }
+
+    #[test]
+    fn linux_systemd_user_env_derives_runtime_dir_and_dbus_when_unset() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let uid_dir = tmp.path().join("1001");
+        fs::create_dir_all(&uid_dir).unwrap();
+        let bus_file = uid_dir.join("bus");
+        fs::write(&bus_file, "").unwrap();
+
+        // Both unset -> derives both.
+        let derived = resolve_linux_systemd_user_env_in("1001", tmp.path(), None, Some(""));
+        assert_eq!(
+            derived,
+            vec![
+                ("XDG_RUNTIME_DIR", uid_dir.display().to_string()),
+                (
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    format!("unix:path={}", bus_file.display())
+                ),
+            ]
+        );
+
+        // Existing values are preserved (not overridden).
+        let already_set = resolve_linux_systemd_user_env_in(
+            "1001",
+            tmp.path(),
+            Some("/run/user/1001"),
+            Some("unix:path=/run/user/1001/bus"),
+        );
+        assert!(already_set.is_empty());
+
+        // Missing runtime dir or invalid uid -> emits nothing.
+        assert!(resolve_linux_systemd_user_env_in("9999", tmp.path(), None, None).is_empty());
+        assert!(resolve_linux_systemd_user_env_in("../root", tmp.path(), None, None).is_empty());
     }
 }

@@ -157,6 +157,8 @@ fn make_bug_card(id: &str, priority: &str, labels: &[&str]) -> BoardCard {
         child_ids: Vec::new(),
         approved_at: None,
         approved_by: None,
+        created_at: None,
+        updated_at: None,
     }
 }
 

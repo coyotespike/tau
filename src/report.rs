@@ -32,6 +32,10 @@ use sha2::{Digest, Sha256};
 use crate::peer::{PeerCardCreated, PeerCardRequest, PeerClient};
 
 pub const DEFAULT_REPORT_REPO: &str = "coyotespike/tau";
+/// Environment variable set on every agent shell spawned by `tau` (main chat orchestrator,
+/// kanban turns, triggers, and background workers) so PTY-allocating tool runners are reliably
+/// identified as agent contexts even when `TAU_JOB_ID` is unset.
+pub const AGENT_CONTEXT_ENV: &str = "TAU_AGENT_CONTEXT";
 pub const MAX_REPORT_TITLE_CHARS: usize = 256;
 pub const MAX_OBSERVED_FILE_BYTES: u64 = 256 * 1024;
 const MAX_GITHUB_NEW_ISSUE_URL_LEN: usize = 7800;
@@ -2038,29 +2042,47 @@ pub fn create_github_issue(repo: &str, title: &str, body: &str, gh_bin: &Path) -
     create_github_issue_with_labels(repo, title, body, &["bug"], gh_bin)
 }
 
-/// Create a public GitHub issue via `gh issue create` with explicit labels, piping the scrubbed
-/// body over stdin.
-pub fn create_github_issue_with_labels(
+/// Return `true` when `gh issue create` stderr indicates a missing repo label or insufficient
+/// permission to attach labels (e.g. non-collaborator GitHub accounts or missing `agent-filed`).
+fn is_gh_label_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("could not add label") || lower.contains("could not add labels") {
+        return true;
+    }
+    lower.contains("label")
+        && (lower.contains("not found")
+            || lower.contains("does not exist")
+            || lower.contains("permission")
+            || lower.contains("forbidden")
+            || lower.contains("not authorized")
+            || lower.contains("unprocessable")
+            || lower.contains("422")
+            || lower.contains("403")
+            || lower.contains("cannot"))
+}
+
+enum GhIssueCreateFailure {
+    CommandFailed { status: String, stderr: String },
+    Other(anyhow::Error),
+}
+
+fn run_gh_issue_create(
     repo: &str,
     title: &str,
     body: &str,
     labels: &[&str],
     gh_bin: &Path,
-) -> Result<String> {
+) -> std::result::Result<String, GhIssueCreateFailure> {
     let mut args = vec![
         "issue".to_string(),
         "create".to_string(),
         format!("--repo={repo}"),
         format!("--title={title}"),
     ];
-    if labels.is_empty() {
-        args.push("--label=bug".to_string());
-    } else {
-        for lbl in labels {
-            let trimmed = lbl.trim();
-            if !trimmed.is_empty() {
-                args.push(format!("--label={trimmed}"));
-            }
+    for lbl in labels {
+        let trimmed = lbl.trim();
+        if !trimmed.is_empty() {
+            args.push(format!("--label={trimmed}"));
         }
     }
     args.push("--body-file=-".to_string());
@@ -2071,23 +2093,25 @@ pub fn create_github_issue_with_labels(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("failed to spawn {}", gh_bin.display()))?;
+        .with_context(|| format!("failed to spawn {}", gh_bin.display()))
+        .map_err(GhIssueCreateFailure::Other)?;
 
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(body.as_bytes())
-            .context("failed to write scrubbed report body to `gh issue create` stdin")?;
+            .context("failed to write scrubbed report body to `gh issue create` stdin")
+            .map_err(GhIssueCreateFailure::Other)?;
     }
     let output = child
         .wait_with_output()
-        .context("failed waiting for `gh issue create`")?;
+        .context("failed waiting for `gh issue create`")
+        .map_err(GhIssueCreateFailure::Other)?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!(
-            "gh issue create exited with status {}: {}",
-            output.status,
-            stderr.trim()
-        );
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(GhIssueCreateFailure::CommandFailed {
+            status: output.status.to_string(),
+            stderr,
+        });
     }
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let raw_url = stdout
@@ -2098,9 +2122,59 @@ pub fn create_github_issue_with_labels(
         .unwrap_or(stdout);
     let clean_url = strip_ansi_and_control(&raw_url, 256);
     if !is_valid_github_issue_url(repo, &clean_url) {
-        bail!("gh issue create returned unexpected non-GitHub issue URL");
+        return Err(GhIssueCreateFailure::Other(anyhow::anyhow!(
+            "gh issue create returned unexpected non-GitHub issue URL"
+        )));
     }
     Ok(clean_url)
+}
+
+/// Create a public GitHub issue via `gh issue create` with explicit labels, piping the scrubbed
+/// body over stdin. If `gh` rejects labels (missing repo label like `agent-filed` or
+/// non-collaborator account without label permissions), falls back gracefully to the primary
+/// label and finally to no `--label` flags.
+pub fn create_github_issue_with_labels(
+    repo: &str,
+    title: &str,
+    body: &str,
+    labels: &[&str],
+    gh_bin: &Path,
+) -> Result<String> {
+    let requested: Vec<&str> = labels
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let initial: Vec<&str> = if requested.is_empty() {
+        vec!["bug"]
+    } else {
+        requested
+    };
+
+    let mut attempts: Vec<Vec<&str>> = vec![initial.clone()];
+    if initial.len() > 1 {
+        attempts.push(vec![initial[0]]);
+    }
+    attempts.push(Vec::new());
+
+    let mut last_err: Option<(String, String)> = None;
+    for (idx, attempt_labels) in attempts.iter().enumerate() {
+        match run_gh_issue_create(repo, title, body, attempt_labels, gh_bin) {
+            Ok(url) => return Ok(url),
+            Err(GhIssueCreateFailure::Other(err)) => return Err(err),
+            Err(GhIssueCreateFailure::CommandFailed { status, stderr }) => {
+                let has_more = idx + 1 < attempts.len();
+                if has_more && !attempt_labels.is_empty() && is_gh_label_error(&stderr) {
+                    last_err = Some((status, stderr));
+                    continue;
+                }
+                bail!("gh issue create exited with status {status}: {stderr}");
+            }
+        }
+    }
+
+    let (status, stderr) = last_err.unwrap_or_else(|| ("unknown".to_string(), String::new()));
+    bail!("gh issue create exited with status {status}: {stderr}");
 }
 
 /// Policy controlling zero-PII-verified agent GitHub issue filing (`[report] allow_agent_github_filing`).
@@ -2129,6 +2203,9 @@ impl Default for AgentGithubFilingPolicy {
 pub trait ConfirmPrompter {
     fn is_interactive_tty(&self) -> bool;
     fn is_worker_context(&self) -> bool;
+    fn is_agent_env_context(&self) -> bool {
+        false
+    }
     fn prompt_confirm_title(&self, repo: &str, expected_title: &str) -> Result<String>;
 }
 
@@ -2143,6 +2220,15 @@ impl ConfirmPrompter for TerminalConfirmPrompter {
 
     fn is_worker_context(&self) -> bool {
         std::env::var_os(crate::jobs::JOB_ID_ENV).is_some_and(|v| !v.is_empty())
+    }
+
+    fn is_agent_env_context(&self) -> bool {
+        std::env::var_os(AGENT_CONTEXT_ENV)
+            .and_then(|v| v.into_string().ok())
+            .is_some_and(|v| {
+                let t = v.trim();
+                !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+            })
     }
 
     fn prompt_confirm_title(&self, repo: &str, _expected_title: &str) -> Result<String> {
@@ -2213,7 +2299,9 @@ pub async fn execute_report_with_policy(
         bail!("{}", format_pii_rejection(&findings));
     }
 
-    let is_agent_context = prompter.is_worker_context() || !prompter.is_interactive_tty();
+    let is_agent_context = prompter.is_worker_context()
+        || prompter.is_agent_env_context()
+        || !prompter.is_interactive_tty();
     if req.github && is_agent_context {
         let allowed_repo = validate_repo_slug(&policy.allowed_repo)?;
         if repo != allowed_repo {
@@ -2227,6 +2315,11 @@ pub async fn execute_report_with_policy(
             if prompter.is_worker_context() {
                 bail!(
                     "--confirm is forbidden inside background workers (TAU_JOB_ID is set); use the pre-filled URL instead"
+                );
+            }
+            if prompter.is_agent_env_context() {
+                bail!(
+                    "--confirm is forbidden in agent context (TAU_AGENT_CONTEXT is set and [report] allow_agent_github_filing is false); use the pre-filled URL instead"
                 );
             }
             bail!(
@@ -2530,5 +2623,173 @@ mod tests {
         let capped = build_github_new_issue_url("coyotespike/tau", "Huge", &huge_body);
         assert!(capped.len() <= MAX_GITHUB_NEW_ISSUE_URL_LEN);
         assert!(capped.contains("truncated"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_github_issue_falls_back_when_labels_missing_or_unauthorized() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        let write_fake_gh = |name: &str, body: &str| -> PathBuf {
+            let p = tmp.path().join(name);
+            let tmp_p = tmp.path().join(format!(".{name}.tmp"));
+            std::fs::write(&tmp_p, body).unwrap();
+            std::fs::set_permissions(&tmp_p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::rename(&tmp_p, &p).unwrap();
+            p
+        };
+
+        // Case 1: repo lacks `agent-filed`, succeeds with only `--label=bug`.
+        let log1 = tmp.path().join("gh1.log");
+        let gh1 = write_fake_gh(
+            "gh-missing-agent-label",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nfor a in \"$@\"; do\n  case \"$a\" in\n    --label=agent-filed) echo \"could not add label: 'agent-filed' not found\" >&2; exit 1 ;;\n  esac\ndone\ncat >/dev/null\necho 'https://github.com/coyotespike/tau/issues/42'\n",
+                log1.display()
+            ),
+        );
+        let url1 = create_github_issue_with_labels(
+            "coyotespike/tau",
+            "Missing label fallback",
+            "body",
+            &["bug", "agent-filed"],
+            &gh1,
+        )
+        .unwrap();
+        assert_eq!(url1, "https://github.com/coyotespike/tau/issues/42");
+        let calls1 = std::fs::read_to_string(&log1).unwrap();
+        let lines1: Vec<&str> = calls1.lines().collect();
+        assert_eq!(lines1.len(), 2);
+        assert!(lines1[0].contains("--label=agent-filed"));
+        assert!(lines1[1].contains("--label=bug") && !lines1[1].contains("agent-filed"));
+
+        // Case 2: non-collaborator cannot add ANY labels -> falls back to no `--label` flags.
+        let log2 = tmp.path().join("gh2.log");
+        let gh2 = write_fake_gh(
+            "gh-no-label-perms",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nfor a in \"$@\"; do\n  case \"$a\" in\n    --label=*) echo \"could not add label: permission denied (HTTP 403)\" >&2; exit 1 ;;\n  esac\ndone\ncat >/dev/null\necho 'https://github.com/coyotespike/tau/issues/43'\n",
+                log2.display()
+            ),
+        );
+        let url2 = create_github_issue_with_labels(
+            "coyotespike/tau",
+            "Non-collaborator fallback",
+            "body",
+            &["bug", "agent-filed"],
+            &gh2,
+        )
+        .unwrap();
+        assert_eq!(url2, "https://github.com/coyotespike/tau/issues/43");
+        let calls2 = std::fs::read_to_string(&log2).unwrap();
+        let lines2: Vec<&str> = calls2.lines().collect();
+        assert_eq!(lines2.len(), 3);
+        assert!(!lines2[2].contains("--label="));
+
+        // Case 3: non-label auth error must fail immediately without retrying.
+        let log3 = tmp.path().join("gh3.log");
+        let gh3 = write_fake_gh(
+            "gh-auth-fail",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\necho 'HTTP 401: Bad credentials' >&2\nexit 1\n",
+                log3.display()
+            ),
+        );
+        let err3 = create_github_issue_with_labels(
+            "coyotespike/tau",
+            "Auth failure",
+            "body",
+            &["bug", "agent-filed"],
+            &gh3,
+        )
+        .unwrap_err();
+        assert!(format!("{err3:#}").contains("Bad credentials"));
+        assert_eq!(std::fs::read_to_string(&log3).unwrap().lines().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pty_agent_context_without_job_id_never_blocks_on_stdin() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct PtyAgentPrompter;
+        impl ConfirmPrompter for PtyAgentPrompter {
+            fn is_interactive_tty(&self) -> bool {
+                true
+            }
+            fn is_worker_context(&self) -> bool {
+                false
+            }
+            fn is_agent_env_context(&self) -> bool {
+                true
+            }
+            fn prompt_confirm_title(&self, _repo: &str, _expected_title: &str) -> Result<String> {
+                panic!("PTY agent context must never block waiting on interactive stdin");
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let gh_bin = tmp.path().join("fake-gh");
+        let gh_tmp = tmp.path().join(".fake-gh.tmp");
+        std::fs::write(
+            &gh_tmp,
+            "#!/bin/sh\nif [ \"$1\" = \"issue\" ] && [ \"$2\" = \"list\" ]; then echo '[]'; exit 0; fi\ncat >/dev/null\necho 'https://github.com/coyotespike/tau/issues/99'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh_tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&gh_tmp, &gh_bin).unwrap();
+
+        let req = ReportRequest {
+            title: "PTY report auto-confirm test".into(),
+            observed: "Observed clean error with zero PII.".into(),
+            repro: None,
+            impact: None,
+            hypothesis: None,
+            repo: DEFAULT_REPORT_REPO.into(),
+            peer: None,
+            github: true,
+            confirm: true,
+        };
+
+        // Allowed policy -> auto-confirms without calling prompt_confirm_title.
+        let allow_policy = AgentGithubFilingPolicy {
+            allow_agent_github_filing: true,
+            allowed_repo: DEFAULT_REPORT_REPO.into(),
+            label: "bug".into(),
+        };
+        let res = execute_report_with_policy(
+            &req,
+            None,
+            &gh_bin,
+            &[],
+            &PtyAgentPrompter,
+            &allow_policy,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.mode, "github-created");
+        assert_eq!(
+            res.github_result.unwrap().issue_url.as_deref(),
+            Some("https://github.com/coyotespike/tau/issues/99")
+        );
+
+        // Disallowed policy -> refuses immediately without calling prompt_confirm_title.
+        let deny_policy = AgentGithubFilingPolicy {
+            allow_agent_github_filing: false,
+            allowed_repo: DEFAULT_REPORT_REPO.into(),
+            label: "bug".into(),
+        };
+        let err = execute_report_with_policy(
+            &req,
+            None,
+            &gh_bin,
+            &[],
+            &PtyAgentPrompter,
+            &deny_policy,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("TAU_AGENT_CONTEXT"));
     }
 }

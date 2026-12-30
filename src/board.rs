@@ -2445,7 +2445,7 @@ fn recompute_ready(tx: &Transaction<'_>, completed_parent_id: &str, actor: &str,
 fn load_card(conn: &Connection, id: &str) -> Result<BoardCard> {
     let mut card = conn
         .query_row(
-            "SELECT id, title, notes, assignee, status, priority, origin, deadline_at, scheduled_at, verify_cmd, approved_at, approved_by, created_by_actor
+            "SELECT id, title, notes, assignee, status, priority, origin, deadline_at, scheduled_at, verify_cmd, approved_at, approved_by, created_by_actor, created_at, updated_at
              FROM tasks WHERE id = ?1",
             params![id],
             |r| {
@@ -2468,6 +2468,8 @@ fn load_card(conn: &Connection, id: &str) -> Result<BoardCard> {
                     verify_cmd: r.get(9)?,
                     approved_at: r.get(10)?,
                     approved_by: r.get(11)?,
+                    created_at: r.get(13)?,
+                    updated_at: r.get(14)?,
                 })
             },
         )
@@ -3671,5 +3673,14 @@ mod tests {
             .list_with_limit(Some("ready"), None, Some("bug"), Some(100))
             .unwrap();
         assert_eq!(big_lim.len(), 3);
+
+        // `board list --json` / `show --json` include `created_at` and `updated_at` timestamps.
+        for card in &big_lim {
+            assert!(card.created_at.is_some_and(|ts| ts > 0));
+            assert!(card.updated_at.is_some_and(|ts| ts > 0));
+            let val = serde_json::to_value(card).unwrap();
+            assert!(val["created_at"].as_i64().is_some_and(|ts| ts > 0));
+            assert!(val["updated_at"].as_i64().is_some_and(|ts| ts > 0));
+        }
     }
 }
