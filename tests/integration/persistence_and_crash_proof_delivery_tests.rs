@@ -1411,6 +1411,119 @@ async fn part_a_crash_proof_delivery_no_premature_injected_empty_and_no_reply_gu
 }
 
 #[tokio::test]
+async fn shutdown_guard_skips_direct_job_fallbacks_during_daemon_exit() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, ws) = build_test_config(&tmp, "");
+    let db = Db::open(&cfg.state_db_path).unwrap();
+    let tg = MockTgServer::start().await;
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let backend = ScriptedBackend::new(
+        "mock_backend",
+        vec![ScriptedTurn::WaitThenReply {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            text: "   ".into(),
+        }],
+    );
+    let mut backends: HashMap<String, Arc<dyn AgentBackend>> = HashMap::new();
+    backends.insert("mock_backend".into(), backend.clone());
+
+    let jobs = Arc::new(JobManager::new(db.clone(), 2));
+    jobs.set_shutdown_rx(shutdown_rx);
+    let runner = ProfileRunner::new_with_jobs(
+        "dev".into(),
+        cfg.raw.profiles["dev"].clone(),
+        Arc::clone(&cfg),
+        db.clone(),
+        Arc::new(backends),
+        Some(Arc::clone(&tg.client)),
+        Arc::clone(&jobs),
+    );
+
+    let now = unix_now();
+    db.insert_background_job(BackgroundJobRow {
+        job_id: "job-shutdown-race".into(),
+        profile_name: "dev".into(),
+        chat_id: 123456789,
+        thread_id: None,
+        backend_id: "mock_backend".into(),
+        workspace: ws.display().to_string(),
+        prompt_preview: "Long background report".into(),
+        status: "completed".into(),
+        result_path: Some(ws.join(".tau-jobs/job-shutdown-race.md").display().to_string()),
+        result_preview: Some("Finished".into()),
+        delivered_to_chat: false,
+        injected_to_context: false,
+        created_at: now - 10,
+        started_at: Some(now - 9),
+        finished_at: Some(now - 1),
+        notify: true,
+        parent_job_id: None,
+        attempt: 1,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // Case 1: Mid-turn shutdown race — synthetic completion turn is in-flight when SIGTERM/shutdown
+    // triggers, then returns empty text. Must NOT fire `send_direct_job_fallbacks`.
+    let rx = runner
+        .inject_job_completion_turn(
+            "job-shutdown-race".into(),
+            123456789,
+            None,
+            "[Background job job-shutdown-race completed in 8s] Long background report\nFinished"
+                .into(),
+            "SHOULD_NEVER_POST_DURING_SHUTDOWN".into(),
+        )
+        .await;
+    started.notified().await;
+    let _ = shutdown_tx.send(true);
+    release.notify_one();
+
+    assert_eq!(
+        rx.await.unwrap(),
+        SyntheticTurnOutcome::FallbackDirect { delivered: false },
+        "mid-turn shutdown guard must skip send_direct_job_fallbacks"
+    );
+
+    // Case 2: Subsequent synthetic turn arriving while shutdown is already active also skips fallback.
+    let rx2 = runner
+        .inject_job_completion_turn(
+            "job-shutdown-race".into(),
+            123456789,
+            None,
+            "[Background job job-shutdown-race completed in 8s] Long background report\nFinished"
+                .into(),
+            "SHOULD_ALSO_NEVER_POST_DURING_SHUTDOWN".into(),
+        )
+        .await;
+    assert_eq!(
+        rx2.await.unwrap(),
+        SyntheticTurnOutcome::FallbackDirect { delivered: false },
+        "pre-turn shutdown guard must skip send_direct_job_fallbacks"
+    );
+
+    // Zero Telegram messages should have been posted, and the DB row must stay undelivered for boot reconciliation.
+    assert!(
+        tg.sent_texts().await.is_empty(),
+        "no direct fallback message may be sent during shutdown; got: {:?}",
+        tg.sent_texts().await
+    );
+    let row = db
+        .get_background_job("job-shutdown-race".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!row.delivered_to_chat && !row.injected_to_context);
+
+    tg.handle.abort();
+}
+
+#[tokio::test]
 async fn part_a_fresh_session_compact_job_context_skips_idle_resumed_and_already_bridged() {
     let tmp = TempDir::new().unwrap();
     let (cfg, ws) = build_test_config(&tmp, "");

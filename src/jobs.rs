@@ -2487,6 +2487,7 @@ impl JobManager {
                     elapsed_secs,
                     &current_preview,
                     &full_body,
+                    result_path.as_deref(),
                 );
                 let mut delivered_to_chat = false;
                 if let Some(ref tg) = runner.tg {
@@ -2556,6 +2557,7 @@ impl JobManager {
                         elapsed_secs,
                         &current_preview,
                         &full_body,
+                        result_path.as_deref(),
                     );
                     deliver_job_completion(
                         &runner,
@@ -2982,6 +2984,7 @@ impl JobManager {
                                             elapsed_secs,
                                             &row.prompt_preview,
                                             &body,
+                                            None,
                                         );
                                         deliver_job_completion(
                                             &runner,
@@ -4143,6 +4146,7 @@ impl JobManager {
                         *elapsed_secs,
                         &rec.row.prompt_preview,
                         body,
+                        Some(result_path.as_str()),
                     ),
                 ),
                 ReconcileOutcome::UndeliveredTerminal {
@@ -4173,6 +4177,7 @@ impl JobManager {
                         *elapsed_secs,
                         &rec.row.prompt_preview,
                         body,
+                        result_path.as_deref(),
                     ),
                 ),
                 ReconcileOutcome::Interrupted => {
@@ -5085,24 +5090,25 @@ fn truncate_report_excerpt(full_body: &str, max_chars: usize) -> String {
     format!("{cut}\n… ({omitted} more chars in report file)")
 }
 
-/// Maximum body characters delivered in full to Telegram (~3 Telegram chunks).
-/// Reports up to this limit are sent verbatim; massive outputs above it are cleanly
-/// truncated at a paragraph/newline boundary so mobile users still receive ~3 readable
-/// chunks directly in chat without pointing to unusable local file paths.
-pub const MAX_TELEGRAM_JOB_BODY_CHARS: usize = 12_000;
-const TRUNCATED_TELEGRAM_JOB_BODY_CHARS: usize = 11_400;
+/// Maximum body preview characters included in a direct/fallback Telegram job notification.
+/// Full worker reports are written to `.tau-jobs/<job_id>.md`; Telegram only receives a
+/// compact 1–2 line summary + report path so direct/fallback posts never dump raw Markdown walls.
+pub const MAX_TELEGRAM_JOB_BODY_CHARS: usize = 180;
+const MAX_TELEGRAM_JOB_TASK_CHARS: usize = 72;
+const MAX_TELEGRAM_JOB_REPORT_PATH_CHARS: usize = 64;
 
 /// Format a completed/failed/cancelled/timed-out background job notification for Telegram.
 ///
-/// Delivers the full clean Markdown report directly in chat (for `TelegramClient::send_long_message`
-/// to split cleanly with Markdown->HTML rendering) and never tells mobile users to open local
-/// `.tau-jobs/<id>.md` file paths.
+/// Produces a compact, mobile-friendly summary (status header, short task preview, 1–2 line
+/// excerpt capped at `MAX_TELEGRAM_JOB_BODY_CHARS`, and optional report path) so direct or
+/// fallback posts stay concise (`<= 400` chars) and never dump raw multi-paragraph Markdown.
 pub fn format_job_completion_telegram(
     job_id: &str,
     status: &str,
     elapsed_secs: i64,
     prompt_preview: &str,
     full_body: &str,
+    result_path: Option<&str>,
 ) -> String {
     let icon = match status {
         "completed" => "✅",
@@ -5110,76 +5116,96 @@ pub fn format_job_completion_telegram(
         "timed_out" => "⏱",
         _ => "❌",
     };
-    let body = prepare_job_body_for_telegram(full_body, MAX_TELEGRAM_JOB_BODY_CHARS);
+    let task = make_prompt_preview(prompt_preview, MAX_TELEGRAM_JOB_TASK_CHARS);
+    let preview = compact_telegram_job_preview(full_body, MAX_TELEGRAM_JOB_BODY_CHARS);
+    let report_line = result_path
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| format!("\n**Report:** `{}`", format_telegram_report_path(p)))
+        .unwrap_or_default();
     format!(
-        "{icon} **Background job `{job_id}` {status}** ({elapsed_secs}s)\n**Task:** {prompt_preview}\n\n{body}"
+        "{icon} **Background job `{job_id}` {status}** ({elapsed_secs}s)\n**Task:** {task}\n{preview}{report_line}"
     )
 }
 
-fn prepare_job_body_for_telegram(full_body: &str, max_full_chars: usize) -> String {
-    let trimmed = full_body.trim();
-    if trimmed.is_empty() {
-        return "(no output)".to_string();
+fn format_telegram_report_path(result_path: &str) -> String {
+    let trimmed = result_path.trim();
+    if let Some(idx) = trimmed.rfind(".tau-jobs/") {
+        return trimmed[idx..].to_string();
     }
-
-    let total_chars = trimmed.chars().count();
-    if total_chars <= max_full_chars {
-        return trimmed.to_string();
+    if let Some(idx) = trimmed.rfind(".tau-jobs\\") {
+        return trimmed[idx..].replace('\\', "/");
     }
+    let char_count = trimmed.chars().count();
+    if char_count <= MAX_TELEGRAM_JOB_REPORT_PATH_CHARS {
+        trimmed.to_string()
+    } else {
+        let keep = MAX_TELEGRAM_JOB_REPORT_PATH_CHARS.saturating_sub(1);
+        let tail: String = trimmed.chars().skip(char_count - keep).collect();
+        format!("…{tail}")
+    }
+}
 
-    let target_chars = max_full_chars.clamp(1, TRUNCATED_TELEGRAM_JOB_BODY_CHARS);
-    let byte_end = trimmed
+fn compact_telegram_job_preview(full_body: &str, max_chars: usize) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    for raw_line in full_body.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.is_empty() {
+            continue;
+        }
+        let cleaned = trimmed
+            .trim_start_matches('#')
+            .trim_start_matches('>')
+            .trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let single = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !single.is_empty() {
+            lines.push(single);
+            if lines.len() >= 2 {
+                break;
+            }
+        }
+    }
+    let joined = if lines.is_empty() {
+        let fallback = full_body
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("```") && !l.starts_with("~~~"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let collapsed = fallback.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            return "(no output)".to_string();
+        }
+        collapsed
+    } else {
+        lines.join("\n")
+    };
+    if joined.chars().count() <= max_chars {
+        return joined;
+    }
+    let byte_end = joined
         .char_indices()
-        .nth(target_chars)
+        .nth(max_chars.saturating_sub(1))
         .map(|(idx, _)| idx)
-        .unwrap_or(trimmed.len());
-    let candidate = &trimmed[..byte_end];
-
+        .unwrap_or(joined.len());
+    let candidate = &joined[..byte_end];
     let min_keep = candidate.len() / 2;
     let cut = candidate
-        .rfind("\n\n")
+        .rfind('\n')
         .filter(|&i| i >= min_keep)
-        .or_else(|| candidate.rfind('\n').filter(|&i| i >= min_keep))
         .or_else(|| candidate.rfind(char::is_whitespace).filter(|&i| i >= min_keep))
         .map(|i| &candidate[..i])
         .unwrap_or(candidate)
         .trim_end();
-
-    let mut out = cut.to_string();
-    if let Some((fence_ch, fence_len)) = find_unclosed_code_fence(cut) {
-        out.push('\n');
-        for _ in 0..fence_len {
-            out.push(fence_ch);
-        }
-    }
-
-    let shown_chars = cut.chars().count();
-    let omitted_chars = total_chars.saturating_sub(shown_chars);
-    out.push_str(&format!(
-        "\n\n… *(output truncated after ~{shown_chars} chars; {omitted_chars} more chars omitted — reply if you want specific remaining sections)*"
-    ));
-    out
-}
-
-fn find_unclosed_code_fence(md: &str) -> Option<(char, usize)> {
-    let mut open: Option<(char, usize)> = None;
-    for line in md.lines() {
-        let trimmed = line.trim_start();
-        if let Some((fence_ch, fence_len)) = open {
-            let run = trimmed.chars().take_while(|&c| c == fence_ch).count();
-            if run >= fence_len && trimmed[run * fence_ch.len_utf8()..].trim().is_empty() {
-                open = None;
-            }
-        } else if let Some(first) = trimmed.chars().next() {
-            if first == '`' || first == '~' {
-                let run = trimmed.chars().take_while(|&c| c == first).count();
-                if run >= 3 {
-                    open = Some((first, run));
-                }
-            }
-        }
-    }
-    open
+    format!("{cut}…")
 }
 
 pub fn make_prompt_preview(text: &str, max_chars: usize) -> String {
@@ -5804,7 +5830,7 @@ mod tests {
     }
 
     #[test]
-    fn format_job_completion_telegram_delivers_full_markdown_without_local_path() {
+    fn format_job_completion_telegram_stays_concise_with_report_path() {
         let body = "## Summary\n\n\
             - Verified all modules cleanly\n\
             - Checked **formatting** and `code_spans`\n\n\
@@ -5822,40 +5848,24 @@ mod tests {
             14,
             "Audit repository health",
             &body,
+            Some("/tmp/workspace/.tau-jobs/job-12345678.md"),
         );
 
-        assert!(rendered.starts_with("✅ **Background job `job-12345678` completed** (14s)\n**Task:** Audit repository health\n\n"));
-        assert!(rendered.contains("## Summary"));
-        assert!(rendered.contains("```rust\nfn answer() -> u32 { 42 }\n```"));
-        assert!(rendered.contains("FINAL_REPORT_SENTINEL"));
-        assert!(!rendered.contains(".tau-jobs"));
-        assert!(!rendered.contains("**Output:**"));
-        assert!(!rendered.contains("output truncated"));
+        assert!(rendered.starts_with("✅ **Background job `job-12345678` completed** (14s)\n**Task:** Audit repository health\n"));
+        assert!(rendered.contains("Summary"));
+        assert!(rendered.contains("Verified all modules cleanly"));
+        assert!(rendered.contains("**Report:** `.tau-jobs/job-12345678.md`"));
+        assert!(!rendered.contains("FINAL_REPORT_SENTINEL"));
+        assert!(!rendered.contains("```rust"));
+        assert!(
+            rendered.chars().count() <= 400,
+            "concise Telegram fallback must stay <= 400 chars; got {} chars:\n{rendered}",
+            rendered.chars().count()
+        );
     }
 
     #[test]
-    fn format_job_completion_telegram_delivers_reports_up_to_limit_in_full() {
-        let body = format!(
-            "{}\n\nTAIL_UNDER_LIMIT_MARKER",
-            "A".repeat(MAX_TELEGRAM_JOB_BODY_CHARS - 30)
-        );
-        assert!(body.chars().count() <= MAX_TELEGRAM_JOB_BODY_CHARS);
-
-        let rendered = format_job_completion_telegram(
-            "job-abcdef12",
-            "completed",
-            9,
-            "Long analysis",
-            &body,
-        );
-
-        assert!(rendered.contains("TAIL_UNDER_LIMIT_MARKER"));
-        assert!(!rendered.contains("output truncated"));
-        assert!(!rendered.contains(".tau-jobs"));
-    }
-
-    #[test]
-    fn format_job_completion_telegram_caps_massive_output_into_clean_chunks() {
+    fn format_job_completion_telegram_caps_massive_output_strictly_under_400_chars() {
         let paragraph = "Finding item with details and metrics for mobile readers.\n\n";
         let body = paragraph.repeat(400); // ~23,600 chars
         assert!(body.chars().count() > 20_000);
@@ -5864,39 +5874,35 @@ mod tests {
             "job-massive1",
             "completed",
             42,
-            "Massive log dump",
+            &"Very long prompt description that repeats many times ".repeat(5),
             &body,
+            Some("/var/folders/example/workspace/.tau-jobs/job-massive1.md"),
         );
 
-        assert!(rendered.contains("output truncated"));
-        assert!(!rendered.contains(".tau-jobs"));
-        assert!(!rendered.contains("**Output:**"));
+        assert!(rendered.contains("**Report:** `.tau-jobs/job-massive1.md`"));
         assert!(
-            rendered.chars().count() <= MAX_TELEGRAM_JOB_BODY_CHARS + 300,
-            "capped Telegram notification should stay near 3 chunks; got {} chars",
+            rendered.chars().count() <= 400,
+            "massive report fallback must stay <= 400 chars; got {} chars:\n{rendered}",
             rendered.chars().count()
         );
-
         let chunks = crate::markdown::split_markdown_for_telegram_html(
             &rendered,
             crate::telegram::TELEGRAM_MAX_MESSAGE_CHARS,
         );
-        assert!(
-            chunks.len() <= 3,
-            "massive capped output should split into <= 3 Telegram chunks; got {}",
-            chunks.len()
+        assert_eq!(
+            chunks.len(),
+            1,
+            "concise Telegram job notification must fit in a single message"
         );
-        assert!(chunks.last().unwrap().contains("output truncated"));
     }
 
     #[test]
-    fn format_job_completion_telegram_closes_open_code_fence_on_truncation() {
+    fn format_job_completion_telegram_skips_code_fences_and_handles_code_only_body() {
         let mut body = String::from("## Logs\n\n```rust\n");
         for i in 0..500 {
             body.push_str(&format!("let line_{i} = \"some log output line value\";\n"));
         }
-        body.push_str("```\n");
-        assert!(body.chars().count() > MAX_TELEGRAM_JOB_BODY_CHARS);
+        body.push_str("```\nAll checks passed cleanly.\n");
 
         let rendered = format_job_completion_telegram(
             "job-fence001",
@@ -5904,29 +5910,39 @@ mod tests {
             11,
             "Dump Rust logs",
             &body,
+            Some("/tmp/ws/.tau-jobs/job-fence001.md"),
         );
 
-        assert!(rendered.contains("\n```\n\n… *(output truncated"));
-        let html = crate::markdown::markdown_to_telegram_html(&rendered);
-        assert!(
-            html.contains("</pre>\n\n… <i>(output truncated"),
-            "truncation notice must render outside closed <pre> block; got tail:\n{}",
-            &html[html.len().saturating_sub(300)..]
+        assert!(rendered.contains("Logs"));
+        assert!(rendered.contains("All checks passed cleanly."));
+        assert!(!rendered.contains("let line_0"));
+        assert!(rendered.chars().count() <= 400);
+
+        let code_only = "```sh\necho hello world\n```";
+        let rendered_code_only = format_job_completion_telegram(
+            "job-fence002",
+            "completed",
+            2,
+            "Run shell",
+            code_only,
+            None,
         );
+        assert!(rendered_code_only.contains("echo hello world"));
+        assert!(!rendered_code_only.contains("```"));
     }
 
     #[test]
     fn format_job_completion_telegram_handles_empty_body_and_status_icons() {
-        let empty = format_job_completion_telegram("job-e1", "completed", 1, "Task", "   \n  ");
+        let empty = format_job_completion_telegram("job-e1", "completed", 1, "Task", "   \n  ", None);
         assert!(empty.ends_with("(no output)"));
 
-        let cancelled = format_job_completion_telegram("job-c1", "cancelled", 2, "Task", "Stopped");
+        let cancelled = format_job_completion_telegram("job-c1", "cancelled", 2, "Task", "Stopped", None);
         assert!(cancelled.starts_with("🚫 "));
 
-        let timed_out = format_job_completion_telegram("job-t1", "timed_out", 30, "Task", "Late");
+        let timed_out = format_job_completion_telegram("job-t1", "timed_out", 30, "Task", "Late", None);
         assert!(timed_out.starts_with("⏱ "));
 
-        let failed = format_job_completion_telegram("job-f1", "failed", 3, "Task", "Boom");
+        let failed = format_job_completion_telegram("job-f1", "failed", 3, "Task", "Boom", None);
         assert!(failed.starts_with("❌ "));
     }
 

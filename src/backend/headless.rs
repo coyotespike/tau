@@ -1984,4 +1984,62 @@ args = ["--stream-json"]
             );
         }
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_stream_json_child_receives_tau_browser_cdp_url_env() {
+        let tmp = TempDir::new().unwrap();
+        let env_log = tmp.path().join("cdp_env.log");
+        let script = tmp.path().join("fake-browser-cli");
+        write_exec_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s' \"$TAU_BROWSER_CDP_URL\" > '{}'\n\
+                 echo '{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"browser ok\"}}'\n",
+                env_log.display(),
+            ),
+        );
+
+        let cfg: BackendConfig = toml::from_str(&format!(
+            r#"
+kind = "headless_cli"
+protocol = "browser_stream_json"
+command = {:?}
+args = ["--stream-json"]
+"#,
+            script.display().to_string(),
+        ))
+        .unwrap();
+        let backend = HeadlessCliBackend::new("test_browser".to_string(), cfg);
+        let mut env = BTreeMap::new();
+        env.insert(
+            crate::browser::BROWSER_CDP_URL_ENV.to_string(),
+            "http://127.0.0.1:9334".to_string(),
+        );
+
+        let handle = backend
+            .open_session("test", tmp.path(), None, &SessionOverrides::default(), &env)
+            .await
+            .unwrap();
+        let (view_tx, _) = watch::channel(TurnView::default());
+        let (ctrl_tx, _ctrl_rx) = mpsc::unbounded_channel();
+        backend
+            .prompt(
+                &handle,
+                PromptInput {
+                    text: "Open example.com".to_string(),
+                    attachments: vec![],
+                },
+                TurnSink {
+                    view_tx,
+                    control_tx: ctrl_tx,
+                },
+            )
+            .await
+            .unwrap();
+
+        let observed = std::fs::read_to_string(&env_log).unwrap();
+        assert_eq!(observed, "http://127.0.0.1:9334");
+    }
 }

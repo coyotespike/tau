@@ -1508,7 +1508,23 @@ impl ResolvedConfig {
                 env.insert(key.clone(), val);
             }
         }
-        // Explicit backend env overrides passthrough (e.g. full PATH under launchd)
+        // Propagate `[browser].cdp_url` via `TAU_BROWSER_CDP_URL` so local browser backends and
+        // wrappers share a single source of truth unless overridden in `[backends.<id>.env]`
+        // or by an explicit `--cdp-url` CLI flag.
+        if let Some(cdp_url) = self
+            .raw
+            .browser
+            .as_ref()
+            .and_then(|b| b.cdp_url.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            env.insert(
+                crate::browser::BROWSER_CDP_URL_ENV.to_string(),
+                cdp_url.to_string(),
+            );
+        }
+        // Explicit backend env overrides passthrough and `[browser].cdp_url` (e.g. full PATH under launchd)
         for (k, v) in &backend.env {
             env.insert(k.clone(), v.clone());
         }
@@ -2090,6 +2106,77 @@ openrouter_flash = "deepseek/deepseek-v4.1-flash-1214"
         let bad_proto = valid_toml.replace("claude_stream_json", "codex_jsonl");
         let err = ResolvedConfig::from_raw(toml::from_str(&bad_proto).unwrap()).unwrap_err();
         assert!(err.to_string().contains("claude_stream_json"));
+    }
+
+    #[test]
+    fn build_child_env_propagates_browser_cdp_url_with_backend_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let state_db = dir.path().join("tau.sqlite");
+
+        // 1. `[browser].cdp_url` propagates to `TAU_BROWSER_CDP_URL`.
+        let toml_with_cdp = format!(
+            r#"
+[hub]
+name = "cdp-env-test"
+state_db = {:?}
+[security]
+allowed_telegram_user_ids = [123456789]
+[browser]
+cdp_url = "http://127.0.0.1:9334"
+[backends.local_browser]
+kind = "headless_cli"
+protocol = "browser_stream_json"
+command = "/usr/bin/true"
+[backends.override_browser]
+kind = "headless_cli"
+protocol = "browser_stream_json"
+command = "/usr/bin/true"
+[backends.override_browser.env]
+TAU_BROWSER_CDP_URL = "http://127.0.0.1:9444"
+[profiles.main]
+enabled = true
+workspace = {:?}
+primary_backend = "local_browser"
+"#,
+            state_db.display().to_string(),
+            ws.display().to_string(),
+        );
+        let resolved = ResolvedConfig::from_raw(toml::from_str(&toml_with_cdp).unwrap()).unwrap();
+        let prof = &resolved.raw.profiles["main"];
+
+        let env_default = resolved
+            .build_child_env(prof, &resolved.raw.backends["local_browser"])
+            .unwrap();
+        assert_eq!(
+            env_default.get(crate::browser::BROWSER_CDP_URL_ENV).map(String::as_str),
+            Some("http://127.0.0.1:9334")
+        );
+
+        // 2. Explicit `[backends.<id>.env].TAU_BROWSER_CDP_URL` overrides `[browser].cdp_url`.
+        let env_override = resolved
+            .build_child_env(prof, &resolved.raw.backends["override_browser"])
+            .unwrap();
+        assert_eq!(
+            env_override.get(crate::browser::BROWSER_CDP_URL_ENV).map(String::as_str),
+            Some("http://127.0.0.1:9444")
+        );
+
+        // 3. When `[browser].cdp_url` is absent, `TAU_BROWSER_CDP_URL` is omitted.
+        let toml_no_cdp = toml_with_cdp.replace(
+            "[browser]\ncdp_url = \"http://127.0.0.1:9334\"\n",
+            "",
+        );
+        let resolved_no_cdp =
+            ResolvedConfig::from_raw(toml::from_str(&toml_no_cdp).unwrap()).unwrap();
+        let env_absent = resolved_no_cdp
+            .build_child_env(
+                &resolved_no_cdp.raw.profiles["main"],
+                &resolved_no_cdp.raw.backends["local_browser"],
+            )
+            .unwrap();
+        assert!(!env_absent.contains_key(crate::browser::BROWSER_CDP_URL_ENV));
     }
 
     #[test]

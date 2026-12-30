@@ -1924,6 +1924,21 @@ TASK: Open https://www.amazon.com/gp/cart/view.html and submit Amazon Business r
         vec![None],
         "stateless cold replay must not pass pending-* resume_id"
     );
+
+    // Verify that running the stateless `codex_jsonl` replay job NEVER persisted a synthetic
+    // `pending-*` vendor_session_id into `background_jobs` (via either stream.rs or jobs.rs).
+    let all_jobs = db
+        .list_background_jobs(Some("main".into()), Some(10001), 20)
+        .await
+        .unwrap();
+    let replayed_codex = all_jobs
+        .iter()
+        .find(|j| j.parent_job_id.as_deref() == Some("job-codex-zero"))
+        .expect("expected replayed codex child job row");
+    assert_eq!(
+        replayed_codex.vendor_session_id, None,
+        "stateless backend must NEVER persist pending-* vendor_session_id in background_jobs"
+    );
 }
 
 // ============================================================================

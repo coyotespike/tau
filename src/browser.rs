@@ -10,6 +10,11 @@
 
 use crate::config::TauConfig;
 
+/// Environment variable carrying `[browser].cdp_url` into child backend processes so
+/// local browser wrappers (`runner.py`, SSH wrappers) inherit `[browser].cdp_url` as their
+/// default CDP endpoint unless `--cdp-url` is explicitly passed on the command line.
+pub const BROWSER_CDP_URL_ENV: &str = "TAU_BROWSER_CDP_URL";
+
 /// Standing scope, method, checkout, and reporting notes prepended to every `browser` task.
 pub const BROWSER_PREAMBLE: &str = "SCOPE: only the user's own accounts, registrations, filings, and purchases they explicitly directed. Complete explicitly directed checkouts end-to-end with no confirm-before-pay pause using the operator's saved payment method (Link when configured/available): verify item, quantity, shipping, and total match the task before submitting, only purchase what was explicitly requested, and never print credentials or payment details. Never bulk/throwaway account creation, spam, high-volume scraping, or evading a rate limit or ban. METHOD: prefer a real, visible (non-headless) Chrome over CDP (see [browser] cdp_url). Re-read element rects before every click; screenshots may be at devicePixelRatio 2. Credentials come from the password manager or browser, never from chat; never print passwords. If an email/SMS verification code is needed, report exactly what is needed and stop. REPORT: final page title/URL, result or order confirmation details (confirmation number, total), and any error.";
 

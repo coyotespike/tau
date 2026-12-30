@@ -3131,13 +3131,13 @@ async fn http_delegate_endpoint_scoping_and_context_bridge() {
 }
 
 #[tokio::test]
-async fn background_job_delivers_full_markdown_report_to_telegram_without_local_path() {
+async fn background_job_delivers_concise_telegram_summary_with_full_disk_report() {
     let tmp = TempDir::new().unwrap();
     let tg = MockTelegramHarness::start("antigravity").await;
     let (runner, acp, db, ws) = build_delegation_test_runner_with_mode(&tmp, Arc::clone(&tg.client), 2, 30, "direct");
 
-    // 1. Multi-section Markdown report > 4,500 chars (< 12,000 chars): must be delivered IN FULL
-    // across multiple Telegram HTML chunks with ZERO local `.tau-jobs` path references.
+    // 1. Multi-section Markdown report > 4,500 chars: full report is saved to `.tau-jobs/<id>.md`,
+    // while Telegram receives a single concise mobile summary + report path (never a multi-chunk wall).
     let mut long_report = String::from("Audit results:\n\n## Report Summary\n\n- **Status:** green\n\n");
     for i in 0..80 {
         long_report.push_str(&format!(
@@ -3146,7 +3146,6 @@ async fn background_job_delivers_full_markdown_report_to_telegram_without_local_
     }
     long_report.push_str("\nFINAL_MOBILE_REPORT_END_SENTINEL");
     assert!(long_report.chars().count() > 4_500);
-    assert!(long_report.chars().count() < 11_000);
 
     runner
         .handle_telegram_message(make_tg_msg(123456789, 101, &format!("/bg {long_report}")))
@@ -3181,35 +3180,29 @@ async fn background_job_delivers_full_markdown_report_to_telegram_without_local_
         .filter(|m| !m.text.contains("Use <code>/jobs</code>"))
         .map(|m| m.text.clone())
         .collect();
-    assert!(
-        sent_after_job1.len() >= 2,
-        "~5.5k Markdown report must split cleanly across >= 2 Telegram messages; got {}",
+    assert_eq!(
+        sent_after_job1.len(),
+        1,
+        "concise Telegram completion must send a single short message; got {}",
         sent_after_job1.len()
     );
-    let joined1 = sent_after_job1.join("\n");
+    let msg1 = &sent_after_job1[0];
     assert!(
-        joined1.contains("<b>Report Summary</b>"),
-        "Telegram delivery must render Markdown headings to HTML; got:\n{joined1}"
+        msg1.contains(&format!(".tau-jobs/{}.md", job1.job_id)),
+        "Telegram summary must include workspace-relative report path; got:\n{msg1}"
     );
     assert!(
-        joined1.contains("<b>Status:</b> green"),
-        "Telegram delivery must render Markdown bold to HTML; got:\n{joined1}"
+        !msg1.contains("FINAL_MOBILE_REPORT_END_SENTINEL"),
+        "Telegram summary must NOT dump giant raw Markdown worker reports; got:\n{msg1}"
     );
     assert!(
-        joined1.contains("FINAL_MOBILE_REPORT_END_SENTINEL"),
-        "Telegram delivery must include the full report through the final sentinel"
-    );
-    assert!(
-        !joined1.contains(".tau-jobs"),
-        "Telegram completion message must NEVER point mobile users to local .tau-jobs paths; got:\n{joined1}"
-    );
-    assert!(
-        !joined1.contains("Output:"),
-        "Telegram completion message must NOT include an Output: local path section; got:\n{joined1}"
+        msg1.chars().count() <= 480,
+        "rendered HTML Telegram summary should stay compact; got {} chars:\n{msg1}",
+        msg1.chars().count()
     );
 
-    // 2. Massive output (> 12,000 chars): full output still saved to disk, while Telegram
-    // receives <= 3 clean chunks with a truncation note and zero local file paths.
+    // 2. Massive output (> 20,000 chars): full output still saved to disk, while Telegram
+    // still receives ONE concise summary + report path.
     tg.sent.lock().unwrap().clear();
     let mut massive_report = String::new();
     for i in 0..320 {
@@ -3255,19 +3248,20 @@ async fn background_job_delivers_full_markdown_report_to_telegram_without_local_
         .filter(|m| !m.text.contains("Use <code>/jobs</code>"))
         .map(|m| m.text.clone())
         .collect();
-    assert!(
-        !sent_after_job2.is_empty() && sent_after_job2.len() <= 3,
-        "massive output must be capped cleanly to <= 3 Telegram chunks; got {}",
+    assert_eq!(
+        sent_after_job2.len(),
+        1,
+        "massive output must stay a single concise Telegram summary; got {}",
         sent_after_job2.len()
     );
-    let joined2 = sent_after_job2.join("\n");
+    let msg2 = &sent_after_job2[0];
     assert!(
-        joined2.contains("output truncated"),
-        "massive capped output must include a clear truncation note; got:\n{joined2}"
+        msg2.contains(&format!(".tau-jobs/{}.md", job2.job_id)),
+        "concise summary must reference .tau-jobs report path; got:\n{msg2}"
     );
     assert!(
-        !joined2.contains(".tau-jobs"),
-        "capped Telegram output must NEVER expose local .tau-jobs paths; got:\n{joined2}"
+        !msg2.contains("MASSIVE_DISK_ONLY_TAIL_MARKER"),
+        "concise summary must never dump full massive report to Telegram; got:\n{msg2}"
     );
 
     acp.shutdown().await;

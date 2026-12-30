@@ -702,6 +702,26 @@ impl ProfileRunner {
         let lock = self.chat_lock(target).await;
         let _guard = lock.lock().await;
 
+        if self.jobs.is_shutting_down() {
+            info!(
+                profile = %self.profile_name,
+                chat_id,
+                thread_id = ?thread_id,
+                jobs = ?item.job_ids,
+                "daemon shutting down; deferring synthetic job completion turn to startup reconciliation"
+            );
+            {
+                let mut in_flight = self.in_flight_synthetic_jobs.lock().await;
+                for jid in &item.job_ids {
+                    in_flight.remove(jid);
+                }
+            }
+            for tx in item.done_txs {
+                let _ = tx.send(SyntheticTurnOutcome::FallbackDirect { delivered: false });
+            }
+            return;
+        }
+
         let run_attempt: Result<BackgroundJobRunResult> = async {
             let mut session_row = self
                 .load_or_default_session_for_scope(&scope_key, chat_id)
@@ -756,17 +776,32 @@ impl ProfileRunner {
             Ok(res) if !res.failed && !res.timed_out && !res.cancelled => {
                 let reply_text = res.output.unwrap_or_default();
                 if res.empty_output || is_empty_job_output(&reply_text) {
-                    warn!(
-                        profile = %self.profile_name,
-                        chat_id,
-                        thread_id = ?thread_id,
-                        jobs = ?item.job_ids,
-                        "orchestrator synthetic turn returned empty text response; falling back to direct Telegram post"
-                    );
-                    let delivered = self
-                        .send_direct_job_fallbacks(target, &item.job_ids, &item.fallback_messages)
-                        .await;
-                    SyntheticTurnOutcome::FallbackDirect { delivered }
+                    if self.jobs.is_shutting_down() {
+                        info!(
+                            profile = %self.profile_name,
+                            chat_id,
+                            thread_id = ?thread_id,
+                            jobs = ?item.job_ids,
+                            "daemon shutting down during empty synthetic completion turn; skipping direct Telegram fallback"
+                        );
+                        SyntheticTurnOutcome::FallbackDirect { delivered: false }
+                    } else {
+                        warn!(
+                            profile = %self.profile_name,
+                            chat_id,
+                            thread_id = ?thread_id,
+                            jobs = ?item.job_ids,
+                            "orchestrator synthetic turn returned empty text response; falling back to direct Telegram post"
+                        );
+                        let delivered = self
+                            .send_direct_job_fallbacks(
+                                target,
+                                &item.job_ids,
+                                &item.fallback_messages,
+                            )
+                            .await;
+                        SyntheticTurnOutcome::FallbackDirect { delivered }
+                    }
                 } else if is_no_reply(&reply_text) {
                     let allow_suppress = self
                         .synthetic_batch_allows_no_reply_suppression(&item.job_ids, &item.text)
@@ -859,32 +894,56 @@ impl ProfileRunner {
                 }
             }
             Ok(res) => {
-                warn!(
-                    profile = %self.profile_name,
-                    chat_id,
-                    failed = res.failed,
-                    timed_out = res.timed_out,
-                    cancelled = res.cancelled,
-                    jobs = ?item.job_ids,
-                    "orchestrator synthetic turn did not complete cleanly; falling back to direct Telegram post"
-                );
-                let delivered = self
-                    .send_direct_job_fallbacks(target, &item.job_ids, &item.fallback_messages)
-                    .await;
-                SyntheticTurnOutcome::FallbackDirect { delivered }
+                if self.jobs.is_shutting_down() {
+                    info!(
+                        profile = %self.profile_name,
+                        chat_id,
+                        failed = res.failed,
+                        timed_out = res.timed_out,
+                        cancelled = res.cancelled,
+                        jobs = ?item.job_ids,
+                        "daemon shutting down during interrupted synthetic completion turn; skipping direct Telegram fallback"
+                    );
+                    SyntheticTurnOutcome::FallbackDirect { delivered: false }
+                } else {
+                    warn!(
+                        profile = %self.profile_name,
+                        chat_id,
+                        failed = res.failed,
+                        timed_out = res.timed_out,
+                        cancelled = res.cancelled,
+                        jobs = ?item.job_ids,
+                        "orchestrator synthetic turn did not complete cleanly; falling back to direct Telegram post"
+                    );
+                    let delivered = self
+                        .send_direct_job_fallbacks(target, &item.job_ids, &item.fallback_messages)
+                        .await;
+                    SyntheticTurnOutcome::FallbackDirect { delivered }
+                }
             }
             Err(err) => {
-                warn!(
-                    profile = %self.profile_name,
-                    chat_id,
-                    error = %err,
-                    jobs = ?item.job_ids,
-                    "orchestrator synthetic turn errored; falling back to direct Telegram post"
-                );
-                let delivered = self
-                    .send_direct_job_fallbacks(target, &item.job_ids, &item.fallback_messages)
-                    .await;
-                SyntheticTurnOutcome::FallbackDirect { delivered }
+                if self.jobs.is_shutting_down() {
+                    info!(
+                        profile = %self.profile_name,
+                        chat_id,
+                        error = %err,
+                        jobs = ?item.job_ids,
+                        "daemon shutting down during synthetic completion turn error; skipping direct Telegram fallback"
+                    );
+                    SyntheticTurnOutcome::FallbackDirect { delivered: false }
+                } else {
+                    warn!(
+                        profile = %self.profile_name,
+                        chat_id,
+                        error = %err,
+                        jobs = ?item.job_ids,
+                        "orchestrator synthetic turn errored; falling back to direct Telegram post"
+                    );
+                    let delivered = self
+                        .send_direct_job_fallbacks(target, &item.job_ids, &item.fallback_messages)
+                        .await;
+                    SyntheticTurnOutcome::FallbackDirect { delivered }
+                }
             }
         };
 
@@ -939,6 +998,16 @@ impl ProfileRunner {
         job_ids: &[String],
         fallback_messages: &[String],
     ) -> bool {
+        if self.jobs.is_shutting_down() {
+            info!(
+                profile = %self.profile_name,
+                chat_id = target.chat_id,
+                thread_id = ?target.thread_id,
+                jobs = ?job_ids,
+                "daemon shutting down; skipping direct job fallback Telegram post"
+            );
+            return false;
+        }
         let Some(ref tg) = self.tg else {
             for jid in job_ids {
                 let _ = self

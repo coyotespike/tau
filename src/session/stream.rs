@@ -1468,12 +1468,12 @@ impl ProfileRunner {
                 let resume_id = opts
                     .resume_vendor_session_id
                     .as_deref()
-                    .filter(|sid| !sid.is_empty() && !sid.starts_with("pending-"))
+                    .filter(|sid| supports_warm_session_resume_id(backend_cfg, sid))
                     .or_else(|| {
                         existing_vs
                             .as_ref()
                             .map(|v| v.vendor_session_id.as_str())
-                            .filter(|sid| !sid.is_empty() && !sid.starts_with("pending-"))
+                            .filter(|sid| supports_warm_session_resume_id(backend_cfg, sid))
                     });
                 let mut env = self.config.build_child_env(&self.profile_cfg, backend_cfg)?;
                 if let Some(ref jid) = opts.job_id {
@@ -1639,7 +1639,7 @@ impl ProfileRunner {
                     )
                     .await;
                 } else if let Some(ref jid) = opts.job_id {
-                    if !opened.vendor_session_id.trim().is_empty() {
+                    if supports_warm_session_resume(backend_cfg, &opened) {
                         let _ = self
                             .db
                             .update_background_job_vendor_session(
@@ -2228,13 +2228,16 @@ impl ProfileRunner {
                                                 .await;
                                         }
                                         if let Some(ref jid) = opts.job_id {
-                                            let _ = self
-                                                .db
-                                                .update_background_job_vendor_session(
-                                                    jid.clone(),
-                                                    trimmed.to_string(),
-                                                )
-                                                .await;
+                                            if supports_warm_session_resume_id(backend_cfg, trimmed)
+                                            {
+                                                let _ = self
+                                                    .db
+                                                    .update_background_job_vendor_session(
+                                                        jid.clone(),
+                                                        trimmed.to_string(),
+                                                    )
+                                                    .await;
+                                            }
                                         }
                                     }
                                 }
