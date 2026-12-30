@@ -249,6 +249,19 @@ pub fn backend_supports_warm_session_resume(backend_cfg: &BackendConfig) -> bool
     }
 }
 
+/// Return whether `tau`'s external loop watchdog should monitor tool calls for this backend.
+/// `browser_stream_json` runners (`tau-local-browser` `runner.py`) enforce their own in-process
+/// dead-spin fuse and duplicate `read_text` handling, so bypassing `tau`'s duplicate external
+/// watchdog avoids false loop aborts during legitimate multi-step browsing while keeping all
+/// other backends (`acp`, `claude_stream_json`, `agy_stream_json`, `codex_jsonl`, `plain_text`)
+/// protected.
+pub fn backend_uses_external_loop_watchdog(backend_cfg: &BackendConfig) -> bool {
+    !matches!(
+        (&backend_cfg.kind, backend_cfg.protocol.as_deref()),
+        (BackendKind::HeadlessCli, Some("browser_stream_json"))
+    )
+}
+
 /// Return whether a `vendor_session_id` string is a real, non-placeholder session identifier
 /// (non-empty and not a synthetic `pending-*` placeholder).
 pub fn is_resumable_vendor_session_id(vendor_session_id: &str) -> bool {
@@ -1923,6 +1936,7 @@ impl ProfileRunner {
             let mut tool_seen = false;
             let mut tool_calls: u32 = 0;
             let is_worker_turn = opts.job_id.is_some();
+            let external_watchdog_enabled = backend_uses_external_loop_watchdog(backend_cfg);
             let already_pivoted = opts
                 .watchdog_pivoted
                 .as_ref()
@@ -2298,7 +2312,9 @@ impl ProfileRunner {
                                             .await;
                                     }
                                     let text_len = view_rx_watchdog.borrow().text.len();
-                                    if let Some(ref jid) = opts.job_id {
+                                    if !external_watchdog_enabled {
+                                        // browser_stream_json enforces its own in-process dead-spin fuse.
+                                    } else if let Some(ref jid) = opts.job_id {
                                         if !soft_pivot_pending {
                                             if let Some(action) = loop_watchdog
                                                 .observe_worker_tool_with_signature(
@@ -2639,7 +2655,9 @@ Partial output before abort: {excerpt}"
                                             .await;
                                     }
                                     let text_len = view_rx_watchdog.borrow().text.len();
-                                    if let Some(ref jid) = opts.job_id {
+                                    if !external_watchdog_enabled {
+                                        // browser_stream_json enforces its own in-process dead-spin fuse.
+                                    } else if let Some(ref jid) = opts.job_id {
                                         if !soft_pivot_pending {
                                             if let Some(action) = loop_watchdog
                                                 .observe_worker_approval(
@@ -4609,5 +4627,113 @@ command = "/usr/local/bin/tau-mbp-browser"
         );
         crate::kanban::lint_prompt_is_compliant(&followup).unwrap();
         assert!(!followup.to_ascii_lowercase().contains("hindsight"));
+    }
+
+    #[test]
+    fn browser_stream_json_bypasses_external_worker_loop_watchdog() {
+        let acp_cfg: BackendConfig = toml::from_str(
+            r#"
+kind = "acp"
+command = "/usr/local/bin/agy"
+args = ["acp", "--stdio"]
+"#,
+        )
+        .unwrap();
+        let claude_cfg: BackendConfig = toml::from_str(
+            r#"
+kind = "headless_cli"
+protocol = "claude_stream_json"
+command = "/usr/local/bin/claude"
+args = ["-p", "--output-format", "stream-json"]
+"#,
+        )
+        .unwrap();
+        let agy_headless_cfg: BackendConfig = toml::from_str(
+            r#"
+kind = "headless_cli"
+protocol = "agy_stream_json"
+command = "/usr/local/bin/agy"
+args = ["-p", "--output-format", "stream-json"]
+"#,
+        )
+        .unwrap();
+        let default_headless_cfg: BackendConfig = toml::from_str(
+            r#"
+kind = "headless_cli"
+command = "/usr/local/bin/claude"
+args = ["-p"]
+"#,
+        )
+        .unwrap();
+        let codex_cfg: BackendConfig = toml::from_str(
+            r#"
+kind = "headless_cli"
+protocol = "codex_jsonl"
+command = "/usr/local/bin/codex"
+args = ["exec", "--json"]
+"#,
+        )
+        .unwrap();
+        let plain_cfg: BackendConfig = toml::from_str(
+            r#"
+kind = "headless_cli"
+protocol = "plain_text"
+command = "/usr/local/bin/tool"
+"#,
+        )
+        .unwrap();
+        let browser_cfg: BackendConfig = toml::from_str(
+            r#"
+kind = "headless_cli"
+protocol = "browser_stream_json"
+command = "/usr/local/bin/tau-local-browser"
+args = ["--stream-json"]
+"#,
+        )
+        .unwrap();
+
+        // browser_stream_json enforces its own in-process dead-spin fuse and bypasses tau's external watchdog.
+        assert!(!backend_uses_external_loop_watchdog(&browser_cfg));
+
+        // All non-browser backends retain tau's external loop watchdog.
+        for cfg in [
+            &acp_cfg,
+            &claude_cfg,
+            &agy_headless_cfg,
+            &default_headless_cfg,
+            &codex_cfg,
+            &plain_cfg,
+        ] {
+            assert!(
+                backend_uses_external_loop_watchdog(cfg),
+                "non-browser backend {:?}/{:?} must still use external loop watchdog",
+                cfg.kind,
+                cfg.protocol
+            );
+        }
+
+        // Verify the underlying worker loop watchdog still fires for non-browser protocols.
+        let mut wd = TurnLoopWatchdog::new_worker(false);
+        for step in 1..WORKER_LOOP_SOFT_IDENTICAL {
+            assert_eq!(
+                wd.observe_worker_tool_with_signature("shell", Some("shell|ls"), 0),
+                None,
+                "should not fire before threshold at step {step}"
+            );
+        }
+        assert!(matches!(
+            wd.observe_worker_tool_with_signature("shell", Some("shell|ls"), 0),
+            Some(WatchdogAction::SoftPivot { .. })
+        ));
+        for _ in 1..WORKER_LOOP_SOFT_IDENTICAL {
+            assert_eq!(
+                wd.observe_worker_tool_with_signature("shell", Some("shell|ls"), 0),
+                None
+            );
+        }
+        assert!(matches!(
+            wd.observe_worker_tool_with_signature("shell", Some("shell|ls"), 0),
+            Some(WatchdogAction::HardAbort { .. })
+        ));
     }
 }

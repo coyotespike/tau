@@ -202,15 +202,33 @@ class LegacyStateDirTests(unittest.TestCase):
 
 
 class LoopAndDisconnectTests(unittest.TestCase):
-    def _snap(self, url, title="Amazon", elements=None):
-        return {
+    def _snap(self, url, title="Amazon", elements=None, *, scroll_y=0, total_text_chars=120, total_elements=None):
+        els = elements if elements is not None else ['[1] a "Home"', '[3] a "Sign in"']
+        snap = {
             "url": url,
             "title": title,
             "headings": [],
-            "elements": elements if elements is not None else ['[1] a "Home"', '[3] a "Sign in"'],
+            "elements": els,
+            "scrollY": scroll_y,
+            "totalTextChars": total_text_chars,
         }
+        if total_elements is not None:
+            snap["totalElements"] = total_elements
+        return snap
 
-    def test_checkpoint_redirect_bounce_stops_at_second_hit(self):
+    def test_checkpoint_and_redirect_nannies_removed(self):
+        self.assertFalse(hasattr(runner, "CHECKPOINT_PATH_MARKERS"))
+        self.assertFalse(hasattr(runner, "is_checkpoint_or_challenge_url"))
+        self.assertFalse(hasattr(runner.BrowserLoopDetector, "CHECKPOINT_BOUNCE_LIMIT"))
+        self.assertFalse(hasattr(runner.BrowserLoopDetector, "FORCED_REDIRECT_BOUNCE_LIMIT"))
+        self.assertEqual(runner.BrowserLoopDetector.DEAD_SPIN_LIMIT, 6)
+        self.assertEqual(runner.DEFAULT_MAX_STEPS, 0)
+        self.assertEqual(runner.parse_args(["Check cart"]).max_steps, 0)
+        self.assertEqual(runner.format_step_label(1, 0), "STEP 1")
+        self.assertEqual(runner.format_step_label(45, 0), "STEP 45")
+        self.assertEqual(runner.format_step_label(2, 10), "STEP 2/10")
+
+    def test_checkpoint_and_redirect_bounces_do_not_abort_at_step_2(self):
         det = runner.BrowserLoopDetector()
         cart_url = "https://www.amazon.com/gp/cart/view.html"
         cp1 = "https://www.amazon.com/checkpoint/continue?token=v1.AAA"
@@ -220,7 +238,7 @@ class LoopAndDisconnectTests(unittest.TestCase):
         fp_cp2 = runner.snapshot_fingerprint(self._snap(cp2))
         self.assertEqual(fp_cp1, fp_cp2, "query token rotation must not change snapshot fingerprint")
 
-        # Step 1: navigate to cart -> redirected to /checkpoint/continue (warn, allow 1st landing)
+        # Step 1: navigate to cart -> redirected to /checkpoint/continue (no abort, no warning)
         block1, warn1 = det.observe_step(
             [{"action": "navigate", "url": cart_url}],
             "about:blank",
@@ -229,10 +247,9 @@ class LoopAndDisconnectTests(unittest.TestCase):
             fp_cp1,
         )
         self.assertIsNone(block1)
-        self.assertIsNotNone(warn1)
-        self.assertIn("CHECKPOINT WARNING", warn1)
+        self.assertIsNone(warn1)
 
-        # Step 2: click id=3 -> bounced back to /checkpoint/continue with new token -> IMMEDIATE STOP
+        # Step 2: click Continue -> redirected back with new token -> STILL continues freely!
         block2, warn2 = det.observe_step(
             [{"action": "click", "id": 3}],
             cp1,
@@ -240,63 +257,274 @@ class LoopAndDisconnectTests(unittest.TestCase):
             cp2,
             fp_cp2,
         )
-        self.assertIsNotNone(block2)
-        self.assertIn("checkpoint/continue", block2)
+        self.assertIsNone(block2)
         self.assertIsNone(warn2)
 
-    def test_forced_navigate_redirect_loop_stops_at_second_redirect(self):
-        det = runner.BrowserLoopDetector()
+        # General forced redirects across distinct target URLs also do NOT abort at step 2
         wall1 = "https://shop.example/auth-gate?next=1"
         wall2 = "https://shop.example/auth-gate?next=2"
-        fp0 = runner.snapshot_fingerprint(self._snap("about:blank", title="", elements=[]))
         fp_w = runner.snapshot_fingerprint(self._snap(wall1, title="Sign in"))
-
-        block1, _ = det.observe_step(
+        b_r1, w_r1 = det.observe_step(
             [{"action": "navigate", "url": "https://shop.example/cart"}],
             "about:blank",
             fp0,
             wall1,
             fp_w,
         )
-        self.assertIsNone(block1)
-
-        block2, _ = det.observe_step(
+        self.assertIsNone(b_r1)
+        self.assertIsNone(w_r1)
+        b_r2, w_r2 = det.observe_step(
             [{"action": "navigate", "url": "https://shop.example/dp/B001"}],
             wall1,
             fp_w,
             wall2,
             fp_w,
         )
-        self.assertIsNotNone(block2)
-        self.assertIn("Forced redirect loop", block2)
+        self.assertIsNone(b_r2)
+        self.assertIsNone(w_r2)
 
-    def test_repeat_click_no_progress_stops_at_third_and_allows_dom_progress(self):
+    def test_snapshot_fingerprint_tracks_scroll_element_count_and_text_length_beyond_40(self):
+        url = "https://shop.example/catalog"
+        base_els = [f'[{i}] a "Item {i}"' for i in range(1, 46)]
+        fp_base = runner.snapshot_fingerprint(
+            self._snap(url, elements=base_els, scroll_y=0, total_text_chars=2000, total_elements=45)
+        )
+        # 1. Scroll change must change fingerprint even with identical elements
+        fp_scroll = runner.snapshot_fingerprint(
+            self._snap(url, elements=base_els, scroll_y=450, total_text_chars=2000, total_elements=45)
+        )
+        self.assertNotEqual(fp_base, fp_scroll)
+
+        # 2. Total element count change beyond element #40 must change fingerprint
+        fp_more_els = runner.snapshot_fingerprint(
+            self._snap(
+                url,
+                elements=base_els + ['[46] button "Load more"'],
+                scroll_y=0,
+                total_text_chars=2000,
+                total_elements=46,
+            )
+        )
+        self.assertNotEqual(fp_base, fp_more_els)
+
+        # 3. totalElements count change alone (even when elements list is capped at 48) must change fingerprint
+        fp_total_el_only = runner.snapshot_fingerprint(
+            self._snap(url, elements=base_els, scroll_y=0, total_text_chars=2000, total_elements=62)
+        )
+        self.assertNotEqual(fp_base, fp_total_el_only)
+
+        # 4. Page text length change beyond element #40 must change fingerprint
+        fp_more_text = runner.snapshot_fingerprint(
+            self._snap(url, elements=base_els, scroll_y=0, total_text_chars=2450, total_elements=45)
+        )
+        self.assertNotEqual(fp_base, fp_more_text)
+
+    def test_dead_spin_fuse_has_zero_early_nags_and_trips_at_6x(self):
         det = runner.BrowserLoopDetector()
         url = "https://shop.example/item"
         fp_same = runner.snapshot_fingerprint(self._snap(url, elements=['[3] button "Add"']))
 
-        # Legitimate "+" clicks changing DOM quantity must NEVER trigger loop stop
-        for qty in range(1, 6):
+        # Legitimate "+" clicks changing DOM quantity must NEVER trigger fuse
+        for qty in range(1, 10):
             fp_before = runner.snapshot_fingerprint(self._snap(url, elements=[f'[5] input "Qty" = {qty}']))
             fp_after = runner.snapshot_fingerprint(self._snap(url, elements=[f'[5] input "Qty" = {qty + 1}']))
             b, w = det.observe_step([{"action": "click", "id": 5}], url, fp_before, url, fp_after)
             self.assertIsNone(b)
             self.assertIsNone(w)
 
-        # Stuck identical click with unchanged fingerprint: 1st ok, 2nd warns, 3rd stops cleanly
-        b1, w1 = det.observe_step([{"action": "click", "id": 3}], url, fp_same, url, fp_same)
-        self.assertIsNone(b1)
-        self.assertIsNone(w1)
+        # Stuck identical click with zero progress: repeats 1..5 emit NO block and NO warning nag
+        for attempt in range(1, 6):
+            b, w = det.observe_step([{"action": "click", "id": 3}], url, fp_same, url, fp_same)
+            self.assertIsNone(b, f"must not abort at repeat {attempt}")
+            self.assertIsNone(w, f"must not emit warning nag at repeat {attempt}")
 
-        b2, w2 = det.observe_step([{"action": "click", "id": 3}], url, fp_same, url, fp_same)
-        self.assertIsNone(b2)
-        self.assertIsNotNone(w2)
-        self.assertIn("LOOP WARNING", w2)
+        # 6th consecutive identical zero-progress repeat trips dead-spin fuse cleanly
+        b6, w6 = det.observe_step([{"action": "click", "id": 3}], url, fp_same, url, fp_same)
+        self.assertIsNotNone(b6)
+        self.assertIn("Dead-spin loop detected", b6)
+        self.assertIn("6x", b6)
+        self.assertIsNone(w6)
 
-        b3, w3 = det.observe_step([{"action": "click", "id": 3}], url, fp_same, url, fp_same)
-        self.assertIsNotNone(b3)
-        self.assertIn("Repeat-action loop detected", b3)
-        self.assertIsNone(w3)
+    def test_dead_spin_6x_end_to_end_leaves_handoff_tab_open_and_focused(self):
+        closed_with_owns = []
+        focused_targets = []
+        seen_prompts = []
+
+        class FakeTab:
+            def __init__(self, cdp_url, settle_s=0.35):
+                self.cdp_url = cdp_url
+                self.target_id = None
+                self.owns_target = True
+                self.ws = object()
+
+            def open_tab(self, url="about:blank"):
+                self.target_id = "TGT-SPIN"
+
+            def eval_js(self, expr):
+                return {"title": "Stuck Page", "url": "https://shop.example/stuck"}
+
+            def close(self):
+                closed_with_owns.append((self.target_id, self.owns_target))
+                self.ws = None
+
+        def fake_extract(tab, scrubber=None, marker_attr=None):
+            return (
+                {
+                    "url": "https://shop.example/stuck",
+                    "title": "Stuck Page",
+                    "viewport": {"width": 1280, "height": 900, "dpr": 1},
+                    "scrollY": 0,
+                    "totalTextChars": 100,
+                    "totalElements": 1,
+                    "elements": ['[3] button "Submit"'],
+                },
+                {3: {"id": 3, "cx": 100, "cy": 100}},
+            )
+
+        def fake_call_mlx(**kwargs):
+            seen_prompts.append(str(kwargs["messages"][-1].get("content") or ""))
+            return {
+                "content": json.dumps({"action": "click", "id": 3}),
+                "prompt_tokens": 100,
+                "completion_tokens": 10,
+                "cached_tokens": 50,
+                "wall_ms": 5,
+            }
+
+        out_buf = io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as td,
+            unittest.mock.patch.object(runner, "STATE_DIR", Path(td)),
+            unittest.mock.patch.object(runner, "check_cdp_reachable", return_value={"Browser": "Chrome/130"}),
+            unittest.mock.patch.object(runner, "ensure_mlx_server", return_value=(123, 124, 18080)),
+            unittest.mock.patch.object(runner, "count_cdp_page_tabs", side_effect=[1, 2]),
+            unittest.mock.patch.object(runner, "CDPBrowserTab", FakeTab),
+            unittest.mock.patch.object(runner, "extract_full_snapshot", side_effect=fake_extract),
+            unittest.mock.patch.object(runner, "format_snapshot", return_value="STUCK"),
+            unittest.mock.patch.object(runner, "execute_action", return_value=('Clicked [3] "Submit"', {})),
+            unittest.mock.patch.object(runner, "start_stdout_disconnect_watcher", return_value=lambda: None),
+            unittest.mock.patch.object(runner, "_focus_handoff_tab", side_effect=lambda t: focused_targets.append(t.target_id)),
+            unittest.mock.patch.object(runner.time, "sleep", return_value=None),
+            unittest.mock.patch.object(runner, "call_mlx_chat", side_effect=fake_call_mlx),
+            unittest.mock.patch.object(sys, "stdout", out_buf),
+        ):
+            rc = runner.main(["Submit order"])
+
+        out = out_buf.getvalue()
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(seen_prompts), 6, "fuse must trip cleanly on 6th identical dead-spin step")
+        for p in seen_prompts:
+            self.assertNotIn("LOOP WARNING", p)
+            self.assertNotIn("CHECKPOINT WARNING", p)
+            self.assertNotIn('stop cleanly with {"action": "blocked"', p)
+            self.assertNotIn("/0", p)
+        self.assertEqual(focused_targets, ["TGT-SPIN"])
+        self.assertEqual(closed_with_owns, [("TGT-SPIN", False)])
+        self.assertIn("Dead-spin loop detected", out)
+        self.assertIn("[NEEDS_HUMAN:", out)
+        self.assertIn("Handoff Tab:", out)
+        self.assertIn("Steps: 6", out)
+
+    def test_unlimited_default_max_steps_runs_past_40_and_explicit_cap_still_enforces(self):
+        def run_steps(argv, total_needed_steps):
+            seen_prompts = []
+            step_counter = {"n": 0}
+            closed = []
+            focused = []
+
+            class FakeTab:
+                def __init__(self, cdp_url, settle_s=0.35):
+                    self.cdp_url = cdp_url
+                    self.target_id = None
+                    self.owns_target = True
+                    self.ws = object()
+
+                def open_tab(self, url="about:blank"):
+                    self.target_id = "TGT-STEPS"
+
+                def eval_js(self, expr):
+                    return {"title": f"Step {step_counter['n']}", "url": f"https://shop.example/p/{step_counter['n']}"}
+
+                def close(self):
+                    closed.append((self.target_id, self.owns_target))
+                    self.ws = None
+
+            def fake_extract(tab, scrubber=None, marker_attr=None):
+                n = step_counter["n"]
+                return (
+                    {
+                        "url": f"https://shop.example/p/{n}",
+                        "title": f"Page {n}",
+                        "viewport": {"width": 1280, "height": 900, "dpr": 1},
+                        "scrollY": n * 100,
+                        "totalTextChars": 100 + n,
+                        "totalElements": 2,
+                        "elements": [f'[1] a "Next {n}"'],
+                    },
+                    {1: {"id": 1, "cx": 50, "cy": 50}},
+                )
+
+            def fake_exec(*args, **kwargs):
+                step_counter["n"] += 1
+                return (f"Clicked Next {step_counter['n']}", {})
+
+            def fake_call_mlx(**kwargs):
+                seen_prompts.append(str(kwargs["messages"][-1].get("content") or ""))
+                if len(seen_prompts) >= total_needed_steps:
+                    reply = {"action": "done", "answer": f"Finished at step {len(seen_prompts)}"}
+                else:
+                    reply = {"action": "click", "id": 1}
+                return {
+                    "content": json.dumps(reply),
+                    "prompt_tokens": 100,
+                    "completion_tokens": 10,
+                    "cached_tokens": 50,
+                    "wall_ms": 2,
+                }
+
+            out_buf = io.StringIO()
+            with (
+                tempfile.TemporaryDirectory() as td,
+                unittest.mock.patch.object(runner, "STATE_DIR", Path(td)),
+                unittest.mock.patch.object(runner, "check_cdp_reachable", return_value={"Browser": "Chrome/130"}),
+                unittest.mock.patch.object(runner, "ensure_mlx_server", return_value=(123, 124, 18080)),
+                unittest.mock.patch.object(runner, "count_cdp_page_tabs", side_effect=[1, 1]),
+                unittest.mock.patch.object(runner, "CDPBrowserTab", FakeTab),
+                unittest.mock.patch.object(runner, "extract_full_snapshot", side_effect=fake_extract),
+                unittest.mock.patch.object(runner, "format_snapshot", return_value="SNAP"),
+                unittest.mock.patch.object(runner, "execute_action", side_effect=fake_exec),
+                unittest.mock.patch.object(runner, "start_stdout_disconnect_watcher", return_value=lambda: None),
+                unittest.mock.patch.object(runner, "_focus_handoff_tab", side_effect=lambda t: focused.append(t.target_id)),
+                unittest.mock.patch.object(runner.time, "sleep", return_value=None),
+                unittest.mock.patch.object(runner, "call_mlx_chat", side_effect=fake_call_mlx),
+                unittest.mock.patch.object(sys, "stdout", out_buf),
+            ):
+                rc = runner.main(argv)
+            return rc, out_buf.getvalue(), seen_prompts, closed, focused
+
+        # 1. Default max_steps=0 (unlimited): runs cleanly past step 25 and step 40 -> finishes at step 42
+        rc_u, out_u, prompts_u, closed_u, focused_u = run_steps(["Walk 42 pages"], 42)
+        self.assertEqual(rc_u, 0)
+        self.assertEqual(len(prompts_u), 42)
+        self.assertIn("STEP 1 (text/DOM mode)", prompts_u[0])
+        self.assertIn("STEP 42 (text/DOM mode)", prompts_u[-1])
+        self.assertNotIn("STEP 1/0", prompts_u[0])
+        self.assertNotIn("/0", prompts_u[-1])
+        self.assertIn("Finished at step 42", out_u)
+        self.assertIn("Steps: 42", out_u)
+        self.assertEqual(focused_u, [])
+        self.assertEqual(closed_u, [("TGT-STEPS", True)])
+
+        # 2. Explicit --max-steps 3: enforces cap cleanly at step 3
+        rc_c, out_c, prompts_c, closed_c, focused_c = run_steps(["--max-steps", "3", "Walk 10 pages"], 10)
+        self.assertEqual(rc_c, 0)
+        self.assertEqual(len(prompts_c), 3)
+        self.assertIn("STEP 1/3 (text/DOM mode)", prompts_c[0])
+        self.assertIn("STEP 3/3 (text/DOM mode)", prompts_c[2])
+        self.assertIn("Reached max steps (3) without finishing.", out_c)
+        self.assertIn("Steps: 3", out_c)
+        self.assertEqual(focused_c, ["TGT-STEPS"])
+        self.assertEqual(closed_c, [("TGT-STEPS", False)])
 
     def test_stdout_disconnect_watcher_terminates_on_pipe_close(self):
         child_code = (

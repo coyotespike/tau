@@ -173,6 +173,11 @@ enum ScriptedTurn {
     LoopToolsUntilCancel {
         tools: Vec<(String, String)>,
     },
+    /// Emit a sequence of tool labels and then finish cleanly with a reply.
+    EmitToolsThenReply {
+        tools: Vec<(String, String)>,
+        text: String,
+    },
     /// Wait on a gate before completing (used to test in-flight synthetic turns or shutdown).
     WaitThenReply {
         started: Arc<Notify>,
@@ -305,6 +310,21 @@ impl AgentBackend for ScriptedBackend {
                 let _ = sink.control_tx.send(ControlEvent::TurnComplete {
                     final_text: String::new(),
                     stop_reason: StopReason::Cancelled,
+                    usage: None,
+                });
+            }
+            ScriptedTurn::EmitToolsThenReply { tools, text } => {
+                for (label, sig) in tools {
+                    let _ = sink.control_tx.send(ControlEvent::ToolCallCounted);
+                    let _ = sink.control_tx.send(ControlEvent::ToolLabelObserved {
+                        label,
+                        signature: Some(sig),
+                    });
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let _ = sink.control_tx.send(ControlEvent::TurnComplete {
+                    final_text: text,
+                    stop_reason: StopReason::EndTurn,
                     usage: None,
                 });
             }
@@ -2242,14 +2262,14 @@ default_chat_id = 123456789
 
 
 #[tokio::test]
-async fn stateless_browser_stream_json_watchdog_hard_aborts_without_soft_pivot_or_context_loss() {
+async fn stateless_codex_jsonl_watchdog_hard_aborts_without_soft_pivot_or_context_loss() {
     let tmp = TempDir::new().unwrap();
     let (cfg, _ws) = build_test_config(
         &tmp,
         r#"
-[backends.mock_browser]
+[backends.mock_codex]
 kind = "headless_cli"
-protocol = "browser_stream_json"
+protocol = "codex_jsonl"
 command = "/bin/true"
 allowed_origins = ["telegram", "delegate", "trigger", "kanban"]
 "#,
@@ -2257,38 +2277,38 @@ allowed_origins = ["telegram", "delegate", "trigger", "kanban"]
     let db = Db::open(&cfg.state_db_path).unwrap();
     let tg = MockTgServer::start().await;
 
-    let browser_loop_tools: Vec<(String, String)> = vec![
+    let loop_tools: Vec<(String, String)> = vec![
         (
-            "browser_navigate: https://www.amazon.com/gp/cart/view.html".into(),
-            r#"browser_navigate|{"url":"https://www.amazon.com/gp/cart/view.html"}"#.into(),
+            "fetch: https://shop.example/gp/cart/view.html".into(),
+            r#"fetch|{"url":"https://shop.example/gp/cart/view.html"}"#.into(),
         ),
         (
-            "browser_click: id=3".into(),
-            r#"browser_click|{"command":"id=3"}"#.into(),
+            "shell: retry_step".into(),
+            r#"shell|{"command":"retry_step"}"#.into(),
         ),
         (
-            "browser_click: id=3".into(),
-            r#"browser_click|{"command":"id=3"}"#.into(),
+            "shell: retry_step".into(),
+            r#"shell|{"command":"retry_step"}"#.into(),
         ),
         (
-            "browser_click: id=3".into(),
-            r#"browser_click|{"command":"id=3"}"#.into(),
+            "shell: retry_step".into(),
+            r#"shell|{"command":"retry_step"}"#.into(),
         ),
         (
-            "browser_click: id=3".into(),
-            r#"browser_click|{"command":"id=3"}"#.into(),
+            "shell: retry_step".into(),
+            r#"shell|{"command":"retry_step"}"#.into(),
         ),
     ];
 
     let backend = ScriptedBackend::new(
-        "mock_browser",
+        "mock_codex",
         vec![ScriptedTurn::LoopToolsUntilCancel {
-            tools: browser_loop_tools,
+            tools: loop_tools,
         }],
     );
     let mut backends: HashMap<String, Arc<dyn AgentBackend>> = HashMap::new();
     backends.insert("mock_backend".into(), ScriptedBackend::new("mock_backend", vec![]));
-    backends.insert("mock_browser".into(), backend.clone());
+    backends.insert("mock_codex".into(), backend.clone());
     let jobs = Arc::new(JobManager::new(db.clone(), 2));
     let _runner = ProfileRunner::new_with_jobs(
         "dev".into(),
@@ -2303,12 +2323,12 @@ allowed_origins = ["telegram", "delegate", "trigger", "kanban"]
     let acc = jobs
         .submit(DelegateRequest {
             profile_name: "dev".into(),
-            prompt: "Check Amazon cart".into(),
+            prompt: "Check cart".into(),
             attachments: vec![],
             chat_id: 123456789,
             thread_id: None,
             workspace: None,
-            backend_override: Some("mock_browser".into()),
+            backend_override: Some("mock_codex".into()),
             notify: false,
             origin: "delegate".into(),
             verify_cmd: None,
@@ -2332,7 +2352,7 @@ allowed_origins = ["telegram", "delegate", "trigger", "kanban"]
         "stateless watchdog abort must explain why SoftPivot was skipped; got: {report}"
     );
     assert!(
-        report.contains("https://www.amazon.com/gp/cart/view.html"),
+        report.contains("https://shop.example/gp/cart/view.html"),
         "stateless watchdog abort must preserve Turn 1 last_url; got: {report}"
     );
 
@@ -2340,8 +2360,109 @@ allowed_origins = ["telegram", "delegate", "trigger", "kanban"]
     assert_eq!(
         rec.len(),
         1,
-        "stateless browser_stream_json backend must NOT run a Turn 2 SoftPivot steer"
+        "stateless codex_jsonl backend must NOT run a Turn 2 SoftPivot steer"
     );
+
+    tg.handle.abort();
+}
+
+#[tokio::test]
+async fn browser_stream_json_bypasses_external_worker_loop_watchdog() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, _ws) = build_test_config(
+        &tmp,
+        r#"
+[backends.mock_browser]
+kind = "headless_cli"
+protocol = "browser_stream_json"
+command = "/bin/true"
+allowed_origins = ["telegram", "delegate", "trigger", "kanban"]
+"#,
+    );
+    let db = Db::open(&cfg.state_db_path).unwrap();
+    let tg = MockTgServer::start().await;
+
+    // Emit 5 consecutive identical tool calls + 3x A-B ping-pong cycles: both would trip
+    // tau's external worker loop watchdog on non-browser backends, but browser_stream_json
+    // relies on runner.py's own dead-spin fuse and must complete cleanly.
+    let browser_tools: Vec<(String, String)> = vec![
+        (
+            "browser_click: id=3".into(),
+            r#"browser_click|{"command":"id=3"}"#.into(),
+        ),
+        (
+            "browser_click: id=3".into(),
+            r#"browser_click|{"command":"id=3"}"#.into(),
+        ),
+        (
+            "browser_click: id=3".into(),
+            r#"browser_click|{"command":"id=3"}"#.into(),
+        ),
+        (
+            "browser_click: id=3".into(),
+            r#"browser_click|{"command":"id=3"}"#.into(),
+        ),
+        (
+            "browser_click: id=3".into(),
+            r#"browser_click|{"command":"id=3"}"#.into(),
+        ),
+        ("browser_scroll: down".into(), "browser_scroll|down".into()),
+        ("browser_click: id=7".into(), "browser_click|id=7".into()),
+        ("browser_scroll: down".into(), "browser_scroll|down".into()),
+        ("browser_click: id=7".into(), "browser_click|id=7".into()),
+        ("browser_scroll: down".into(), "browser_scroll|down".into()),
+        ("browser_click: id=7".into(), "browser_click|id=7".into()),
+    ];
+
+    let backend = ScriptedBackend::new(
+        "mock_browser",
+        vec![ScriptedTurn::EmitToolsThenReply {
+            tools: browser_tools,
+            text: "Browser task completed cleanly.".into(),
+        }],
+    );
+    let mut backends: HashMap<String, Arc<dyn AgentBackend>> = HashMap::new();
+    backends.insert("mock_backend".into(), ScriptedBackend::new("mock_backend", vec![]));
+    backends.insert("mock_browser".into(), backend.clone());
+    let jobs = Arc::new(JobManager::new(db.clone(), 2));
+    let _runner = ProfileRunner::new_with_jobs(
+        "dev".into(),
+        cfg.raw.profiles["dev"].clone(),
+        Arc::clone(&cfg),
+        db.clone(),
+        Arc::new(backends),
+        Some(Arc::clone(&tg.client)),
+        Arc::clone(&jobs),
+    );
+
+    let acc = jobs
+        .submit(DelegateRequest {
+            profile_name: "dev".into(),
+            prompt: "Browse multi-step cart".into(),
+            attachments: vec![],
+            chat_id: 123456789,
+            thread_id: None,
+            workspace: None,
+            backend_override: Some("mock_browser".into()),
+            notify: false,
+            origin: "delegate".into(),
+            verify_cmd: None,
+            done_when: None,
+            max_nudges: Some(0),
+            retry_of: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let row = wait_job_terminal(&db, &acc.job_id, Duration::from_secs(8)).await;
+    assert_eq!(
+        row.status, "completed",
+        "browser_stream_json must bypass external loop watchdog; got preview: {:?}",
+        row.result_preview
+    );
+    let report = row.result_preview.as_deref().unwrap_or("");
+    assert!(report.contains("Browser task completed cleanly."));
 
     tg.handle.abort();
 }
