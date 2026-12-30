@@ -29,14 +29,15 @@ use tau::backend::{
 };
 use tau::board::{BoardStore, CreateTaskInput};
 use tau::config::{
-    HttpTokenConfig, KanbanConfig, KanbanMode, QueueMode, ResolvedConfig, TauConfig,
+    BackendConfig, HttpTokenConfig, KanbanConfig, KanbanMode, QueueMode, ResolvedConfig, TauConfig,
 };
 use tau::db::{unix_now, BackgroundJobRow, Db};
 use tau::http::{build_router, HttpState};
 use tau::jobs::{
-    capture_workspace_forensics, evaluate_boot_auto_resume, format_jobs_telegram,
-    render_jobs_card_telegram, write_job_tail_file, BootAutoResumeDecision, ContinueError,
-    ContinueJobRequest, DelegateRequest, JobManager, PeerDelegateTrackRequest, ReconcileOutcome,
+    capture_workspace_forensics, evaluate_boot_auto_resume, evaluate_boot_auto_resume_for_backend,
+    format_jobs_telegram, render_jobs_card_telegram, write_job_tail_file, BootAutoResumeDecision,
+    ContinueError, ContinueJobRequest, DelegateRequest, JobManager, PeerDelegateTrackRequest,
+    ReconcileOutcome,
 };
 use tau::kanban::KanbanDispatcher;
 use tau::session::{ChatTarget, InboundBatchSettings, InterruptCause, ProfileRunner};
@@ -1381,6 +1382,139 @@ fn tail_file_git_forensics_and_safe_boot_auto_resume_decision_matrix() {
         evaluate_boot_auto_resume(&r1, Some("Blocked [NEEDS_HUMAN: spend | requires card]"), now),
         BootAutoResumeDecision::EscalateWithForensics { .. }
     ));
+
+    // Case 7: synthetic `pending-*` vendor_session_id must NEVER trigger WarmSessionResume!
+    let mut r_pending_tools = base.clone();
+    r_pending_tools.vendor_session_id = Some("pending-15ccd546b6fe4101b29d7b1730b4d487".into());
+    r_pending_tools.tool_calls_count = 4;
+    assert!(matches!(
+        evaluate_boot_auto_resume(&r_pending_tools, None, now),
+        BootAutoResumeDecision::EscalateWithForensics { .. }
+    ));
+    let mut r_pending_zero = base.clone();
+    r_pending_zero.vendor_session_id = Some("pending-15ccd546b6fe4101b29d7b1730b4d487".into());
+    r_pending_zero.tool_calls_count = 0;
+    assert_eq!(
+        evaluate_boot_auto_resume(&r_pending_zero, None, now),
+        BootAutoResumeDecision::ColdReplayZeroTools
+    );
+
+    // Case 8: stateless `browser_stream_json` backend must NEVER WarmSessionResume OR blind
+    // cold-replay (whether pending or real-looking session id, 0 or >0 tool calls).
+    let browser_cfg: BackendConfig = toml::from_str(
+        r#"
+kind = "headless_cli"
+protocol = "browser_stream_json"
+command = "/usr/local/bin/tau-mbp-browser"
+args = ["--stream-json"]
+"#,
+    )
+    .unwrap();
+    let codex_cfg: BackendConfig = toml::from_str(
+        r#"
+kind = "headless_cli"
+protocol = "codex_jsonl"
+command = "/usr/local/bin/codex"
+args = ["exec", "--json"]
+"#,
+    )
+    .unwrap();
+    let claude_cfg: BackendConfig = toml::from_str(
+        r#"
+kind = "headless_cli"
+protocol = "claude_stream_json"
+command = "/usr/local/bin/claude"
+args = ["-p", "--output-format", "stream-json"]
+"#,
+    )
+    .unwrap();
+    let plain_cfg: BackendConfig = toml::from_str(
+        r#"
+kind = "headless_cli"
+protocol = "plain_text"
+command = "/usr/local/bin/tau-mbp-browser"
+"#,
+    )
+    .unwrap();
+
+    let mut r_browser_mid = base.clone();
+    r_browser_mid.backend_id = "mbp_qwen_browser".into();
+    r_browser_mid.vendor_session_id = Some("pending-15ccd546b6fe4101b29d7b1730b4d487".into());
+    r_browser_mid.tool_calls_count = 4;
+    r_browser_mid.prompt_full = Some(
+        "SCOPE: only the user's own accounts...
+
+TASK: Open https://www.amazon.com/gp/cart/view.html and submit requisition."
+            .into(),
+    );
+    assert!(matches!(
+        evaluate_boot_auto_resume_for_backend(&r_browser_mid, Some(&browser_cfg), None, now),
+        BootAutoResumeDecision::EscalateWithForensics { ref reason }
+            if reason.contains("stateless browser backend")
+    ));
+
+    let mut r_browser_zero = r_browser_mid.clone();
+    r_browser_zero.vendor_session_id = Some("real-looking-session-id".into());
+    r_browser_zero.tool_calls_count = 0;
+    assert!(matches!(
+        evaluate_boot_auto_resume_for_backend(&r_browser_zero, Some(&browser_cfg), None, now),
+        BootAutoResumeDecision::EscalateWithForensics { ref reason }
+            if reason.contains("stateless browser backend")
+    ));
+
+    // Case 9: stateless `codex_jsonl` with tool_calls == 0 (non-browser) replays full prompt;
+    // with tool_calls > 0 it escalates with forensics (never WarmSessionResume).
+    let mut r_codex_zero = base.clone();
+    r_codex_zero.backend_id = "codex".into();
+    r_codex_zero.vendor_session_id = Some("pending-codex-1".into());
+    r_codex_zero.tool_calls_count = 0;
+    assert_eq!(
+        evaluate_boot_auto_resume_for_backend(&r_codex_zero, Some(&codex_cfg), None, now),
+        BootAutoResumeDecision::ColdReplayZeroTools
+    );
+    let mut r_codex_tools = r_codex_zero.clone();
+    r_codex_tools.vendor_session_id = Some("codex-sess-real".into());
+    r_codex_tools.tool_calls_count = 2;
+    assert!(matches!(
+        evaluate_boot_auto_resume_for_backend(&r_codex_tools, Some(&codex_cfg), None, now),
+        BootAutoResumeDecision::EscalateWithForensics { ref reason }
+            if reason.contains("stateless backend")
+    ));
+
+    // Case 10: stateful `claude_stream_json` warm-resumes real session id, but never `pending-*`.
+    let mut r_claude_real = base.clone();
+    r_claude_real.backend_id = "claude".into();
+    r_claude_real.vendor_session_id = Some("sess-claude-real-1".into());
+    r_claude_real.tool_calls_count = 3;
+    assert_eq!(
+        evaluate_boot_auto_resume_for_backend(&r_claude_real, Some(&claude_cfg), None, now),
+        BootAutoResumeDecision::WarmSessionResume {
+            vendor_session_id: "sess-claude-real-1".into()
+        }
+    );
+    let mut r_claude_pending = r_claude_real.clone();
+    r_claude_pending.vendor_session_id = Some("pending-claude-1".into());
+    assert!(matches!(
+        evaluate_boot_auto_resume_for_backend(&r_claude_pending, Some(&claude_cfg), None, now),
+        BootAutoResumeDecision::EscalateWithForensics { .. }
+    ));
+
+    // Case 11: started `plain_text` cannot prove zero side effects; queued `plain_text` can replay.
+    let mut r_plain_started = base.clone();
+    r_plain_started.backend_id = "plain".into();
+    r_plain_started.started_at = Some(now - 10);
+    r_plain_started.tool_calls_count = 0;
+    assert!(matches!(
+        evaluate_boot_auto_resume_for_backend(&r_plain_started, Some(&plain_cfg), None, now),
+        BootAutoResumeDecision::EscalateWithForensics { ref reason }
+            if reason.contains("plain_text")
+    ));
+    let mut r_plain_queued = r_plain_started.clone();
+    r_plain_queued.started_at = None;
+    assert_eq!(
+        evaluate_boot_auto_resume_for_backend(&r_plain_queued, Some(&plain_cfg), None, now),
+        BootAutoResumeDecision::ColdReplayZeroTools
+    );
 }
 
 #[tokio::test]
@@ -1491,6 +1625,304 @@ async fn boot_reconciliation_auto_resumes_warm_or_zero_tool_and_escalates_side_e
                 && p.contains("skipped blind cold replay")
         }),
         "expected forensic orchestrator wake-up for dirty interrupted job; saw: {orch_prompts:?}"
+    );
+}
+
+struct RecordingStatelessBackend {
+    backend_id: String,
+    open_calls: Mutex<Vec<Option<String>>>,
+    prompts: Mutex<Vec<String>>,
+}
+
+impl RecordingStatelessBackend {
+    fn new(id: &str) -> Self {
+        Self {
+            backend_id: id.to_string(),
+            open_calls: Mutex::new(Vec::new()),
+            prompts: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl AgentBackend for RecordingStatelessBackend {
+    fn id(&self) -> &str {
+        &self.backend_id
+    }
+
+    async fn open_session(
+        &self,
+        profile: &str,
+        workspace: &Path,
+        resume_id: Option<&str>,
+        overrides: &SessionOverrides,
+        _env: &BTreeMap<String, String>,
+    ) -> Result<SessionHandle> {
+        self.open_calls
+            .lock()
+            .unwrap()
+            .push(resume_id.map(ToString::to_string));
+        Ok(SessionHandle {
+            backend_id: self.backend_id.clone(),
+            profile_name: profile.to_string(),
+            vendor_session_id: format!("pending-{}", uuid::Uuid::new_v4().simple()),
+            process_key: overrides
+                .process_key
+                .clone()
+                .unwrap_or_else(|| "main".to_string()),
+            process_epoch: 1,
+            workspace: workspace.to_path_buf(),
+            resumed: false,
+        })
+    }
+
+    async fn prompt(&self, _handle: &SessionHandle, input: PromptInput, sink: TurnSink) -> Result<()> {
+        self.prompts.lock().unwrap().push(input.text.clone());
+        let _ = sink.control_tx.send(ControlEvent::TurnComplete {
+            final_text: format!("STATELESS_OK:{}", input.text),
+            stop_reason: StopReason::EndTurn,
+            usage: None,
+        });
+        Ok(())
+    }
+
+    async fn cancel(&self, _handle: &SessionHandle) -> Result<bool> {
+        Ok(true)
+    }
+
+    async fn respond_permission(
+        &self,
+        _handle: &SessionHandle,
+        _process_epoch: u64,
+        _request_id: &RequestId,
+        _decision: PermissionDecision,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    async fn set_config_option(
+        &self,
+        _handle: &SessionHandle,
+        _config_id: &str,
+        _value: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    async fn close_session(&self, _handle: &SessionHandle) -> Result<()> {
+        Ok(())
+    }
+
+    async fn reap_idle(&self, _idle_secs: u64) -> usize {
+        0
+    }
+
+    async fn shutdown(&self) {}
+}
+
+#[tokio::test]
+async fn boot_reconciliation_never_sends_bare_resume_to_stateless_browser_backend() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let tg = MockTgServer::start().await;
+    let extra = r#"
+[backends.mock_browser]
+kind = "headless_cli"
+protocol = "browser_stream_json"
+command = "/usr/bin/true"
+args = ["--stream-json"]
+allowed_origins = ["delegate", "trigger", "kanban"]
+
+[backends.mock_codex]
+kind = "headless_cli"
+protocol = "codex_jsonl"
+command = "/usr/bin/true"
+args = ["exec", "--json"]
+allowed_origins = ["delegate", "trigger", "kanban"]
+"#;
+    let (resolved, db) = build_resolved_config(&tmp, &ws, extra);
+
+    let orch_backend = Arc::new(GateWorkerBackend::new());
+    let browser_backend = Arc::new(RecordingStatelessBackend::new("mock_browser"));
+    let codex_backend = Arc::new(RecordingStatelessBackend::new("mock_codex"));
+    let mut backends: HashMap<String, Arc<dyn AgentBackend>> = HashMap::new();
+    backends.insert("mock_acp".into(), orch_backend.clone());
+    backends.insert("mock_browser".into(), browser_backend.clone());
+    backends.insert("mock_codex".into(), codex_backend.clone());
+
+    let jobs = Arc::new(JobManager::new(db.clone(), 4));
+    let _runner = ProfileRunner::new_with_jobs(
+        "main".into(),
+        resolved.raw.profiles["main"].clone(),
+        Arc::clone(&resolved),
+        db.clone(),
+        Arc::new(backends),
+        Some(Arc::clone(&tg.client)),
+        Arc::clone(&jobs),
+    );
+
+    let now = unix_now();
+
+    // Job 1: exact reproduction of job-8a1cf56d — interrupted mid-checkout on stateless
+    // `browser_stream_json` with a synthetic `pending-*` vendor_session_id and 4 tool calls.
+    write_job_tail_file(
+        &ws,
+        "job-browser-int",
+        "Clicked proceed to checkout on https://www.amazon.com/gp/cart/view.html",
+    )
+    .unwrap();
+    db.insert_background_job(BackgroundJobRow {
+        job_id: "job-browser-int".into(),
+        profile_name: "main".into(),
+        chat_id: 10001,
+        backend_id: "mock_browser".into(),
+        workspace: ws.display().to_string(),
+        prompt_preview: "SCOPE: only the user's own accounts...".into(),
+        prompt_full: Some(
+            "SCOPE: only the user's own accounts, registrations, filings, and purchases they explicitly directed.
+
+TASK: Open https://www.amazon.com/gp/cart/view.html and submit Amazon Business requisition."
+                .into(),
+        ),
+        status: "interrupted".into(),
+        created_at: now - 40,
+        started_at: Some(now - 35),
+        finished_at: Some(now - 5),
+        vendor_session_id: Some("pending-15ccd546b6fe4101b29d7b1730b4d487".into()),
+        tool_calls_count: 4,
+        last_tool: Some("browser_click: id=11".into()),
+        resume_deadline: Some(now + 3600),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // Job 2: stateless `codex_jsonl` non-browser job interrupted BEFORE any tool call with
+    // synthetic `pending-*` -> MUST replay full original prompt (NEVER bare resume prompt).
+    let codex_original_prompt = "Run cargo test --lib and summarize any failures cleanly.";
+    db.insert_background_job(BackgroundJobRow {
+        job_id: "job-codex-zero".into(),
+        profile_name: "main".into(),
+        chat_id: 10001,
+        backend_id: "mock_codex".into(),
+        workspace: ws.display().to_string(),
+        prompt_preview: "Run cargo test --lib...".into(),
+        prompt_full: Some(codex_original_prompt.into()),
+        status: "running".into(),
+        created_at: now - 25,
+        started_at: Some(now - 20),
+        vendor_session_id: Some("pending-99999999".into()),
+        tool_calls_count: 0,
+        resume_deadline: Some(now + 3600),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let reconciled = jobs.reconcile_on_startup().await.unwrap();
+    assert_eq!(reconciled.len(), 2);
+
+    // Wait for orchestrator wake-up(s) to land on mock Telegram.
+    tg.wait_for_text("ORCH_ACK:", Duration::from_secs(5)).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if !codex_backend.prompts.lock().unwrap().is_empty()
+            && orch_backend
+                .orchestrator_prompts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.contains("job-browser-int"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 1. Stateless browser job was NOT auto-resumed (0 spawns, 0 blind prompts!).
+    let browser_row = db
+        .get_background_job("job-browser-int".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        browser_row.auto_resume_attempts, 0,
+        "stateless browser job must not auto-resume"
+    );
+    assert!(
+        browser_backend.prompts.lock().unwrap().is_empty(),
+        "stateless browser backend must NEVER receive a bare restart continuation prompt; got: {:?}",
+        browser_backend.prompts.lock().unwrap()
+    );
+    assert!(
+        browser_backend.open_calls.lock().unwrap().is_empty(),
+        "stateless browser backend must not be re-opened on boot"
+    );
+
+    // Orchestrator wake-up for browser job includes forensics + stateless warning, and NEVER
+    // falsely advertises `Warm session available: tau job continue`.
+    let orch_prompts = orch_backend.orchestrator_prompts.lock().unwrap().clone();
+    let browser_wakeup = orch_prompts
+        .iter()
+        .find(|p| p.contains("job-browser-int"))
+        .expect("expected orchestrator forensic wake-up for interrupted browser job");
+    assert!(
+        browser_wakeup.contains("browser_click: id=11")
+            && browser_wakeup.contains("stateless browser backend `mock_browser`")
+            && browser_wakeup.contains("verify whether any browser/checkout action already completed"),
+        "expected stateless browser forensics in wake-up; got:
+{browser_wakeup}"
+    );
+    assert!(
+        !browser_wakeup.contains("Warm session available:"),
+        "stateless browser job must NOT advertise warm session continue; got:
+{browser_wakeup}"
+    );
+
+    // `continue_job` on the stateless/pending browser job must return NoResumableSession.
+    let cont_err = jobs
+        .continue_job(
+            "job-browser-int",
+            ContinueJobRequest {
+                prompt: "Continue checkout".into(),
+                notify: None,
+                verify_cmd: None,
+                done_when: None,
+                max_nudges: None,
+                cohort_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(cont_err, ContinueError::NoResumableSession(_)),
+        "expected NoResumableSession for stateless browser job, got: {cont_err:?}"
+    );
+
+    // 2. Zero-tool non-browser `codex_jsonl` job replayed FULL original prompt with no resume ID!
+    let codex_row = db
+        .get_background_job("job-codex-zero".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(codex_row.auto_resume_attempts, 1);
+    let codex_prompts = codex_backend.prompts.lock().unwrap().clone();
+    assert_eq!(codex_prompts.len(), 1);
+    assert!(
+        codex_prompts[0].contains(codex_original_prompt),
+        "zero-tool stateless replay must pass full original prompt; got: {:?}",
+        codex_prompts[0]
+    );
+    assert!(
+        !codex_prompts[0].contains("Daemon restarted mid-task"),
+        "stateless backend must NEVER receive bare continuation prompt; got: {:?}",
+        codex_prompts[0]
+    );
+    assert_eq!(
+        *codex_backend.open_calls.lock().unwrap(),
+        vec![None],
+        "stateless cold replay must not pass pending-* resume_id"
     );
 }
 

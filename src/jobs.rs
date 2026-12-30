@@ -23,8 +23,8 @@ use crate::backend::{PromptInput, SessionHandle};
 use crate::board::BoardStore;
 use crate::chat_update::scrub_secrets;
 use crate::config::{
-    expand_tilde_str, JobCompletionMode, ProfilePersistenceConfig, ResolvedConfig,
-    MAX_ORCHESTRATOR_RETRIES_CAP, MAX_WORKER_NUDGES_CAP,
+    expand_tilde_str, BackendConfig, BackendKind, JobCompletionMode, ProfilePersistenceConfig,
+    ResolvedConfig, MAX_ORCHESTRATOR_RETRIES_CAP, MAX_WORKER_NUDGES_CAP,
 };
 use crate::db::{unix_now, BackgroundJobRow, Db};
 use crate::peer::{PeerClient, PeerDelegateRequest};
@@ -1252,7 +1252,15 @@ impl JobManager {
             .resume_vendor_session_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| {
+                runner
+                    .config
+                    .raw
+                    .backends
+                    .get(&backend_id)
+                    .map(|cfg| crate::session::supports_warm_session_resume_id(cfg, s))
+                    .unwrap_or_else(|| crate::session::is_resumable_vendor_session_id(s))
+            })
             .map(ToString::to_string);
         // Only an explicitly pinned backend (`--backend`), an explicit `--model`, or a warm session
         // resume disables automatic failover; implicit defaults (including `tau browser` default
@@ -1802,7 +1810,18 @@ impl JobManager {
                                 .await;
                         }
                         if let Some(sess) = session {
-                            if !sess.vendor_session_id.trim().is_empty() {
+                            let resumable_vs = runner
+                                .config
+                                .raw
+                                .backends
+                                .get(&used_backend)
+                                .map(|cfg| crate::session::supports_warm_session_resume(cfg, &sess))
+                                .unwrap_or_else(|| {
+                                    crate::session::is_resumable_vendor_session_id(
+                                        &sess.vendor_session_id,
+                                    )
+                                });
+                            if resumable_vs {
                                 let _ = manager
                                     .db
                                     .update_background_job_vendor_session(
@@ -2612,11 +2631,19 @@ impl JobManager {
             .vendor_session_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| crate::session::is_resumable_vendor_session_id(s))
             .map(ToString::to_string)
         else {
             return Err(ContinueError::NoResumableSession(reconciled.job_id));
         };
+
+        if let Ok(runner) = self.resolve_runner(&reconciled.profile_name) {
+            if let Some(cfg) = runner.config.raw.backends.get(&reconciled.backend_id) {
+                if !crate::session::supports_warm_session_resume_id(cfg, &vs_id) {
+                    return Err(ContinueError::NoResumableSession(reconciled.job_id));
+                }
+            }
+        }
 
         self.submit(DelegateRequest {
             profile_name: reconciled.profile_name,
@@ -3926,8 +3953,13 @@ impl JobManager {
             if matches!(rec.outcome, ReconcileOutcome::Interrupted) {
                 let empty_forensics = JobForensics::default();
                 let forensics = rec.forensics.as_ref().unwrap_or(&empty_forensics);
-                match evaluate_boot_auto_resume(&rec.row, forensics.output_tail.as_deref(), unix_now())
-                {
+                let backend_cfg = runner.config.raw.backends.get(&rec.row.backend_id);
+                match evaluate_boot_auto_resume_for_backend(
+                    &rec.row,
+                    backend_cfg,
+                    forensics.output_tail.as_deref(),
+                    unix_now(),
+                ) {
                     BootAutoResumeDecision::WarmSessionResume { vendor_session_id } => {
                         let next_attempts = match self
                             .db
@@ -4146,9 +4178,11 @@ impl JobManager {
                 ReconcileOutcome::Interrupted => {
                     let empty_forensics = JobForensics::default();
                     let forensics = rec.forensics.as_ref().unwrap_or(&empty_forensics);
+                    let backend_cfg = runner.config.raw.backends.get(&rec.row.backend_id);
                     (
-                        format_job_interrupted_with_forensics(
+                        format_job_interrupted_with_forensics_for_backend(
                             &rec.row,
+                            backend_cfg,
                             forensics,
                             max_orch_retries,
                         ),
@@ -4414,18 +4448,37 @@ pub fn format_forensics_block(forensics: &JobForensics) -> Option<String> {
     }
 }
 
-/// Evaluate whether an interrupted job may be safely auto-resumed on daemon startup.
+/// Evaluate whether an interrupted job may be safely auto-resumed on daemon startup
+/// (convenience wrapper when backend configuration is not provided).
+pub fn evaluate_boot_auto_resume(
+    row: &BackgroundJobRow,
+    tail_excerpt: Option<&str>,
+    now: i64,
+) -> BootAutoResumeDecision {
+    evaluate_boot_auto_resume_for_backend(row, None, tail_excerpt, now)
+}
+
+/// Evaluate whether an interrupted job may be safely auto-resumed on daemon startup,
+/// taking the job's backend capabilities into account.
 ///
 /// Safety invariants:
 /// - Never auto-resume past `MAX_AUTO_RESUME_ATTEMPTS` (2) or past `resume_deadline`.
 /// - Never auto-resume if a worker stop tag (`[NEEDS_HUMAN]`, `[ESCALATE_BROWSER]`, `[EXHAUSTED]`)
 ///   appeared in `.tau-jobs/<id>.tail`.
-/// - Auto-resume ONLY when either:
-///   1. `vendor_session_id` is present (safe warm ACP `session/resume`), OR
-///   2. `tool_calls_count == 0` AND `prompt_full` is present (guaranteed zero side effects).
-/// - NEVER blind cold-replay a worker with `tool_calls_count > 0` without a resumable session!
-pub fn evaluate_boot_auto_resume(
+/// - Warm session resume (`WarmSessionResume`) is ONLY permitted when:
+///   - The backend actually supports warm session resume (`acp`, `claude_stream_json`,
+///     `agy_stream_json` — NEVER stateless `browser_stream_json`, `codex_jsonl`, or `plain_text`),
+///   - AND `vendor_session_id` is a real, non-`pending-*` session identifier.
+/// - NEVER blind auto-resume browser/checkout jobs (`browser_stream_json` or browser prompt)
+///   without a warm resumable session: mark interrupted and notify orchestrator/user with
+///   forensics so no unintended double-submit or blind wandering occurs.
+/// - NEVER blind cold-replay a worker with `tool_calls_count > 0` (or a started `plain_text`
+///   worker whose tool count is unobserved) without a resumable session.
+/// - When `tool_calls_count == 0` and `prompt_full` is present on a safe non-browser job,
+///   `ColdReplayZeroTools` replays the full original prompt (never a bare continuation prompt).
+pub fn evaluate_boot_auto_resume_for_backend(
     row: &BackgroundJobRow,
+    backend_cfg: Option<&BackendConfig>,
     tail_excerpt: Option<&str>,
     now: i64,
 ) -> BootAutoResumeDecision {
@@ -4456,16 +4509,64 @@ pub fn evaluate_boot_auto_resume(
             };
         }
     }
-    if let Some(vs_id) = row
+
+    let backend_supports_warm = backend_cfg
+        .map(crate::session::backend_supports_warm_session_resume)
+        .unwrap_or(true);
+
+    let resumable_vs_id = row
         .vendor_session_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return BootAutoResumeDecision::WarmSessionResume {
-            vendor_session_id: vs_id.to_string(),
+        .filter(|s| crate::session::is_resumable_vendor_session_id(s));
+
+    if backend_supports_warm {
+        if let Some(vs_id) = resumable_vs_id {
+            return BootAutoResumeDecision::WarmSessionResume {
+                vendor_session_id: vs_id.to_string(),
+            };
+        }
+    }
+
+    let is_browser_backend = backend_cfg.is_some_and(|cfg| {
+        cfg.kind == BackendKind::HeadlessCli
+            && cfg.protocol.as_deref() == Some("browser_stream_json")
+    });
+    let is_browser_prompt = row
+        .prompt_full
+        .as_deref()
+        .is_some_and(is_browser_job_prompt)
+        || is_browser_job_prompt(&row.prompt_preview);
+
+    if is_browser_backend || is_browser_prompt {
+        return BootAutoResumeDecision::EscalateWithForensics {
+            reason: if !backend_supports_warm {
+                format!(
+                    "stateless browser backend '{}' does not support warm session resume (tool_calls={}); skipping blind auto-resume to prevent unintended browser/checkout replay",
+                    row.backend_id, row.tool_calls_count
+                )
+            } else {
+                format!(
+                    "browser job has no resumable vendor_session_id (tool_calls={}); skipping blind auto-resume to prevent unintended browser/checkout replay",
+                    row.tool_calls_count
+                )
+            },
         };
     }
+
+    let is_plain_text_started = row.started_at.is_some()
+        && backend_cfg.is_some_and(|cfg| {
+            cfg.kind == BackendKind::HeadlessCli && cfg.protocol.as_deref() == Some("plain_text")
+        });
+    if is_plain_text_started {
+        return BootAutoResumeDecision::EscalateWithForensics {
+            reason: format!(
+                "stateless plain_text backend '{}' cannot verify zero side effects after start; refusing blind cold replay",
+                row.backend_id
+            ),
+        };
+    }
+
     if row.tool_calls_count == 0
         && row
             .prompt_full
@@ -4474,8 +4575,14 @@ pub fn evaluate_boot_auto_resume(
     {
         return BootAutoResumeDecision::ColdReplayZeroTools;
     }
+
     BootAutoResumeDecision::EscalateWithForensics {
-        reason: if row.tool_calls_count > 0 {
+        reason: if !backend_supports_warm {
+            format!(
+                "stateless backend '{}' does not support warm session resume and worker ran {} tool call(s); refusing blind cold replay",
+                row.backend_id, row.tool_calls_count
+            )
+        } else if row.tool_calls_count > 0 {
             format!(
                 "worker ran {} tool call(s) without a resumable vendor_session_id; refusing blind cold replay",
                 row.tool_calls_count
@@ -4492,6 +4599,17 @@ pub fn format_job_interrupted_with_forensics(
     forensics: &JobForensics,
     max_orchestrator_retries: u8,
 ) -> String {
+    format_job_interrupted_with_forensics_for_backend(row, None, forensics, max_orchestrator_retries)
+}
+
+/// Format an interrupted-job synthetic turn enriched with backend-aware warm-resume status,
+/// git/workspace forensics, and `.tail` excerpt.
+pub fn format_job_interrupted_with_forensics_for_backend(
+    row: &BackgroundJobRow,
+    backend_cfg: Option<&BackendConfig>,
+    forensics: &JobForensics,
+    max_orchestrator_retries: u8,
+) -> String {
     let mut out = format_job_interrupted_injection_with_meta(
         &row.profile_name,
         &row.job_id,
@@ -4505,11 +4623,34 @@ pub fn format_job_interrupted_with_forensics(
             row.tool_calls_count
         ));
     }
+    let backend_supports_warm = backend_cfg
+        .map(crate::session::backend_supports_warm_session_resume)
+        .unwrap_or(true);
+    let is_browser_backend = backend_cfg.is_some_and(|cfg| {
+        cfg.kind == BackendKind::HeadlessCli
+            && cfg.protocol.as_deref() == Some("browser_stream_json")
+    });
+    let is_browser_prompt = row
+        .prompt_full
+        .as_deref()
+        .is_some_and(is_browser_job_prompt)
+        || is_browser_job_prompt(&row.prompt_preview);
+    if (is_browser_backend || is_browser_prompt) && !backend_supports_warm {
+        out.push_str(&format!(
+            "\nNote: stateless browser backend `{}` does not support warm resume; verify whether any browser/checkout action already completed before retrying with `tau browser`.",
+            row.backend_id
+        ));
+    }
     if let Some(block) = format_forensics_block(forensics) {
         out.push('\n');
         out.push_str(&block);
     }
-    if row.vendor_session_id.is_some() {
+    let can_warm_continue = row.vendor_session_id.as_deref().is_some_and(|vs| {
+        backend_cfg
+            .map(|cfg| crate::session::supports_warm_session_resume_id(cfg, vs))
+            .unwrap_or_else(|| crate::session::is_resumable_vendor_session_id(vs))
+    });
+    if can_warm_continue {
         out.push_str(&format!(
             "\nWarm session available: `tau job continue {} --prompt '...'`",
             row.job_id

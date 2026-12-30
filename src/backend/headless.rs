@@ -129,14 +129,16 @@ impl HeadlessCliBackend {
             return Ok(args);
         }
 
-        if let Some(sid) = resume_id {
-            if !sid.is_empty() && !sid.starts_with("pending-") {
-                if protocol == "claude_stream_json" && !is_valid_claude_session_id(sid) {
-                    return Err(anyhow!(
-                        "refusing invalid Claude resume session id (must match ^[A-Za-z0-9_-]+$ without leading '-')"
-                    ));
+        if matches!(protocol, "claude_stream_json" | "agy_stream_json") {
+            if let Some(sid) = resume_id {
+                if !sid.is_empty() && !sid.starts_with("pending-") {
+                    if protocol == "claude_stream_json" && !is_valid_claude_session_id(sid) {
+                        return Err(anyhow!(
+                            "refusing invalid Claude resume session id (must match ^[A-Za-z0-9_-]+$ without leading '-')"
+                        ));
+                    }
+                    args.push(format!("--resume={sid}"));
                 }
-                args.push(format!("--resume={sid}"));
             }
         }
 
@@ -1958,6 +1960,27 @@ mod tests {
                     .windows(2)
                     .any(|w| w[0] == "--append-system-prompt-file" && w[1] == expected_doc),
                 "must emit --append-system-prompt-file before `--`, got {argv_doc:?}"
+            );
+        }
+
+        // Stateless protocols (`browser_stream_json`, `plain_text`) must NEVER receive `--resume=...`.
+        for proto in ["browser_stream_json", "plain_text"] {
+            let cfg: BackendConfig = toml::from_str(&format!(
+                r#"
+kind = "headless_cli"
+protocol = "{proto}"
+command = "/nonexistent/tau-mbp-browser"
+args = ["--stream-json"]
+"#
+            ))
+            .unwrap();
+            let stateless_backend = HeadlessCliBackend::new(format!("test_{proto}"), cfg);
+            let argv_stateless = stateless_backend
+                .build_argv("Open cart", Some("real-session-id"), None, None)
+                .unwrap();
+            assert!(
+                !argv_stateless.iter().any(|a| a.starts_with("--resume")),
+                "protocol '{proto}' must never emit --resume flag; got {argv_stateless:?}"
             );
         }
     }

@@ -232,14 +232,11 @@ pub fn strip_session_handoff_echo(text: &str) -> String {
     crate::memory::strip_echoed_runtime_envelopes(text)
 }
 
-/// Return whether the active backend + session handle supports resuming the same conversation
-/// context across turns (`agy` ACP, or `claude_stream_json`/`agy_stream_json` with an observed
-/// non-pending vendor session ID). Stateless backends (`browser_stream_json`, `codex_jsonl`,
-/// `plain_text`, or headless sessions without an observed session ID) return `false`.
-pub fn supports_warm_session_resume(
-    backend_cfg: &BackendConfig,
-    handle: &SessionHandle,
-) -> bool {
+/// Return whether a backend configuration supports resuming a previous conversation across
+/// turns or daemon restarts (`acp`, or `headless_cli` with `claude_stream_json` /
+/// `agy_stream_json`). Stateless backends (`browser_stream_json`, `codex_jsonl`, `plain_text`)
+/// return `false`.
+pub fn backend_supports_warm_session_resume(backend_cfg: &BackendConfig) -> bool {
     match backend_cfg.kind {
         BackendKind::Acp => true,
         BackendKind::HeadlessCli => {
@@ -248,10 +245,39 @@ pub fn supports_warm_session_resume(
                 .as_deref()
                 .unwrap_or("claude_stream_json");
             matches!(proto, "claude_stream_json" | "agy_stream_json")
-                && !handle.vendor_session_id.is_empty()
-                && !handle.vendor_session_id.starts_with("pending-")
         }
     }
+}
+
+/// Return whether a `vendor_session_id` string is a real, non-placeholder session identifier
+/// (non-empty and not a synthetic `pending-*` placeholder).
+pub fn is_resumable_vendor_session_id(vendor_session_id: &str) -> bool {
+    let trimmed = vendor_session_id.trim();
+    !trimmed.is_empty() && !trimmed.starts_with("pending-")
+}
+
+/// Return whether the given backend config + `vendor_session_id` supports resuming the same
+/// conversation context across turns or daemon restarts (`agy` ACP, or
+/// `claude_stream_json`/`agy_stream_json` with an observed non-`pending-*` vendor session ID).
+/// Stateless backends (`browser_stream_json`, `codex_jsonl`, `plain_text`) and synthetic
+/// `pending-*` placeholders always return `false`.
+pub fn supports_warm_session_resume_id(
+    backend_cfg: &BackendConfig,
+    vendor_session_id: &str,
+) -> bool {
+    backend_supports_warm_session_resume(backend_cfg)
+        && is_resumable_vendor_session_id(vendor_session_id)
+}
+
+/// Return whether the active backend + session handle supports resuming the same conversation
+/// context across turns (`agy` ACP, or `claude_stream_json`/`agy_stream_json` with an observed
+/// non-pending vendor session ID). Stateless backends (`browser_stream_json`, `codex_jsonl`,
+/// `plain_text`, or headless sessions without an observed session ID) return `false`.
+pub fn supports_warm_session_resume(
+    backend_cfg: &BackendConfig,
+    handle: &SessionHandle,
+) -> bool {
+    supports_warm_session_resume_id(backend_cfg, &handle.vendor_session_id)
 }
 
 /// Return whether the active backend + session handle supports a clean, non-disruptive warm
@@ -4542,12 +4568,22 @@ command = "/usr/local/bin/tau-mbp-browser"
         .unwrap();
 
         assert!(supports_warm_live_intent_followup(&acp_cfg, &make_handle("acp-sess-1")));
+        assert!(!supports_warm_session_resume(&acp_cfg, &make_handle("pending-123")));
+        assert!(!supports_warm_session_resume(&acp_cfg, &make_handle("")));
         assert!(supports_warm_live_intent_followup(&claude_cfg, &make_handle("claude-sess-1")));
         assert!(!supports_warm_live_intent_followup(&claude_cfg, &make_handle("pending-123")));
         assert!(!supports_warm_live_intent_followup(&codex_cfg, &make_handle("codex-sess-1")));
         assert!(!supports_warm_session_resume(&browser_cfg, &make_handle("pending-123")));
         assert!(!supports_warm_session_resume(&browser_cfg, &make_handle("sess-real-1")));
         assert!(!supports_warm_session_resume(&plain_cfg, &make_handle("sess-real-1")));
+        assert!(backend_supports_warm_session_resume(&acp_cfg));
+        assert!(backend_supports_warm_session_resume(&claude_cfg));
+        assert!(!backend_supports_warm_session_resume(&codex_cfg));
+        assert!(!backend_supports_warm_session_resume(&browser_cfg));
+        assert!(!backend_supports_warm_session_resume(&plain_cfg));
+        assert!(is_resumable_vendor_session_id("sess-real-1"));
+        assert!(!is_resumable_vendor_session_id(""));
+        assert!(!is_resumable_vendor_session_id("pending-15ccd546"));
 
         assert_eq!(
             extract_url_from_tool_event(
