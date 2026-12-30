@@ -203,12 +203,33 @@ def check_cdp_reachable(cdp_url: str, timeout: float = 5.0) -> Dict[str, Any]:
         ) from exc
 
 
+def list_cdp_page_targets(cdp_url: str) -> List[Dict[str, Any]]:
+    """Return all open 'page' targets from the Chrome CDP /json/list endpoint."""
+    with urllib.request.urlopen(f"{cdp_url.rstrip('/')}/json/list", timeout=5) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    return [t for t in data if isinstance(t, dict) and t.get("type") == "page"]
+
+
+def close_cdp_target(cdp_url: str, target_id: str) -> bool:
+    """Close a Chrome CDP target by ID via /json/close/{id} (best-effort with 1 retry)."""
+    tid = str(target_id or "").strip()
+    if not tid:
+        return False
+    base = cdp_url.rstrip("/")
+    for _ in range(2):
+        try:
+            req = urllib.request.Request(f"{base}/json/close/{tid}")
+            with urllib.request.urlopen(req, timeout=5) as _:
+                return True
+        except Exception:
+            time.sleep(0.15)
+    return False
+
+
 def count_cdp_page_tabs(cdp_url: str) -> int:
     """Count open 'page' targets on the Chrome CDP endpoint."""
     try:
-        with urllib.request.urlopen(f"{cdp_url.rstrip('/')}/json/list", timeout=5) as resp:
-            targets = json.loads(resp.read().decode("utf-8"))
-        return sum(1 for t in targets if t.get("type") == "page")
+        return len(list_cdp_page_targets(cdp_url))
     except Exception:
         return -1
 
@@ -371,9 +392,42 @@ class CDPBrowserTab:
         self._connect(target)
 
     def list_page_targets(self) -> List[Dict[str, Any]]:
-        with urllib.request.urlopen(f"{self.cdp_url}/json/list", timeout=5) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        return [t for t in data if isinstance(t, dict) and t.get("type") == "page"]
+        return list_cdp_page_targets(self.cdp_url)
+
+    def connect_target(
+        self,
+        target: Dict[str, Any],
+        *,
+        owns_target: bool = True,
+        attached_host: Optional[str] = None,
+    ) -> str:
+        """Connect to a known CDP page target dict and bring it to front."""
+        if not target or "webSocketDebuggerUrl" not in target:
+            raise RuntimeError(f"Failed to connect to CDP target: {target}")
+        tid = target.get("id")
+        if tid:
+            try:
+                act_req = urllib.request.Request(f"{self.cdp_url}/json/activate/{tid}")
+                with urllib.request.urlopen(act_req, timeout=3) as _:
+                    pass
+            except Exception:
+                pass
+        self.owns_target = owns_target
+        self.attached_host = attached_host
+        self._connect(target)
+        if self.target_id:
+            try:
+                self.send("Target.activateTarget", {"targetId": self.target_id})
+            except Exception:
+                pass
+        return self.target_id or ""
+
+    def detach(self) -> None:
+        """Disconnect WebSocket cleanly without closing the underlying Chrome tab."""
+        if self.ws:
+            self.ws.close()
+            self.ws = None
+        self.attached_targets.clear()
 
     def attach_tab(self, selector: str) -> str:
         """Attach to an EXISTING page target by exact target id or unique http(s) URL prefix.
@@ -888,20 +942,11 @@ class CDPBrowserTab:
         return base64.b64decode(res["data"])
 
     def close(self) -> None:
-        if self.ws:
-            self.ws.close()
-            self.ws = None
-        self.attached_targets.clear()
+        self.detach()
         if self.target_id and not self.owns_target:
             # Detach only: never close a tab the user opened.
             self.target_id = None
         elif self.target_id:
             tid = self.target_id
             self.target_id = None
-            for _ in range(2):
-                try:
-                    req = urllib.request.Request(f"{self.cdp_url}/json/close/{tid}")
-                    with urllib.request.urlopen(req, timeout=5) as _:
-                        return
-                except Exception:
-                    time.sleep(0.15)
+            close_cdp_target(self.cdp_url, tid)

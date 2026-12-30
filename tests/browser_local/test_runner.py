@@ -489,6 +489,300 @@ class HumanHandoffTabTests(unittest.TestCase):
         self.assertEqual(closed, [("TGT-1", True), ("TGT-2", True)])
         self.assertIn("Steps: 1", out)
 
+    def test_parse_args_cdp_url_precedence(self) -> None:
+        # 1. Explicit --cdp-url wins over TAU_BROWSER_CDP_URL and DEFAULT_CDP_URL
+        with unittest.mock.patch.dict(
+            os.environ, {"TAU_BROWSER_CDP_URL": "http://127.0.0.1:9334"}, clear=False
+        ):
+            ns = runner.parse_args(["--cdp-url", "http://127.0.0.1:9444", "Check cart"])
+            self.assertEqual(ns.cdp_url, "http://127.0.0.1:9444")
+
+        # 2. TAU_BROWSER_CDP_URL is honored when --cdp-url is omitted
+        with unittest.mock.patch.dict(
+            os.environ, {"TAU_BROWSER_CDP_URL": "  http://127.0.0.1:9334  "}, clear=False
+        ):
+            ns = runner.parse_args(["Check cart"])
+            self.assertEqual(ns.cdp_url, "http://127.0.0.1:9334")
+
+        # 3. Blank TAU_BROWSER_CDP_URL falls back to DEFAULT_CDP_URL
+        with unittest.mock.patch.dict(os.environ, {"TAU_BROWSER_CDP_URL": "   "}, clear=False):
+            ns = runner.parse_args(["Check cart"])
+            self.assertEqual(ns.cdp_url, runner.DEFAULT_CDP_URL)
+
+        # 4. Unset TAU_BROWSER_CDP_URL and omitted --cdp-url falls back to DEFAULT_CDP_URL
+        env_without = {k: v for k, v in os.environ.items() if k != "TAU_BROWSER_CDP_URL"}
+        with unittest.mock.patch.dict(os.environ, env_without, clear=True):
+            ns = runner.parse_args(["Check cart"])
+            self.assertEqual(ns.cdp_url, runner.DEFAULT_CDP_URL)
+
+
+class NewTabAutoSwitchTests(unittest.TestCase):
+    def test_select_newly_opened_tab_prefers_opener_and_skips_devtools(self) -> None:
+        before_ids = {"USER-1", "TGT-1"}
+        after_pages = [
+            {
+                "id": "USER-1",
+                "type": "page",
+                "url": "https://user.example.com",
+                "webSocketDebuggerUrl": "ws://127.0.0.1/user1",
+            },
+            {
+                "id": "TGT-1",
+                "type": "page",
+                "url": "https://shop.example.com/orders/123",
+                "webSocketDebuggerUrl": "ws://127.0.0.1/tgt1",
+            },
+            {
+                "id": "DEVTOOLS-1",
+                "type": "page",
+                "url": "devtools://devtools/bundled/inspector.html",
+                "webSocketDebuggerUrl": "ws://127.0.0.1/dt",
+            },
+            {
+                "id": "OTHER-NEW",
+                "type": "page",
+                "url": "https://other.example.com",
+                "openerId": "USER-1",
+                "webSocketDebuggerUrl": "ws://127.0.0.1/other",
+            },
+            {
+                "id": "CHILD-2",
+                "type": "page",
+                "title": "Return Items",
+                "url": "https://shop.example.com/returns/123",
+                "openerId": "TGT-1",
+                "webSocketDebuggerUrl": "ws://127.0.0.1/child2",
+            },
+        ]
+        picked = runner._select_newly_opened_tab(before_ids, after_pages, "TGT-1")
+        self.assertIsNotNone(picked)
+        assert picked is not None
+        self.assertEqual(picked["id"], "CHILD-2")
+
+    def _run_new_tab_scenario(self, step2_model_response, *, child_closes_before_step2: bool = False):
+        # Simulated Chrome CDP page registry starting with 1 pre-existing user tab.
+        chrome_tabs = {
+            "USER-PRE": {
+                "id": "USER-PRE",
+                "type": "page",
+                "title": "User Mail",
+                "url": "https://mail.example.com",
+                "webSocketDebuggerUrl": "ws://127.0.0.1/user-pre",
+            }
+        }
+        closed_target_ids = []
+        focused_targets = []
+        seen_user_prompts = []
+
+        class FakeMultiTab:
+            def __init__(self, cdp_url, settle_s=0.35):
+                self.cdp_url = cdp_url
+                self.settle_s = settle_s
+                self.target_id = None
+                self.owns_target = True
+                self.attached_host = None
+                self.ws = object()
+
+            def open_tab(self, url="about:blank"):
+                tid = "TGT-ORIG"
+                self.target_id = tid
+                self.owns_target = True
+                chrome_tabs[tid] = {
+                    "id": tid,
+                    "type": "page",
+                    "title": "Order Details",
+                    "url": "https://shop.example.com/orders/42",
+                    "webSocketDebuggerUrl": "ws://127.0.0.1/tgt-orig",
+                }
+
+            def connect_target(self, target, *, owns_target=True, attached_host=None):
+                self.target_id = target["id"]
+                self.owns_target = owns_target
+                self.attached_host = attached_host
+                self.ws = object()
+                return self.target_id
+
+            def list_page_targets(self):
+                return list(chrome_tabs.values())
+
+            def send(self, method, params=None):
+                if method == "Target.getTargets":
+                    return {
+                        "targetInfos": [
+                            {
+                                "targetId": t["id"],
+                                "type": "page",
+                                "url": t["url"],
+                                "title": t.get("title", ""),
+                                **({"openerId": t["openerId"]} if "openerId" in t else {}),
+                            }
+                            for t in chrome_tabs.values()
+                        ]
+                    }
+                return {}
+
+            def eval_js(self, expr):
+                info = chrome_tabs.get(self.target_id)
+                if info is None:
+                    raise RuntimeError("Target closed")
+                return {
+                    "title": info.get("title", ""),
+                    "url": info.get("url", ""),
+                    "readyState": "complete",
+                }
+
+            def detach(self):
+                self.ws = None
+
+            def close(self):
+                self.detach()
+                if self.target_id and self.owns_target:
+                    tid = self.target_id
+                    self.target_id = None
+                    closed_target_ids.append(tid)
+                    chrome_tabs.pop(tid, None)
+                else:
+                    self.target_id = None
+
+        def fake_close_target(cdp_url, tid):
+            closed_target_ids.append(tid)
+            chrome_tabs.pop(tid, None)
+            return True
+
+        def fake_list_targets(cdp_url):
+            return list(chrome_tabs.values())
+
+        def fake_count_tabs(cdp_url):
+            return len(chrome_tabs)
+
+        def fake_extract(tab, scrubber=None, marker_attr=None):
+            info = chrome_tabs.get(tab.target_id)
+            if info is None:
+                raise RuntimeError("Target closed")
+            return (
+                {
+                    "url": info["url"],
+                    "title": info["title"],
+                    "viewport": {"width": 1280, "height": 900, "dpr": 1},
+                    "elements": ['[1] a "Return or replace items"'],
+                },
+                {1: {"x": 100, "y": 100}},
+            )
+
+        def fake_execute_action(tab, action_obj, element_map, viewport, last_img_size, **kwargs):
+            if action_obj.get("action") == "click" and tab.target_id == "TGT-ORIG":
+                chrome_tabs["TGT-CHILD"] = {
+                    "id": "TGT-CHILD",
+                    "type": "page",
+                    "title": "Return or Replace Items",
+                    "url": "https://shop.example.com/returns/start",
+                    "openerId": "TGT-ORIG",
+                    "webSocketDebuggerUrl": "ws://127.0.0.1/tgt-child",
+                }
+                return ('Clicked [1] "Return or replace items"', {})
+            if action_obj.get("action") == "click" and tab.target_id == "TGT-CHILD":
+                if child_closes_before_step2:
+                    chrome_tabs.pop("TGT-CHILD", None)
+                return ("Clicked child button", {})
+            return ("Action ok", {})
+
+        model_replies = iter(
+            [
+                {"action": "click", "id": 1},
+                *(
+                    [{"action": "click", "id": 1}, step2_model_response]
+                    if child_closes_before_step2
+                    else [step2_model_response]
+                ),
+            ]
+        )
+
+        def fake_call_mlx(**kwargs):
+            msgs = kwargs["messages"]
+            seen_user_prompts.append(str(msgs[-1].get("content") or ""))
+            return {
+                "content": json.dumps(next(model_replies)),
+                "prompt_tokens": 100,
+                "completion_tokens": 12,
+                "cached_tokens": 50,
+                "wall_ms": 10,
+            }
+
+        out_buf = io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as td,
+            unittest.mock.patch.object(runner, "STATE_DIR", Path(td)),
+            unittest.mock.patch.object(runner, "check_cdp_reachable", return_value={"Browser": "Chrome/130"}),
+            unittest.mock.patch.object(runner, "ensure_mlx_server", return_value=(123, 124, 18080)),
+            unittest.mock.patch.object(runner, "count_cdp_page_tabs", side_effect=fake_count_tabs),
+            unittest.mock.patch.object(runner, "list_cdp_page_targets", side_effect=fake_list_targets),
+            unittest.mock.patch.object(runner, "close_cdp_target", side_effect=fake_close_target),
+            unittest.mock.patch.object(runner, "CDPBrowserTab", FakeMultiTab),
+            unittest.mock.patch.object(runner, "extract_full_snapshot", side_effect=fake_extract),
+            unittest.mock.patch.object(
+                runner,
+                "format_snapshot",
+                side_effect=lambda s: f"URL={s['url']} TITLE={s['title']}",
+            ),
+            unittest.mock.patch.object(runner, "execute_action", side_effect=fake_execute_action),
+            unittest.mock.patch.object(runner, "start_stdout_disconnect_watcher", return_value=lambda: None),
+            unittest.mock.patch.object(runner, "_focus_handoff_tab", side_effect=lambda t: focused_targets.append(t.target_id)),
+            unittest.mock.patch.object(runner.time, "sleep", return_value=None),
+            unittest.mock.patch.object(runner, "call_mlx_chat", side_effect=fake_call_mlx),
+            unittest.mock.patch.object(sys, "stdout", out_buf),
+        ):
+            rc = runner.main(["--max-steps", "4", "Start return on order 42"])
+
+        return rc, out_buf.getvalue(), chrome_tabs, closed_target_ids, focused_targets, seen_user_prompts
+
+    def test_click_opening_new_tab_switches_and_clean_done_closes_both_owned_tabs(self) -> None:
+        rc, out, remaining, closed, focused, prompts = self._run_new_tab_scenario(
+            {"action": "done", "answer": "Return flow reached on new tab."}
+        )
+        self.assertEqual(rc, 0)
+        # Step 2 observation must show the tab switch AND snapshot of the new child tab
+        self.assertGreaterEqual(len(prompts), 2)
+        self.assertIn(
+            "Switched to new tab: Return or Replace Items (https://shop.example.com/returns/start)",
+            prompts[1],
+        )
+        self.assertIn("URL=https://shop.example.com/returns/start", prompts[1])
+        # Clean done closes BOTH owned tabs (child + original) without touching USER-PRE
+        self.assertIn("TGT-CHILD", closed)
+        self.assertIn("TGT-ORIG", closed)
+        self.assertNotIn("USER-PRE", closed)
+        self.assertEqual(list(remaining.keys()), ["USER-PRE"])
+        self.assertEqual(focused, [])
+        self.assertIn("Tabs: 1 -> 1", out)
+
+    def test_blocked_on_spawned_child_tab_leaves_child_open_and_focused(self) -> None:
+        rc, out, remaining, closed, focused, _ = self._run_new_tab_scenario(
+            {"action": "blocked", "reason": "Select return reason manually"}
+        )
+        self.assertEqual(rc, 0)
+        # Active child tab is focused and left open for human pickup; pre-existing user tab untouched
+        self.assertEqual(focused, ["TGT-CHILD"])
+        self.assertIn("TGT-CHILD", remaining)
+        self.assertIn("USER-PRE", remaining)
+        self.assertNotIn("TGT-CHILD", closed)
+        self.assertNotIn("USER-PRE", closed)
+        self.assertIn("Handoff Tab:", out)
+        self.assertIn("https://shop.example.com/returns/start", out)
+        self.assertIn("TGT-CHILD", out)
+
+    def test_child_tab_self_close_pops_back_to_parent_tab_cleanly(self) -> None:
+        rc, out, remaining, closed, focused, prompts = self._run_new_tab_scenario(
+            {"action": "done", "answer": "Back on order page after popup closed."},
+            child_closes_before_step2=True,
+        )
+        self.assertEqual(rc, 0)
+        self.assertGreaterEqual(len(prompts), 3)
+        self.assertIn("Active tab closed; switched back to previous tab: Order Details", prompts[2])
+        self.assertIn("URL=https://shop.example.com/orders/42", prompts[2])
+        self.assertEqual(list(remaining.keys()), ["USER-PRE"])
+        self.assertIn("TGT-ORIG", closed)
+        self.assertNotIn("USER-PRE", closed)
+
 
 if __name__ == "__main__":
     unittest.main()

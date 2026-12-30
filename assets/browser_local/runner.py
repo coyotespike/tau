@@ -62,7 +62,13 @@ LIB_DIR = Path(__file__).resolve().parent
 if str(LIB_DIR) not in sys.path:
     sys.path.insert(0, str(LIB_DIR))
 
-from cdp_client import CDPBrowserTab, check_cdp_reachable, count_cdp_page_tabs
+from cdp_client import (
+    CDPBrowserTab,
+    check_cdp_reachable,
+    close_cdp_target,
+    count_cdp_page_tabs,
+    list_cdp_page_targets,
+)
 
 DEFAULT_MODEL = "mlx-community/Qwen3.5-9B-4bit"
 DEFAULT_CDP_URL = "http://127.0.0.1:9333"
@@ -3873,6 +3879,231 @@ def print_summary(
     )
 
 
+NEW_TAB_SETTLE_TIMEOUT_S = 3.0
+NEW_TAB_SETTLE_POLL_S = 0.15
+_NON_USER_TAB_PREFIXES = ("devtools://", "chrome-extension://", "chrome-untrusted://")
+
+
+def _action_may_open_new_tab(action_obj: Dict[str, Any]) -> bool:
+    """Return True for user-gesture actions that may trigger `target="_blank"` or `window.open`."""
+    act = str(action_obj.get("action") or "")
+    if act == "click":
+        return True
+    if act == "press_key":
+        key = str(action_obj.get("key") or "").strip().lower()
+        return key in ("enter", "return")
+    if act in ("type", "fill_1pw") and bool(action_obj.get("submit")):
+        return True
+    return False
+
+
+def _list_page_targets_safe(tab: CDPBrowserTab) -> List[Dict[str, Any]]:
+    """Return open `type == 'page'` targets, best-effort enriched with `openerId` via Target.getTargets."""
+    if not hasattr(tab, "list_page_targets"):
+        return []
+    try:
+        pages = list(tab.list_page_targets() or [])
+    except Exception:
+        return []
+    if getattr(tab, "ws", None) is not None and hasattr(tab, "send"):
+        try:
+            res = tab.send("Target.getTargets") or {}
+            infos = res.get("targetInfos") or []
+            opener_by_id = {
+                str(info.get("targetId") or ""): str(info.get("openerId") or "")
+                for info in infos
+                if isinstance(info, dict) and info.get("targetId") and info.get("openerId")
+            }
+            if opener_by_id:
+                enriched: List[Dict[str, Any]] = []
+                for p in pages:
+                    if not isinstance(p, dict):
+                        continue
+                    pid = str(p.get("id") or "")
+                    if pid in opener_by_id and not p.get("openerId"):
+                        p = dict(p)
+                        p["openerId"] = opener_by_id[pid]
+                    enriched.append(p)
+                return enriched
+        except Exception:
+            pass
+    return [p for p in pages if isinstance(p, dict)]
+
+
+def _select_newly_opened_tab(
+    before_ids: Set[str],
+    after_pages: Sequence[Dict[str, Any]],
+    current_target_id: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """Pick the newly created user-facing `page` target not present in `before_ids`.
+
+    Prefers a target whose `openerId` matches `current_target_id`, then a non-`about:blank`
+    page target, skipping DevTools/extension internal pages and non-debuggable targets.
+    """
+    candidates: List[Dict[str, Any]] = []
+    for p in after_pages:
+        if not isinstance(p, dict):
+            continue
+        if p.get("type", "page") != "page":
+            continue
+        tid = str(p.get("id") or "").strip()
+        if not tid or tid in before_ids or tid == current_target_id:
+            continue
+        url = str(p.get("url") or "").strip()
+        if url.lower().startswith(_NON_USER_TAB_PREFIXES):
+            continue
+        if "webSocketDebuggerUrl" not in p:
+            continue
+        candidates.append(p)
+    if not candidates:
+        return None
+    if current_target_id:
+        opened_by_cur = [
+            c for c in candidates if str(c.get("openerId") or "").strip() == current_target_id
+        ]
+        if opened_by_cur:
+            candidates = opened_by_cur
+    non_blank = [
+        c for c in candidates if str(c.get("url") or "").strip() not in ("", "about:blank")
+    ]
+    return non_blank[0] if non_blank else candidates[0]
+
+
+def _detach_tab_safe(tab_obj: CDPBrowserTab) -> None:
+    """Detach a tab's CDP WebSocket without closing its Chrome tab."""
+    try:
+        if hasattr(tab_obj, "detach"):
+            tab_obj.detach()
+        else:
+            prev_owns = getattr(tab_obj, "owns_target", True)
+            tab_obj.owns_target = False
+            try:
+                tab_obj.close()
+            finally:
+                tab_obj.owns_target = prev_owns
+    except Exception:
+        pass
+
+
+def _wait_new_tab_settled(
+    new_tab: CDPBrowserTab,
+    timeout_s: float = NEW_TAB_SETTLE_TIMEOUT_S,
+    poll_s: float = NEW_TAB_SETTLE_POLL_S,
+) -> Tuple[str, str]:
+    """Wait briefly for a newly spawned tab to navigate past `about:blank` and become interactive."""
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    title = ""
+    url = ""
+    while True:
+        try:
+            meta = new_tab.eval_js(
+                "({title: document.title || '', url: location.href || '', readyState: document.readyState || ''})"
+            )
+            if isinstance(meta, dict):
+                title = str(meta.get("title") or title)
+                url = str(meta.get("url") or url)
+                ready = str(meta.get("readyState") or "")
+                if url and url != "about:blank" and ready in ("interactive", "complete", ""):
+                    return (title, url)
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            return (title, url)
+        time.sleep(poll_s)
+
+
+def _switch_to_new_tab(
+    old_tab: CDPBrowserTab,
+    new_target: Dict[str, Any],
+    cdp_url: str,
+    tab_stack: List[str],
+    owned_target_ids: List[str],
+    scrubber: Optional[SecretScrubber] = None,
+) -> Tuple[CDPBrowserTab, str]:
+    """Connect to a newly spawned tab, bring it to front, record ownership, and detach the old tab."""
+    new_tid = str(new_target.get("id") or "")
+    new_tab = CDPBrowserTab(cdp_url, settle_s=getattr(old_tab, "settle_s", 0.35))
+    new_tab.connect_target(new_target, owns_target=True)
+    title, url = _wait_new_tab_settled(new_tab)
+    if not title:
+        title = str(new_target.get("title") or "")
+    if not url:
+        url = str(new_target.get("url") or "")
+
+    _detach_tab_safe(old_tab)
+    if new_tid and new_tid not in owned_target_ids:
+        owned_target_ids.append(new_tid)
+    if new_tid:
+        if new_tid in tab_stack:
+            tab_stack.remove(new_tid)
+        tab_stack.append(new_tid)
+
+    safe_title = title.strip() or "(untitled)"
+    safe_url = url.strip() or "about:blank"
+    if scrubber is not None:
+        safe_title = scrubber.scrub_text(safe_title)
+        safe_url = scrubber.scrub_text(safe_url)
+    note = f"Switched to new tab: {safe_title} ({safe_url})"
+    return (new_tab, note)
+
+
+def _recover_closed_tab_if_needed(
+    tab: CDPBrowserTab,
+    tab_stack: List[str],
+    owned_target_ids: List[str],
+    cdp_url: str,
+    attached_host_by_tid: Dict[str, Optional[str]],
+    scrubber: Optional[SecretScrubber] = None,
+    *,
+    force_check: bool = False,
+) -> Tuple[CDPBrowserTab, Optional[str]]:
+    """If the active tab closed itself (e.g. `window.close()`), pop back to the previous open tab."""
+    cur_tid = str(getattr(tab, "target_id", None) or "")
+    if not cur_tid or len(tab_stack) <= 1:
+        return (tab, None)
+    try:
+        pages = list_cdp_page_targets(cdp_url) if force_check or not hasattr(tab, "list_page_targets") else list(tab.list_page_targets() or [])
+    except Exception:
+        return (tab, None)
+    if not pages:
+        return (tab, None)
+    pages_by_id = {
+        str(p.get("id") or ""): p
+        for p in pages
+        if isinstance(p, dict) and p.get("id")
+    }
+    if cur_tid in pages_by_id:
+        return (tab, None)
+
+    # Active tab is gone — pop it and restore the nearest still-open ancestor tab on tab_stack.
+    _detach_tab_safe(tab)
+    if cur_tid in tab_stack:
+        tab_stack.remove(cur_tid)
+    if cur_tid in owned_target_ids:
+        owned_target_ids.remove(cur_tid)
+
+    while tab_stack:
+        prev_tid = tab_stack[-1]
+        prev_target = pages_by_id.get(prev_tid)
+        if prev_target and "webSocketDebuggerUrl" in prev_target:
+            restored = CDPBrowserTab(cdp_url, settle_s=getattr(tab, "settle_s", 0.35))
+            restored.connect_target(
+                prev_target,
+                owns_target=(prev_tid in owned_target_ids),
+                attached_host=attached_host_by_tid.get(prev_tid),
+            )
+            title = str(prev_target.get("title") or "").strip() or "(untitled)"
+            url = str(prev_target.get("url") or "").strip() or "about:blank"
+            if scrubber is not None:
+                title = scrubber.scrub_text(title)
+                url = scrubber.scrub_text(url)
+            return (restored, f"Active tab closed; switched back to previous tab: {title} ({url})")
+        tab_stack.pop()
+        if prev_tid in owned_target_ids:
+            owned_target_ids.remove(prev_tid)
+    return (tab, None)
+
+
 def _focus_handoff_tab(tab: CDPBrowserTab) -> None:
     """Bring the working tab to the foreground in Chrome so a human can pick up immediately."""
     if tab.ws is not None:
@@ -4247,7 +4478,11 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     ap.add_argument("--resume", dest="resume_id", default=None, help=argparse.SUPPRESS)
 
     ap.add_argument("--model", default=DEFAULT_MODEL, help=f"MLX VLM model ID (default: {DEFAULT_MODEL})")
-    ap.add_argument("--cdp-url", default=DEFAULT_CDP_URL, help=f"Chrome CDP base URL (default: {DEFAULT_CDP_URL})")
+    ap.add_argument(
+        "--cdp-url",
+        default=None,
+        help=f"Chrome CDP base URL (default: $TAU_BROWSER_CDP_URL or {DEFAULT_CDP_URL})",
+    )
     ap.add_argument(
         "--instructions-file",
         default=DEFAULT_INSTRUCTIONS_FILE,
@@ -4305,7 +4540,13 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
         help="Emit tau-compatible stream-json tool_use and result events on stdout",
     )
     ap.add_argument("prompt", nargs="*", help="Task prompt (positional or via stdin)")
-    return ap.parse_args(argv)
+    ns = ap.parse_args(argv)
+    if ns.cdp_url is None or not str(ns.cdp_url).strip():
+        env_cdp = os.environ.get("TAU_BROWSER_CDP_URL", "").strip()
+        ns.cdp_url = env_cdp if env_cdp else DEFAULT_CDP_URL
+    else:
+        ns.cdp_url = str(ns.cdp_url).strip()
+    return ns
 
 
 # tau passes only the prompt to headless_cli/plain_text backends, so an explicit operator line
@@ -4405,6 +4646,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     tab_left_open = False
     handoff_target_id = ""
     tab: Optional[CDPBrowserTab] = None
+    tab_stack: List[str] = []
+    owned_target_ids: List[str] = []
+    attached_host_by_tid: Dict[str, Optional[str]] = {}
     scrubber = SecretScrubber()
 
     try:
@@ -4442,6 +4686,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 snap, element_map = extract_full_snapshot(
                     tab, scrubber=scrubber, marker_attr=run_dom_marker
                 )
+                if tab.target_id:
+                    tab_stack = [tab.target_id]
+                    if tab.owns_target:
+                        owned_target_ids = [tab.target_id]
+                    else:
+                        owned_target_ids = []
+                        attached_host_by_tid[tab.target_id] = getattr(tab, "attached_host", None)
                 break
             except (TimeoutError, socket.timeout) as init_exc:
                 if open_attempt == 0 and not attach_sel:
@@ -4612,6 +4863,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                     break
 
                 is_last_in_batch = (act_idx == len(actions) - 1)
+                may_open_tab = _action_may_open_new_tab(action_obj)
+                before_target_ids: Optional[Set[str]] = None
+                if may_open_tab:
+                    before_pages = _list_page_targets_safe(tab)
+                    if before_pages:
+                        before_target_ids = {
+                            str(p.get("id") or "") for p in before_pages if p.get("id")
+                        }
+
                 exec_meta: Dict[str, Any] = {}
                 try:
                     exec_note, exec_meta = execute_action(
@@ -4638,6 +4898,59 @@ def main(argv: Optional[List[str]] = None) -> int:
                     build_stream_tool_input(action_obj, exec_meta, final_url, scrubber=scrubber),
                     scrubber=scrubber,
                 )
+
+                switched_new_tab = False
+                if before_target_ids is not None and not exec_meta.get("error"):
+                    after_pages = _list_page_targets_safe(tab)
+                    new_target = _select_newly_opened_tab(
+                        before_target_ids, after_pages, getattr(tab, "target_id", None)
+                    )
+                    if new_target is not None:
+                        try:
+                            tab, switch_note = _switch_to_new_tab(
+                                tab,
+                                new_target,
+                                args.cdp_url,
+                                tab_stack,
+                                owned_target_ids,
+                                scrubber=scrubber,
+                            )
+                            batch_logs.append(switch_note)
+                            log_err(
+                                f"step {step_idx}.{act_idx + 1}: {switch_note} "
+                                f"(target={tab.target_id}, owned={len(owned_target_ids)})"
+                            )
+                            all_page_unchanged = False
+                            switched_new_tab = True
+                        except Exception as switch_exc:
+                            log_err(f"warning: failed switching to newly opened tab: {switch_exc}")
+
+                if switched_new_tab:
+                    if not is_last_in_batch:
+                        batch_logs.append(
+                            f"Batch stopped early after switching to new tab ({len(actions) - act_idx - 1} skipped)"
+                        )
+                    break
+
+                if len(tab_stack) > 1:
+                    tab, popped_note = _recover_closed_tab_if_needed(
+                        tab,
+                        tab_stack,
+                        owned_target_ids,
+                        args.cdp_url,
+                        attached_host_by_tid,
+                        scrubber=scrubber,
+                        force_check=bool(exec_meta.get("error")),
+                    )
+                    if popped_note:
+                        batch_logs.append(popped_note)
+                        log_err(f"step {step_idx}.{act_idx + 1}: {popped_note}")
+                        all_page_unchanged = False
+                        if not is_last_in_batch:
+                            batch_logs.append(
+                                f"Batch stopped early after active tab closed ({len(actions) - act_idx - 1} skipped)"
+                            )
+                        break
 
                 if exec_meta.get("noop_scroll"):
                     consecutive_noop_scrolls += 1
@@ -4698,7 +5011,29 @@ def main(argv: Optional[List[str]] = None) -> int:
                 or (read_text_payload is None and list_1pw_payload is None and not all_page_unchanged)
             )
             if need_fresh_snap:
-                snap, element_map = extract_full_snapshot(tab, scrubber=scrubber, marker_attr=run_dom_marker)
+                try:
+                    snap, element_map = extract_full_snapshot(tab, scrubber=scrubber, marker_attr=run_dom_marker)
+                except Exception:
+                    if len(tab_stack) > 1:
+                        tab, popped_note = _recover_closed_tab_if_needed(
+                            tab,
+                            tab_stack,
+                            owned_target_ids,
+                            args.cdp_url,
+                            attached_host_by_tid,
+                            scrubber=scrubber,
+                            force_check=True,
+                        )
+                        if popped_note:
+                            batch_logs.append(scrubber.scrub_text(popped_note))
+                            last_action_summary = "\n".join(f"- {line}" for line in batch_logs)
+                            snap, element_map = extract_full_snapshot(
+                                tab, scrubber=scrubber, marker_attr=run_dom_marker
+                            )
+                        else:
+                            raise
+                    else:
+                        raise
                 viewport = snap.get("viewport") or viewport
                 final_url = snap.get("url") or final_url
                 final_title = snap.get("title") or final_title
@@ -4867,12 +5202,20 @@ def main(argv: Optional[List[str]] = None) -> int:
                 _focus_handoff_tab(tab)
                 handoff_target_id = str(tab.target_id or "")
                 tab_left_open = True
-                # Detach WebSocket cleanly without closing the browser tab.
+                # Detach WebSocket cleanly without closing the active handoff tab.
                 tab.owns_target = False
                 try:
                     tab.close()
                 except Exception as detach_exc:
                     log_err(f"warning: failed detaching handoff tab cleanly: {detach_exc}")
+                # Close any other non-active owned tabs opened earlier in this run (never touching
+                # the active handoff tab or pre-existing user tabs).
+                for extra_tid in reversed(owned_target_ids):
+                    if extra_tid and extra_tid != handoff_target_id:
+                        try:
+                            close_cdp_target(args.cdp_url, extra_tid)
+                        except Exception as extra_exc:
+                            log_err(f"warning: failed closing non-active owned tab {extra_tid}: {extra_exc}")
                 time.sleep(0.3)
                 tabs_after = count_cdp_page_tabs(args.cdp_url)
                 log_err(
@@ -4880,10 +5223,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                     f"(target={handoff_target_id}, url={final_url or '(none)'}, tabs={tabs_before}->{tabs_after})"
                 )
             else:
+                active_tid = str(tab.target_id or "")
                 try:
                     tab.close()
                 except Exception as close_exc:
                     log_err(f"warning: failed closing tab cleanly: {close_exc}")
+                # Close all other owned tabs (e.g. parent working tab when switched to a child tab)
+                # without ever touching pre-existing user tabs.
+                for extra_tid in reversed(owned_target_ids):
+                    if extra_tid and extra_tid != active_tid:
+                        try:
+                            close_cdp_target(args.cdp_url, extra_tid)
+                        except Exception as extra_exc:
+                            log_err(f"warning: failed closing owned tab {extra_tid}: {extra_exc}")
                 time.sleep(0.3)
                 tabs_after = count_cdp_page_tabs(args.cdp_url)
                 if tabs_before >= 0 and tabs_after >= 0 and tabs_after != tabs_before:
